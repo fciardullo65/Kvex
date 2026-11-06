@@ -874,6 +874,9 @@ struct llama_model {
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
 
+    // SHA-256 digest of the model identity, computed at load time
+    uint8_t fingerprint[32] = {};
+
     // list of devices used in this model
     std::vector<llama_device> devices;
 
@@ -951,6 +954,8 @@ protected:
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+    void compute_fingerprint(llama_model_loader & ml);
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

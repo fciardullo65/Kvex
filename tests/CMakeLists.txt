@@ -283,6 +283,15 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# Test the model fingerprint on the generated dummy models
+llama_build_and_test(test-fingerprint.cpp LABEL "main behavior backend" ARGS --models "${MODEL_DIR}")
+set_tests_properties(test-fingerprint PROPERTIES FIXTURES_REQUIRED generate-models)
+
+# Test the LKV1 KV prefix format (save/restore round trip and validation) on the generated dummy models
+llama_build_and_test(test-kv-prefix-store.cpp ../tools/server/kv-prefix-store.cpp LABEL "main behavior backend" ARGS --models "${MODEL_DIR}")
+set_tests_properties(test-kv-prefix-store PROPERTIES FIXTURES_REQUIRED generate-models)
+target_include_directories(test-kv-prefix-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

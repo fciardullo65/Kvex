@@ -2,6 +2,7 @@
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
+#include "kv-prefix-store.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -373,6 +374,37 @@ struct server_slot {
         }
 
         return res;
+    }
+
+    // persistent KV prefix cache (disk-backed, survives restarts)
+    bool prompt_save_store(kv_prefix_store & store) const {
+        // media prompts carry chunks that are not part of the stored state
+        if (prompt.tokens.empty() || prompt.tokens.has_mtmd) {
+            return false;
+        }
+
+        const auto & toks = prompt.tokens.get_tokens();
+
+        return store.save(ctx_tgt, id, toks.data(), toks.size());
+    }
+
+    bool prompt_restore_store(kv_prefix_store & store, const server_tokens & tokens_new) {
+        // only restore when it extends the prefix already held by the slot
+        const size_t min_len = prompt.tokens.get_common_prefix(tokens_new);
+        if (min_len >= tokens_new.size()) {
+            return false;
+        }
+
+        std::vector<llama_token> prefix;
+        const auto & toks_new = tokens_new.get_tokens();
+        if (!store.restore_prefix(ctx_tgt, id, toks_new.data(), toks_new.size(), min_len, (size_t) n_ctx, prefix)) {
+            return false;
+        }
+
+        prompt.clear();
+        prompt.tokens = server_tokens(prefix, false);
+
+        return true;
     }
 
     void prompt_clear() {
@@ -1110,6 +1142,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::unique_ptr<kv_prefix_store>     kv_store; // persistent KV prefix cache, disk-backed
 
     server_metrics metrics;
 
@@ -1605,6 +1638,17 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        // persistent KV prefix cache, disk-backed
+        if (!params_base.kv_prefix_cache_dir.empty()) {
+            kv_store = std::make_unique<kv_prefix_store>(model_tgt, params_base.kv_prefix_cache_dir);
+            if (!kv_store->init()) {
+                SRV_ERR("failed to create the kv prefix cache directory, disabling it: %s\n", kv_store->path().c_str());
+                kv_store.reset();
+            } else {
+                SRV_INF("kv prefix cache: %s\n", kv_store->path().c_str());
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -1897,6 +1941,15 @@ private:
                 prompt_cache->update();
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            }
+
+            // persistent KV prefix cache
+            if (kv_store && !task.is_stateless()) {
+                ret->prompt_save_store(*kv_store);
+
+                if (ret->prompt_restore_store(*kv_store, task.tokens)) {
+                    SLT_INF(*ret, "kv prefix cache: restored %zu tokens\n", ret->prompt.n_tokens());
+                }
             }
         }
 
@@ -2701,6 +2754,10 @@ private:
                 prompt_cache->update();
             }
 
+            if (kv_store) {
+                slot->prompt_save_store(*kv_store);
+            }
+
             int id_child = parent_task.child_tasks[idx].id;
             if (!launch_slot_with_task(*slot, std::move(parent_task.child_tasks[idx]))) {
                 SRV_ERR("failed to launch slot with child task, id_task = %d\n", id_child);
@@ -3076,6 +3133,10 @@ private:
                                 if (slot.prompt_save(*prompt_cache)) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();
+                                }
+
+                                if (kv_store) {
+                                    slot.prompt_save_store(*kv_store);
                                 }
 
                                 if (params_base.kv_unified) {
@@ -4855,6 +4916,11 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+
+                // persist the pure prompt state, so the same prompt can be restored from disk
+                if (kv_store) {
+                    slot.prompt_save_store(*kv_store);
+                }
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

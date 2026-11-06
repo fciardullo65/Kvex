@@ -25,6 +25,10 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+extern "C" {
+#include "hash/sha256/sha256.h"
+}
+
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1598,6 +1602,269 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+namespace {
+
+// streaming SHA-256 with canonical little-endian encoding, used to build the model fingerprint
+struct llama_fingerprint_hasher {
+    sha256_t ctx;
+
+    uint8_t digest[32];
+
+    llama_fingerprint_hasher() {
+        sha256_init(&ctx);
+    }
+
+    void bytes(const void * data, size_t len) {
+        sha256_update(&ctx, (const unsigned char *) data, len);
+    }
+
+    void u8(uint8_t v) {
+        bytes(&v, sizeof(v));
+    }
+
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            u8((uint8_t) (v >> (8 * i)));
+        }
+    }
+
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            u8((uint8_t) (v >> (8 * i)));
+        }
+    }
+
+    void i32(int32_t v) {
+        u32((uint32_t) v);
+    }
+
+    void i64(int64_t v) {
+        u64((uint64_t) v);
+    }
+
+    // canonical float: -0.0 and +0.0 hash identically
+    void f32(float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        if (v == 0.0f) {
+            bits = 0;
+        }
+        u32(bits);
+    }
+
+    void str(const std::string & s) {
+        u32((uint32_t) s.size());
+        bytes(s.data(), s.size());
+    }
+
+    void final() {
+        sha256_final(&ctx, digest);
+    }
+};
+
+} // namespace
+
+// compute the SHA-256 digest of the model identity
+//
+// the weight sample must be read before the tensors are copied to their destination buffers,
+// where the data may be unreadable from the host (GPU buffers) or unmapped
+void llama_model::compute_fingerprint(llama_model_loader & ml) {
+    llama_fingerprint_hasher fh;
+
+    fh.u32(1); // fingerprint format version
+    fh.str(llm_arch_name(arch));
+
+    // hash the hparams fields one by one, never the raw struct: the padding bytes of
+    // llama_hparams are not guaranteed to be zero (the NSDMI initializer does not cover
+    // all padding on all compilers), so the raw bytes depend on the heap state
+    //
+    // every field below is deterministically initialized for all architectures, either
+    // by a default member initializer or by the common load_hparams path (required key
+    // or explicit std::fill); the rest of the struct is excluded on purpose
+    //
+    // CLIP and vocab-only models skip the common load_hparams path, so their fields
+    // are not initialized and are excluded from the hash
+    const bool hparams_valid = !hparams.vocab_only && arch != LLM_ARCH_CLIP;
+    fh.u8(hparams_valid ? 1 : 0);
+    if (hparams_valid) {
+        // structure
+        fh.u32(hparams.n_embd);
+        fh.u32(hparams.n_layer_all);
+        fh.u32(hparams.n_layer_nextn);
+        fh.u32(hparams.n_ctx_train);
+        fh.u32(hparams.n_ctx_orig_yarn);
+
+        // head structure
+        fh.u32(hparams.n_embd_inp_impl);
+        fh.u32(hparams.n_embd_out_impl);
+        fh.u32(hparams.n_embd_head_k_full);
+        fh.u32(hparams.n_embd_head_v_full);
+        fh.u32(hparams.n_embd_head_k_swa);
+        fh.u32(hparams.n_embd_head_v_swa);
+        fh.u32(hparams.n_rot_full);
+        fh.u32(hparams.n_rot_swa);
+
+        // MLA
+        fh.u32(hparams.n_lora_kv);
+        fh.u32(hparams.n_lora_kv_swa);
+        fh.u32(hparams.n_embd_head_k_mla_impl);
+        fh.u32(hparams.n_embd_head_v_mla_impl);
+        fh.u32(hparams.n_embd_head_k_mla_swa);
+        fh.u32(hparams.n_embd_head_v_mla_swa);
+
+        // sliding window attention
+        fh.u32(hparams.n_swa);
+        fh.u32((uint32_t) hparams.swa_type);
+        fh.u32((uint32_t) hparams.non_causal_type);
+
+        // linear attention and SSM
+        fh.u32(hparams.n_embd_head_la);
+        fh.u32(hparams.n_embd_head_kda);
+        fh.u32(hparams.ssm_d_conv);
+        fh.u32(hparams.ssm_d_inner);
+        fh.u32(hparams.ssm_d_state);
+        fh.u32(hparams.ssm_dt_rank);
+        fh.u32(hparams.ssm_n_group);
+        fh.u8(hparams.ssm_dt_b_c_rms ? 1 : 0);
+        fh.u8(hparams.kda_safe_gate ? 1 : 0);
+
+        // rope, determines the cached key values
+        fh.f32(hparams.rope_freq_base_train);
+        fh.f32(hparams.rope_freq_scale_train);
+        fh.f32(hparams.rope_freq_base_train_swa);
+        fh.f32(hparams.rope_freq_scale_train_swa);
+        fh.f32(hparams.rope_attn_factor);
+        fh.f32(hparams.rope_scaling_alpha);
+        fh.f32(hparams.rope_yarn_log_mul);
+        fh.f32(hparams.yarn_ext_factor);
+        fh.f32(hparams.yarn_attn_factor);
+        fh.f32(hparams.yarn_beta_fast);
+        fh.f32(hparams.yarn_beta_slow);
+        for (int i = 0; i < 4; ++i) {
+            fh.i32(hparams.rope_sections[i]);
+        }
+        fh.u32((uint32_t) hparams.rope_section_order);
+        fh.u32((uint32_t) hparams.rope_scaling_type_train);
+        fh.u32((uint32_t) hparams.rope_type);
+        fh.u8(hparams.rope_finetuned ? 1 : 0);
+
+        // attention behavior
+        fh.f32(hparams.f_attn_logit_softcapping);
+        fh.f32(hparams.f_final_logit_softcapping);
+        fh.f32(hparams.f_attn_value_scale);
+        fh.f32(hparams.f_attn_out_scale);
+        fh.f32(hparams.f_max_alibi_bias);
+        fh.u32(hparams.attn_temp_length);
+        fh.u8(hparams.causal_attn ? 1 : 0);
+        fh.u8(hparams.use_alibi ? 1 : 0);
+        fh.u8(hparams.attn_soft_cap ? 1 : 0);
+        fh.u8(hparams.use_kq_norm ? 1 : 0);
+        fh.u32((uint32_t) hparams.pooling_type);
+
+        // per-layer tables, always filled by load_hparams
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.n_head_arr[i]);
+        }
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.n_head_kv_arr[i]);
+        }
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.rope_pattern[i]);
+        }
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.is_swa_impl[i]);
+        }
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.is_recr_impl[i]);
+        }
+        for (uint32_t i = 0; i < LLAMA_MAX_LAYERS; ++i) {
+            fh.u32(hparams.kv_source_impl[i]);
+        }
+    }
+
+    fh.u64(vocab.n_tokens());
+
+    // hash only the identity metadata keys, not the full map (it may contain dynamic keys)
+    static const char * const meta_keys[] = {
+        "general.architecture",
+        "general.name",
+        "general.basename",
+        "general.size_label",
+        "general.base_model.name",
+        "tokenizer.ggml.model",
+    };
+    for (const char * key : meta_keys) {
+        const auto it = gguf_kv.find(key);
+        if (it == gguf_kv.end()) {
+            fh.u8(0);
+            continue;
+        }
+        fh.u8(1);
+        fh.str(it->second);
+    }
+
+    // tensor table in canonical (name-sorted) order
+    std::vector<const ggml_tensor *> ts;
+    ts.reserve(tensors_by_name.size());
+    for (const auto & [name, tensor] : tensors_by_name) {
+        ts.push_back(tensor);
+    }
+    std::sort(ts.begin(), ts.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
+        return strcmp(ggml_get_name(a), ggml_get_name(b)) < 0;
+    });
+
+    fh.u64(ts.size());
+    for (const ggml_tensor * t : ts) {
+        fh.str(ggml_get_name(t));
+        for (int i = 0; i < 4; ++i) {
+            fh.i64(t->ne[i]);
+        }
+        fh.u32((uint32_t) t->type);
+    }
+
+    // weight sample: token embedding, or the first tensor by name when absent
+    const ggml_tensor * sample = nullptr;
+    for (const ggml_tensor * t : ts) {
+        if (strcmp(ggml_get_name(t), "token_embd.weight") == 0) {
+            sample = t;
+            break;
+        }
+    }
+    if (sample == nullptr && !ts.empty()) {
+        sample = ts.front();
+    }
+
+    size_t sample_total = 0;
+    size_t sample_n = 0;
+    std::vector<uint8_t> sample_data;
+
+    if (sample != nullptr) {
+        sample_total = ggml_nbytes(sample);
+        sample_n = std::min<size_t>(4 * 1024 * 1024, sample_total);
+
+        const auto * w = ml.get_weight(ggml_get_name(sample));
+        if (w != nullptr && sample_n > 0) {
+            sample_data.resize(sample_n);
+            if (ml.use_mmap) {
+                std::memcpy(sample_data.data(), (const uint8_t *) ml.mappings.at(w->idx)->addr() + w->offs, sample_n);
+            } else {
+                ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+                ml.files.at(w->idx)->read_raw(sample_data.data(), sample_n);
+            }
+        } else {
+            sample_n = 0;
+        }
+    }
+
+    fh.str(sample != nullptr ? ggml_get_name(sample) : "");
+    fh.u64(sample_total);
+    fh.u64(sample_n);
+    fh.bytes(sample_data.data(), sample_data.size());
+
+    fh.final();
+    std::memcpy(fingerprint, fh.digest, sizeof(fingerprint));
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1913,6 +2180,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    compute_fingerprint(ml);
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
@@ -3873,6 +4142,10 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+void llama_model_fingerprint(const struct llama_model * model, uint8_t out[32]) {
+    std::memcpy(out, model->fingerprint, sizeof(model->fingerprint));
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

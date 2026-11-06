@@ -651,6 +651,11 @@ extern "C" {
     // Returns the total size of all the tensors in the model in bytes
     LLAMA_API uint64_t llama_model_size(const struct llama_model * model);
 
+    // Get the model fingerprint, a stable 32-byte SHA-256 digest of the model identity
+    // (architecture, hyperparameters, tensor table, and a sample of the weights).
+    // The digest is computed once at load time; it is all zero if it was not computed
+    LLAMA_API void llama_model_fingerprint(const struct llama_model * model, uint8_t out[32]);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);

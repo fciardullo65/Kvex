@@ -1,0 +1,47 @@
+// Kvex Module B: C API between the llama library and the kv_stream_manager.
+// This translation unit also makes the library a mixed CXX/CUDA target, which
+// the MSVC CUDA toolchain needs to resolve the host compile settings.
+
+#include "kvex-api.h"
+
+#include "kv_stream_manager.h"
+
+namespace {
+
+kvex::kv_stream_manager & manager() {
+    static kvex::kv_stream_manager mgr;
+    return mgr;
+}
+
+} // namespace
+
+extern "C" {
+
+bool kvex_kv_host_attn_init(int device, int block_size, int n_head, int n_head_kv, int head_dim, bool verbose) {
+    kvex::kv_host_params p;
+    p.device     = device;
+    p.block_size = block_size;
+    p.n_head     = n_head;
+    p.n_head_kv  = n_head_kv;
+    p.head_dim   = head_dim;
+    p.verbose    = verbose;
+    return manager().init(p);
+}
+
+int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride) {
+    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride);
+}
+
+int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id) {
+    return manager().register_layer(k, v, cache_id);
+}
+
+int32_t kvex_kv_host_attn_handle(const void * k) {
+    return manager().handle_for(k);
+}
+
+void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream) {
+    manager().update_state(cache_id, n_kv_per_stream, n_stream);
+}
+
+} // extern "C"

@@ -1,0 +1,32 @@
+#
+# Kvex Module B: host-resident KV streaming (CUDA only)
+#
+
+if (NOT CMAKE_CUDA_ARCHITECTURES)
+    # no explicit list: build for the local GPU, like ggml-cuda does
+    set(CMAKE_CUDA_ARCHITECTURES native)
+endif()
+
+add_library(llama-kvex
+    kvex-api.h
+    kvex-api.cpp
+    kv_stream_manager.h
+    kv_stream_manager.cu
+)
+
+target_link_libraries(llama-kvex PRIVATE ggml)
+
+target_compile_features(llama-kvex PRIVATE cxx_std_17)
+
+if (BUILD_SHARED_LIBS)
+    set_target_properties(llama-kvex PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(llama-kvex PRIVATE KVEX_BUILD)
+    target_compile_definitions(llama-kvex PUBLIC  KVEX_SHARED)
+endif()
+
+# smoke test: force GGML_OP_KV_HOST_ATTN through the CUDA backend
+option(KVEX_BUILD_SMOKE "Build the Kvex host-attention smoke test" OFF)
+if (KVEX_BUILD_SMOKE AND NOT GGML_BACKEND_DL)
+    add_executable(kvex-host-attn-smoke kvex-host-attn-smoke.cpp)
+    target_link_libraries(kvex-host-attn-smoke PRIVATE ggml ggml-cuda)
+endif()

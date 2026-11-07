@@ -76,3 +76,11 @@ if (BUILD_SHARED_LIBS)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
 endif()
+
+#
+# Kvex Module B: host-resident KV streaming (CUDA only)
+#
+if (TARGET ggml-cuda)
+    add_subdirectory(kvex)
+    target_link_libraries(llama PUBLIC llama-kvex)
+endif()

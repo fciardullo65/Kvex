@@ -1,0 +1,40 @@
+#pragma once
+
+// Kvex Module B: C API between the llama library and the kv_stream_manager.
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#if defined(KVEX_SHARED)
+#    if defined(KVEX_BUILD)
+#        define KVEX_API __declspec(dllexport)
+#    else
+#        define KVEX_API __declspec(dllimport)
+#    endif
+#else
+#    define KVEX_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// initialize the global manager. idempotent. called from the llama KV cache.
+KVEX_API bool kvex_kv_host_attn_init(int device, int block_size, int n_head, int n_head_kv, int head_dim, bool verbose);
+
+// register a KV cache (one per llama_kv_cache) and return its id
+KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride);
+
+// register an attention layer of a cache; returns the per-layer handle
+// embedded in the GGML_OP_KV_HOST_ATTN op
+KVEX_API int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id);
+
+// resolve the per-layer handle from the cache k base pointer (graph build time)
+KVEX_API int32_t kvex_kv_host_attn_handle(const void * k);
+
+// update the valid KV count per stream. called by the cache before each compute
+KVEX_API void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream);
+
+#ifdef __cplusplus
+}
+#endif

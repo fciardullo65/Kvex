@@ -14,6 +14,7 @@ add_library(llama-kvex
     kv_stream_manager.cu
     kvex_fa_kernel.cuh
     kvex_fa_kernel.cu
+    kvex-handler.cpp
 )
 
 target_link_libraries(llama-kvex PRIVATE ggml)
@@ -26,11 +27,13 @@ if (BUILD_SHARED_LIBS)
     target_compile_definitions(llama-kvex PUBLIC  KVEX_SHARED)
 endif()
 
-# smoke test: force GGML_OP_KV_HOST_ATTN through the CUDA backend
+# smoke test: force GGML_OP_KV_HOST_ATTN through the CUDA backend. links
+# llama-kvex so the handler is registered at load time and the op computes for real.
 option(KVEX_BUILD_SMOKE "Build the Kvex host-attention smoke test" OFF)
 if (KVEX_BUILD_SMOKE AND NOT GGML_BACKEND_DL)
+    find_package(CUDAToolkit REQUIRED)
     add_executable(kvex-host-attn-smoke kvex-host-attn-smoke.cpp)
-    target_link_libraries(kvex-host-attn-smoke PRIVATE ggml ggml-cuda)
+    target_link_libraries(kvex-host-attn-smoke PRIVATE ggml ggml-cuda llama-kvex CUDA::cudart_static)
 endif()
 
 # functional test: manager streaming attention vs a CPU reference.

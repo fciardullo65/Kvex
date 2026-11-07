@@ -5649,19 +5649,31 @@ void ggml_flash_attn_ext_add_sinks(
 
 // ggml_kv_host_attn
 
+// the compute handler, registered by the application (the kvex stream manager).
+// the CUDA backend hook forwards the op tensor and the compute stream to it.
+static ggml_kv_host_attn_handler_t g_ggml_kv_host_attn_handler = NULL;
+
+void ggml_kv_host_attn_set_handler(ggml_kv_host_attn_handler_t handler) {
+    g_ggml_kv_host_attn_handler = handler;
+}
+
+ggml_kv_host_attn_handler_t ggml_kv_host_attn_get_handler(void) {
+    return g_ggml_kv_host_attn_handler;
+}
+
 struct ggml_tensor * ggml_kv_host_attn(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
-        int32_t               n_kv) {
+        int32_t               handle,
+        float                 scale) {
     GGML_ASSERT(q);
-    GGML_ASSERT(n_kv >= 0);
 
     // output in FA layout [head_dim, n_head, n_q, n_batch], same as ggml_flash_attn_ext
     int64_t ne[4] = { q->ne[0], q->ne[2], q->ne[1], q->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
-    int32_t params[] = { n_kv };
-    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 0, handle);
+    ggml_set_op_params_f32(result, 1, scale);
 
     result->op     = GGML_OP_KV_HOST_ATTN;
     result->src[0] = q;

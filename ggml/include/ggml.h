@@ -2536,12 +2536,22 @@ extern "C" {
             struct ggml_tensor * sinks);
 
     // Kvex Module B: host-resident KV streaming attention.
-    // K/V are not graph inputs: the backend resolves them from the host store.
-    // n_kv: number of KV entries in the host store.
+    // K/V are not graph inputs: the backend resolves them from the host store via
+    // the per-layer handle registered in the application-side stream manager.
+    // handle: per-layer handle from the stream manager registry.
+    // scale: kq_scale applied to the scores.
     GGML_API struct ggml_tensor * ggml_kv_host_attn(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
-            int32_t               n_kv);
+            int32_t               handle,
+            float                 scale);
+
+    // Kvex Module B: the CUDA backend hook for GGML_OP_KV_HOST_ATTN forwards the
+    // compute to a handler registered by the application (the kvex stream manager).
+    // The handler receives the op tensor and the backend compute stream.
+    typedef void (*ggml_kv_host_attn_handler_t)(struct ggml_tensor * dst, void * comp_stream);
+    GGML_API void ggml_kv_host_attn_set_handler(ggml_kv_host_attn_handler_t handler);
+    GGML_API ggml_kv_host_attn_handler_t ggml_kv_host_attn_get_handler(void);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

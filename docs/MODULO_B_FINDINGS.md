@@ -232,6 +232,10 @@ dell'ubatch. Il kernel Kvex non ha mask e ha bisogno del conteggio reale; il per
 FA puo' invece usare la dimensione padded perche' la mask marca le posizioni non
 valide.
 
+Nel rework (sez. 7) l'accessor e' stato esteso a `get_kvex_ubatch_state()`:
+restituisce s0, ns e il conteggio reale per ogni stream dell'ubatch, sempre non
+padded.
+
 ### 6.2 Bug: device binding (illegal memory access)
 
 Sintomo: con ON, illegal memory access in `kvex_fa_block_kernel`; compute-sanitizer
@@ -245,9 +249,15 @@ il backend imposta il device per ogni graph compute). `init` del manager fa
 realta' alloca lo staging; il primo e' no_alloc) ritorna subito senza resettare il
 device corrente.
 
-Fix: `cudaSetDevice(params.device)` esplicito in `register_cache` (alloc),
+Fix (v1): `cudaSetDevice(params.device)` esplicito in `register_cache` (alloc),
 `attn` (launch) e `shutdown` (free). Regola generale: non fidarsi mai del device
 corrente in una libreria che convive con backend multi-GPU.
+
+Nota: il rework (sez. 7) ha scartato questo approccio. Il device non e' piu' un
+parametro del manager: l'op wrapper fa `ggml_cuda_set_device(ctx.device)` (stesso
+pattern di FA) e lo staging e' allocato in lazy per (cache, device) usando
+`cudaGetDevice()` al momento dell'uso, sul device che lo scheduler ha assegnato
+all'op.
 
 Note di diagnosi (riutilizzabili):
 - con `CUDA_LAUNCH_BLOCKING=1` l'errore sta' fermo al primo check dopo il kernel
@@ -282,12 +292,97 @@ kernel Kvex con n_kv corretto.
 
 ### 6.4 Limitazioni v1 (documentate)
 
-- device 0 hardcoded nel manager.
+- device 0 hardcoded nel manager. [RIMOSSA nel rework, sez. 7]
 - n_stream == 1 e una sola sequenza per ubatch: il kernel non ha mask e il limite
   causal e' globale (n_kv - n_q). Ubatch multi-sequenza (es. server con slot
-  paralleli) non supportati in v1.
+  paralleli) non supportati in v1. [RIMOSSE nel rework, sez. 7: lo stato
+  per-ubatch porta s0/ns/n_kv[] e il kernel fa il loop per stream con il limite
+  causal per-stream]
 - softcap/alibi/swa/sinks/kq_b esclusi dal gate (fallback a FA), check nel
   costruttore della cache.
 - draft model con head config diversa non supportato (init del manager mantiene i
-  parametri del primo modello).
+  parametri del primo modello). [MIGLIORATA nel rework: ogni cache registra la
+  propria head config; il kernel richiede comunque head_dim 128]
 - pinned buft: fallback a pageable se l'alloc pinned fallisce.
+
+---
+
+## 7. Rework: manager device-agnostic (post v1)
+
+Motivazione: il design v1 era device-hardcoded (`params.device` + `cudaSetDevice`
+nel manager) e aveva un gate `n_stream == 1` che escludeva ubatch multi-slot.
+Direttiva del rework: il kernel deve funzionare su qualunque device
+`ggml_backend_sched` assegna all'op; il manager e' passivo; i limiti multi-slot e
+SD vanno rimossi fixando i punti di attacco, non aggiungendo gate. Nessun tocco
+upstream oltre i punti di attacco gia' definiti; feature off by default.
+
+### 7.1 Design
+
+- **Op hook** (`ggml/src/ggml-cuda/flash-attn-host-thin.cu`): prima riga
+  `ggml_cuda_set_device(ctx.device)`, identico alla dispatch di FA
+  (`ggml/src/ggml-cuda/fattn.cu:781-782`). L'op wrapper possiede il device; il
+  manager non fa mai `cudaSetDevice`. Se nessun handler e' registrato, l'op
+  ABORT (la feature richiede la lib `llama-kvex` caricata).
+- **`kv_host_params`** = `{block_size, verbose}`; `init` valida solo block_size,
+  nessun device.
+- **`register_cache(n_stream, k_stride, v_stride, n_head, n_head_kv, head_dim)`**:
+  registro dei puntatori base K/V per layer + config head per cache (supporto
+  SD: ogni modello registra la propria cache); nessuna allocazione.
+- **`update_state(cache_id, s0, n_kv_per_stream, n_stream)`**: stato per ubatch,
+  chiamato da `llm_graph_input_attn_kv::set_input` prima di ogni compute.
+  `n_kv` e' indicizzato per stream assoluto (`s0 + s`).
+- **`attn()`**: staging in lazy per (cache, device fisico), scoperto con
+  `cudaGetDevice()` al primo uso; log una tantum per (cache, device):
+  `[KVEX] cache %d: staging allocated on device %d (%zu bytes per slot)`.
+  Slice K/V: `l.k + (s0+st)*stride`. Copy H2D e kernel girano sullo stream
+  dell'op (`ctx.stream()`), quindi sul device giusto. Richiede
+  `n_stream == c.ns` (stato mancante o stale -> errore esplicito, non
+  comportamento silenzioso).
+- **`shutdown`**: free dello staging per device. Nessun lock: gli ubatch sono
+  serializzati per contesto (documentato nell'header del manager).
+- **Stato ubatch nel core**: `get_kvex_n_kv` rimpiazzato da
+  `llama_kv_cache_context::get_kvex_ubatch_state()` -> `{s0, ns, n_kv[]}`,
+  costruito da `sinfos[i_cur]` + accessor pubblico `llama_kv_cache::get_n_kv_stream`
+  (conteggio reale non padded, bug sez. 6.1).
+- **Gate op-swap in `build_attn_mha`**: rimosso `n_stream == 1`; restano i gate
+  di capacita (kq_b, sinks, v_mla, alibi, softcap, top-k, causal). Nel
+  costruttore della cache restano i gate MLA, head config uniforme (head_dim
+  128, n_head/n_head_kv uniformi su tutti i layer), softcap, alibi. F16 K/V
+  forzato post-gate.
+
+Invariante verificata nel codice (niente supposizioni): `strm[j] == s0 + j` per
+ogni slot_info. `split_equal(..., sequential=true)` (src/llama-batch.cpp)
+raggruppa solo seq id consecutivi (c'e' il check esplicito sul contiguo),
+`seq_to_stream` e' l'identita' e non viene mai mutata dopo il costruttore;
+unified cache ns=1/s0=0; `split_seq` -> ns=1. Quindi lo stato per-ubatch
+`{s0, ns}` basta a recuperare l'indice assoluto di ogni stream.
+
+### 7.2 Verifica (Step C-D, build b12030)
+
+- Build verde (VS2022 Release, CUDA 86;89, lib condivise).
+- Test funzionale 9/9 PASS (tol 1e-2, reference CPU F32): decode 4097/32768/
+  131072, prefill 512 (n_q=64), sd 4100 (n_q=4), multistream (2 stream),
+  multislot (cache a 4 stream, ubatch s0=2 ns=2: il manager deve leggere gli
+  stream 2-3, non 0-1), dual-device (un caso per device CUDA, Q sul device:
+  lo staging va allocato sul device dell'op, log lo conferma).
+- Smoke OK via backend CUDA reale (l'op passa per l'hook con
+  `ggml_cuda_set_device`).
+- E2E single-GPU (llama-dense slice 2 layer, `-ngl 99 -c 256 -n 64 -t 0
+  --seed 0`): ON == OFF byte-identici sia greedy (`--temp 0`) sia sampler di
+  default (`--seed 0`); output identico ai log E2E pre-rework
+  (`final_on.log`/`final_off.log`).
+- E2E dual-GPU reale: `-ngl 99 --tensor-split 0.3,1` forza block 0 -> CUDA0,
+  block 1 -> CUDA1 (split layer; il log `load_tensors` conferma l'assegnazione
+  e i buffer pesi ~2.1/2.3 MiB per device). Lo staging log mostra
+  l'allocazione una tantum sia su device 0 sia su device 1: streaming attivo
+  su entrambi i GPU. ON == OFF byte-identici (greedy e default sampler),
+  nessun crash, GPU del server di inference (PID 1072) mai toccata.
+- Note:
+  - `--split-mode row` non e' supportato dal backend CUDA in questa versione
+    (manca `ggml_backend_split_buffer_type`; errore `device CUDA0 does not
+    support split buffers`): limite upstream, non Kvex. Lo scenario dual-GPU
+    reale si ottiene con `--tensor-split` su split layer.
+  - Lo split layer di default (pesato per VRAM libera) sul modello di test
+    metteva entrambi i blocchi su GPU0 (solo l'output su GPU1): per un
+    scenario dual-GPU reale serve `--tensor-split` esplicito.
+  - `--temp 0` per i confronti byte-identici (sez. 6.3 Nota 1).

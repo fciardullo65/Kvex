@@ -560,12 +560,12 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
 #ifdef KVEX_HOST_ATTN
-    // Kvex Module B: tell the stream manager the valid KV count for this ubatch
-    if (cparams.kv_host_attn) {
+    // Kvex Module B: tell the stream manager the stream range and valid KV count of this ubatch
+    if (cparams.kv_host_attn && ubatch) {
         const int32_t kvex_cache_id = mctx->get_kvex_cache_id();
         if (kvex_cache_id >= 0) {
-            const int n_kv = ubatch ? (int) mctx->get_kvex_n_kv(*ubatch) : 0;
-            kvex_kv_host_attn_update_state(kvex_cache_id, &n_kv, 1);
+            const auto kvex_state = mctx->get_kvex_ubatch_state();
+            kvex_kv_host_attn_update_state(kvex_cache_id, (int) kvex_state.s0, kvex_state.n_kv.data(), (int) kvex_state.ns);
         }
     }
 #endif
@@ -2936,11 +2936,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 #ifdef KVEX_HOST_ATTN
     // Kvex Module B: host-resident KV streaming attention.
     // the kernel requires the plain causal FA configuration: no KQ bias, sinks,
-    // alibi, softcap, top-k or MLA, and a single stream.
+    // alibi, softcap, top-k or MLA. multiple streams of a ubatch are supported:
+    // the stream range is passed to the manager before the compute
     // the handle lookup fails for caches that are not registered (feature disabled)
     if (cparams.kv_host_attn && kq_b == nullptr && sinks == nullptr && v_mla == nullptr &&
         n_kv_max == 0 && hparams.f_max_alibi_bias <= 0 && !hparams.attn_soft_cap &&
-        cparams.causal_attn && n_stream == 1) {
+        cparams.causal_attn) {
         const ggml_tensor * k_base = k;
         while (k_base->view_src) {
             k_base = k_base->view_src;

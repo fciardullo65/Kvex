@@ -17,19 +17,16 @@ kvex::kv_stream_manager & manager() {
 
 extern "C" {
 
-bool kvex_kv_host_attn_init(int device, int block_size, int n_head, int n_head_kv, int head_dim, bool verbose) {
+bool kvex_kv_host_attn_init(int block_size, bool verbose) {
     kvex::kv_host_params p;
-    p.device     = device;
     p.block_size = block_size;
-    p.n_head     = n_head;
-    p.n_head_kv  = n_head_kv;
-    p.head_dim   = head_dim;
     p.verbose    = verbose;
     return manager().init(p);
 }
 
-int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride) {
-    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride);
+int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+                                         int n_head, int n_head_kv, int head_dim) {
+    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim);
 }
 
 int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id) {
@@ -40,8 +37,8 @@ int32_t kvex_kv_host_attn_handle(const void * k) {
     return manager().handle_for(k);
 }
 
-void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream) {
-    manager().update_state(cache_id, n_kv_per_stream, n_stream);
+void kvex_kv_host_attn_update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream) {
+    manager().update_state(cache_id, s0, n_kv_per_stream, n_stream);
 }
 
 bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,

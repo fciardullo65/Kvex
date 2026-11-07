@@ -20,10 +20,11 @@ extern "C" {
 #endif
 
 // initialize the global manager. idempotent. called from the llama KV cache.
-KVEX_API bool kvex_kv_host_attn_init(int device, int block_size, int n_head, int n_head_kv, int head_dim, bool verbose);
+KVEX_API bool kvex_kv_host_attn_init(int block_size, bool verbose);
 
 // register a KV cache (one per llama_kv_cache) and return its id
-KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride);
+KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+                                                  int n_head, int n_head_kv, int head_dim);
 
 // register an attention layer of a cache; returns the per-layer handle
 // embedded in the GGML_OP_KV_HOST_ATTN op
@@ -32,10 +33,13 @@ KVEX_API int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v
 // resolve the per-layer handle from the cache k base pointer (graph build time)
 KVEX_API int32_t kvex_kv_host_attn_handle(const void * k);
 
-// update the valid KV count per stream. called by the cache before each compute
-KVEX_API void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream);
+// update the stream range and the valid KV count per stream of the ubatch.
+// s0: first stream of the ubatch (the graph K/V view covers streams s0..s0+n_stream-1)
+// called by the cache before each compute
+KVEX_API void kvex_kv_host_attn_update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream);
 
 // run streaming attention for a layer on the compute stream.
+// runs on the current CUDA device, which the backend hook sets for the op.
 // q/out are F32 in the FA q / FA output layouts; q_nb1/nb2/nb3 are the q
 // tensor strides in bytes. called from the core hook and from the test.
 KVEX_API bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,

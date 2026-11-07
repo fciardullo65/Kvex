@@ -177,6 +177,9 @@ public:
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
+    // Kvex Module B: valid KV count (unpadded) of a stream
+    uint32_t get_n_kv_stream(uint32_t stream_idx) const;
+
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
@@ -410,9 +413,15 @@ public:
 
     uint32_t get_n_kv() const;
 
-    // Kvex Module B: valid KV count of the ubatch's last sequence
+    // Kvex Module B: stream range and valid KV count of the current ubatch
     // (get_n_kv is padded to a multiple of 256 for the graph dimensions)
-    uint32_t get_kvex_n_kv(const llama_ubatch & ubatch) const;
+    // the graph K/V view covers the streams s0..s0+ns-1
+    struct kvex_ubatch_state {
+        uint32_t s0 = 0;
+        uint32_t ns = 0;
+        std::vector<int> n_kv;
+    };
+    kvex_ubatch_state get_kvex_ubatch_state() const;
 
     // Kvex Module B: id of the cache in the host-KV stream manager (-1 if not registered)
     int32_t get_kvex_cache_id() const { return kv ? kv->get_kvex_cache_id() : -1; }

@@ -105,13 +105,13 @@ int main() {
     }
 
     // the smoke test links its own static cudart; point it at the same device
-    // the manager (inside llama-kvex) will use
+    // the backend hook will set for the op
     if (cudaSetDevice(device) != cudaSuccess) {
         fprintf(stderr, "SMOKE FAIL: cudaSetDevice(%d) failed\n", device);
         return 1;
     }
 
-    if (!kvex_kv_host_attn_init(device, block_size, n_head, n_head_kv, head_dim, false)) {
+    if (!kvex_kv_host_attn_init(block_size, false)) {
         fprintf(stderr, "SMOKE FAIL: manager init failed\n");
         return 1;
     }
@@ -129,14 +129,15 @@ int main() {
         V[i] = __float2half(rand_f32());
     }
 
-    const int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, kv_stride * sizeof(half), kv_stride * sizeof(half));
+    const int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, kv_stride * sizeof(half), kv_stride * sizeof(half),
+                                                              n_head, n_head_kv, head_dim);
     const int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
     if (cache_id < 0 || handle < 0) {
         fprintf(stderr, "SMOKE FAIL: cache/layer registration failed\n");
         return 1;
     }
     const int n_kv_per_stream[1] = { n_kv };
-    kvex_kv_host_attn_update_state(cache_id, n_kv_per_stream, n_stream);
+    kvex_kv_host_attn_update_state(cache_id, 0, n_kv_per_stream, n_stream);
 
     // graph: q_in [head_dim, n_head, n_q, n_stream] contiguous, permuted to the
     // FA q layout [head_dim, n_q, n_head, n_stream], exactly as build_attn_mha does

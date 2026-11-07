@@ -5,6 +5,10 @@
 //   prefill:     n_q=64 over n_kv = 512
 //   sd:          n_q=4 candidates inside the cache (n_kv = 4096 + 4)
 //   multistream: n_stream=2, n_kv per stream {4097, 2048}, n_q=1
+//   multislot:   cache with 4 streams, ubatch on streams s0=2, ns=2:
+//                the manager must read the KV of streams 2-3, not 0-1
+//   dual device: one case per CUDA device, Q on that device; the manager must
+//                stream to whichever device the op runs on
 //
 // K/V live in pinned host RAM and are streamed to VRAM in blocks. Q is F32 on
 // the device in the FA q layout. The output is F32 in the FA output layout and
@@ -21,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // deterministic PRNG in [-1, 1)
@@ -111,27 +116,19 @@ int main(int argc, char ** argv) {
     }
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    // the test links its own static cudart; point it at the same device the
-    // manager (inside llama-kvex) will use
-    if (cudaSetDevice(device) != cudaSuccess) {
-        fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed\n", device);
-        return 1;
-    }
-
-    if (!kvex_kv_host_attn_init(device, block_size, n_head, n_head_kv, head_dim, false)) {
+    if (!kvex_kv_host_attn_init(block_size, false)) {
         fprintf(stderr, "TEST FAIL: manager init failed\n");
         return 1;
     }
 
-    cudaStream_t stream = nullptr;
-    cudaStreamCreate(&stream);
-
     int n_pass = 0, n_fail = 0;
 
-    auto run_case = [&](const char * name, int n_stream, const std::vector<int> & n_kv, int n_q) {
+    // n_stream_cache: streams of the cache; s0/ns: stream range of the ubatch.
+    // the K/V buffer covers all cache streams; only the ubatch streams are attended.
+    auto run_case = [&](const char * name, int n_stream_cache, int s0, int ns, const std::vector<int> & n_kv, int n_q, int dev) {
         const int    n_kv_max = *std::max_element(n_kv.begin(), n_kv.end());
         const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
-        const size_t  kv_elems  = (size_t) n_stream * kv_stride;
+        const size_t  kv_elems  = (size_t) n_stream_cache * kv_stride;
         const size_t  kv_bytes  = kv_elems * sizeof(half);
 
         half * K = nullptr, * V = nullptr;
@@ -142,11 +139,22 @@ int main(int argc, char ** argv) {
             V[i] = __float2half(rand_f32());
         }
 
-        const size_t q_elems = (size_t) n_stream * n_q * n_head * head_dim;
+        const size_t q_elems = (size_t) ns * n_q * n_head * head_dim;
         float * Q = (float *) malloc(q_elems * sizeof(float));
         for (size_t i = 0; i < q_elems; ++i) {
             Q[i] = rand_f32();
         }
+
+        // the manager streams to the device current at the call, same as the
+        // backend hook does for the real op
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+            n_fail++;
+            return;
+        }
+
+        cudaStream_t stream = nullptr;
+        cudaStreamCreate(&stream);
 
         float * q_dev   = nullptr, * out_dev = nullptr;
         cudaMalloc(&q_dev, q_elems * sizeof(float));
@@ -155,7 +163,8 @@ int main(int argc, char ** argv) {
         cudaMemset(out_dev, 0, q_elems * sizeof(float));
 
         const int64_t k_stream_stride_bytes = (int64_t) kv_stride * sizeof(half);
-        int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, k_stream_stride_bytes, k_stream_stride_bytes);
+        int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, k_stream_stride_bytes, k_stream_stride_bytes,
+                                                            n_head, n_head_kv, head_dim);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
         bool pass = false;
@@ -164,7 +173,7 @@ int main(int argc, char ** argv) {
         if (cache_id < 0 || handle < 0) {
             fprintf(stderr, "TEST FAIL: register failed for %s\n", name);
         } else {
-            kvex_kv_host_attn_update_state(cache_id, n_kv.data(), n_stream);
+            kvex_kv_host_attn_update_state(cache_id, s0, n_kv.data(), ns);
 
             // q strides (bytes) for the FA q layout [head_dim, n_q, n_head, n_stream]
             const int64_t q_nb1 = (int64_t) head_dim * n_head * sizeof(float);
@@ -172,14 +181,16 @@ int main(int argc, char ** argv) {
             const int64_t q_nb3 = (int64_t) head_dim * n_head * n_q * sizeof(float);
 
             const bool ok = kvex_kv_host_attn_attn(handle, (void *) stream, q_dev, out_dev,
-                    n_q, n_stream, q_nb1, q_nb2, q_nb3, scale);
+                    n_q, ns, q_nb1, q_nb2, q_nb3, scale);
             cudaStreamSynchronize(stream);
 
             float * out_host = (float *) malloc(q_elems * sizeof(float));
             cudaMemcpy(out_host, out_dev, q_elems * sizeof(float), cudaMemcpyDeviceToHost);
 
+            // the reference reads the ubatch streams s0..s0+ns-1 of the cache
             float * ref = (float *) malloc(q_elems * sizeof(float));
-            reference_attn(Q, K, V, ref, n_stream, n_kv.data(), n_q, n_head, n_head_kv, head_dim, kv_stride, scale);
+            reference_attn(Q, K + (size_t) s0 * kv_stride, V + (size_t) s0 * kv_stride,
+                    ref, ns, n_kv.data(), n_q, n_head, n_head_kv, head_dim, kv_stride, scale);
 
             max_err = 0.0f;
             for (size_t i = 0; i < q_elems; ++i) {
@@ -201,6 +212,7 @@ int main(int argc, char ** argv) {
             n_fail++;
         }
 
+        cudaStreamDestroy(stream);
         free(Q);
         cudaFreeHost(K);
         cudaFreeHost(V);
@@ -208,14 +220,22 @@ int main(int argc, char ** argv) {
         cudaFree(out_dev);
     };
 
-    run_case("decode n_kv=4097",   1, { 4097 },        1);
-    run_case("decode n_kv=32768",  1, { 32768 },       1);
-    run_case("decode n_kv=131072", 1, { 131072 },      1);
-    run_case("prefill n_kv=512",   1, { 512 },         64);
-    run_case("sd n_kv=4100",       1, { 4096 + 4 },    4);
-    run_case("multistream",        2, { 4097, 2048 },  1);
+    run_case("decode n_kv=4097",   1, 0, 1, { 4097 },        1, device);
+    run_case("decode n_kv=32768",  1, 0, 1, { 32768 },       1, device);
+    run_case("decode n_kv=131072", 1, 0, 1, { 131072 },      1, device);
+    run_case("prefill n_kv=512",   1, 0, 1, { 512 },         64, device);
+    run_case("sd n_kv=4100",       1, 0, 1, { 4096 + 4 },    4, device);
+    run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device);
+    run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device);
 
-    cudaStreamDestroy(stream);
+    // dual device: the same case on every CUDA device; the staging of each
+    // device is allocated lazily on first use, exactly as in the real op
+    int n_dev = 0;
+    cudaGetDeviceCount(&n_dev);
+    for (int d = 0; d < n_dev; ++d) {
+        std::string name = "dual device " + std::to_string(d);
+        run_case(name.c_str(), 1, 0, 1, { 2048 }, 1, d);
+    }
 
     printf("\n%d/%d cases passed\n", n_pass, n_pass + n_fail);
     return n_fail == 0 ? 0 : 1;

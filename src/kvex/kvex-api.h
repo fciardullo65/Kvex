@@ -35,6 +35,13 @@ KVEX_API int32_t kvex_kv_host_attn_handle(const void * k);
 // update the valid KV count per stream. called by the cache before each compute
 KVEX_API void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream);
 
+// run streaming attention for a layer on the compute stream.
+// q/out are F32 in the FA q / FA output layouts; q_nb1/nb2/nb3 are the q
+// tensor strides in bytes. called from the core hook and from the test.
+KVEX_API bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,
+        const float * q_dev, float * out_dev, int n_q, int n_stream,
+        int64_t q_nb1, int64_t q_nb2, int64_t q_nb3, float scale);
+
 #ifdef __cplusplus
 }
 #endif

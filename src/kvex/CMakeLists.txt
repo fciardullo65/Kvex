@@ -12,6 +12,8 @@ add_library(llama-kvex
     kvex-api.cpp
     kv_stream_manager.h
     kv_stream_manager.cu
+    kvex_fa_kernel.cuh
+    kvex_fa_kernel.cu
 )
 
 target_link_libraries(llama-kvex PRIVATE ggml)
@@ -29,4 +31,17 @@ option(KVEX_BUILD_SMOKE "Build the Kvex host-attention smoke test" OFF)
 if (KVEX_BUILD_SMOKE AND NOT GGML_BACKEND_DL)
     add_executable(kvex-host-attn-smoke kvex-host-attn-smoke.cpp)
     target_link_libraries(kvex-host-attn-smoke PRIVATE ggml ggml-cuda)
+endif()
+
+# functional test: manager streaming attention vs a CPU reference.
+# host-only executable (no kernels) using the CUDA runtime API, so it is a
+# plain CXX target that links the static CUDA runtime. this avoids the
+# MSBuild CUDA-executable target bug (MSB4023) on Windows.
+option(KVEX_BUILD_TEST "Build the Kvex host-attention functional test" OFF)
+if (KVEX_BUILD_TEST)
+    # the CUDA::cudart_static imported target is created in the ggml-cuda
+    # subdirectory scope; re-find the toolkit here so it is visible to this dir
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(kvex-host-attn-test kvex-host-attn-test.cpp)
+    target_link_libraries(kvex-host-attn-test PRIVATE llama-kvex CUDA::cudart_static)
 endif()

@@ -44,4 +44,10 @@ void kvex_kv_host_attn_update_state(int32_t cache_id, const int * n_kv_per_strea
     manager().update_state(cache_id, n_kv_per_stream, n_stream);
 }
 
+bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,
+        const float * q_dev, float * out_dev, int n_q, int n_stream,
+        int64_t q_nb1, int64_t q_nb2, int64_t q_nb3, float scale) {
+    return manager().attn(handle, comp_stream, q_dev, out_dev, n_q, n_stream, q_nb1, q_nb2, q_nb3, scale);
+}
+
 } // extern "C"

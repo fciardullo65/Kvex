@@ -45,17 +45,23 @@ public:
     void    update_state(int32_t cache_id, const int * n_kv_per_stream, int n_stream);
 
     // stream-ordered streaming attention, called from the core hook.
-    // q_dev: F32, graph layout [head_dim, n_q, n_head, n_batch]
-    // out_dev: F32, FA layout [head_dim, n_head, n_q, n_batch]
-    bool attn(int32_t handle, void * comp_stream, const float * q_dev, float * out_dev,
-              int n_q, int n_batch, float scale) const;
+    // q_dev: F32, FA q layout [head_dim, n_q, n_head, n_stream]
+    // out_dev: F32, FA output layout [head_dim, n_head, n_q, n_stream]
+    // q_nb1/nb2/nb3: q tensor strides in bytes (per query / per head / per stream)
+    bool attn(int32_t handle, void * comp_stream,
+              const float * q_dev, float * out_dev,
+              int n_q, int n_stream,
+              int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
+              float scale) const;
 
 private:
     struct cache_entry {
         int n_stream;
-        int64_t k_stream_stride;
-        int64_t v_stream_stride;
-        std::vector<int> n_kv; // valid KV count per stream, updated before each compute
+        int64_t k_stream_stride;  // bytes per stream (cache k tensor nb[2])
+        int64_t v_stream_stride;  // bytes per stream (cache v tensor nb[2])
+        std::vector<int> n_kv;    // valid KV count per stream, updated before each compute
+        void * staging_k[2];      // device staging, 2 slots (double buffer)
+        void * staging_v[2];
     };
 
     struct layer_entry {

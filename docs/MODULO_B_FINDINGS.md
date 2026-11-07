@@ -213,3 +213,81 @@ Loading".
   il modulo server Kvex.
 - **Riproducibilita' numeri:** i valori sono il minimo di N iterazioni (default
   `--iterations 5`); su GPU condivisa aspettarsi una piccola variabilità.
+
+---
+
+## 6. Integrazione in llama.cpp (Phase 4-5) e bug trovati in E2E
+
+### 6.1 Bug: n_kv padded vs n_kv reale
+
+`llama_kv_cache::get_n_kv(sinfo)` padde **intenzionalmente** il valore a multiplo di
+256 (minimo 256) "so that the graph remains constant across batches": e' una
+dimensione del grafo, non il conteggio di righe KV valide. La prima versione
+dell'integrazione lo usava in `update_state`: con 2 token il kernel vedeva n_kv=256
+(l'intero contesto) invece di 2.
+
+Fix: `llama_kv_cache_context::get_kvex_n_kv(ubatch)` restituisce
+`kv->get_cells(seq).used_max_p1()` (conteggio reale, non padded) dell'ultima sequenza
+dell'ubatch. Il kernel Kvex non ha mask e ha bisogno del conteggio reale; il percorso
+FA puo' invece usare la dimensione padded perche' la mask marca le posizioni non
+valide.
+
+### 6.2 Bug: device binding (illegal memory access)
+
+Sintomo: con ON, illegal memory access in `kvex_fa_block_kernel`; compute-sanitizer
+mostrava read di K sullo staging fuori dai limiti della nearest allocation.
+
+Root cause: il `cudaMalloc` dello staging in `register_cache` e' girato con
+**device 1** come corrente (i backend CUDA lo impostano durante le operazioni, es.
+riserva del compute buffer), mentre il kernel gira su device 0 (dove vivono q/out:
+il backend imposta il device per ogni graph compute). `init` del manager fa
+`cudaSetDevice(0)`, ma `init` e' idempotente: nel secondo contesto (quello che in
+realta' alloca lo staging; il primo e' no_alloc) ritorna subito senza resettare il
+device corrente.
+
+Fix: `cudaSetDevice(params.device)` esplicito in `register_cache` (alloc),
+`attn` (launch) e `shutdown` (free). Regola generale: non fidarsi mai del device
+corrente in una libreria che convive con backend multi-GPU.
+
+Note di diagnosi (riutilizzabili):
+- con `CUDA_LAUNCH_BLOCKING=1` l'errore sta' fermo al primo check dopo il kernel
+  colpevole; senza, l'errore sticky cascata su `cudaFuncGetAttributes` (check PDL,
+  "invalid argument") e porta in errore.
+- `D:\CUDA\compute-sanitizer\compute-sanitizer.exe --tool memcheck --error-exitcode 99`
+  da' il punto esatto: kernel, thread, indirizzo, distanza dalla nearest allocation.
+- pattern utile: faultano solo i thread che effettivamente leggono il buffer
+  colpevole (qui thread 0-1, gli altri non entrano nel loop per B_actual=2): aiuta a
+  distinguere "puntatore sbagliato" da "indice fuori range".
+
+### 6.3 Verifica E2E
+
+Comando (llama-cli su slice 2 layer, head_dim 128, ctx 256, -n 64, -t 0, --seed 0):
+
+- ON (`--kv-host-attn`): 64 token identici a OFF (build corrente) e OFF (baseline
+  commit e54a32946 in worktree separata) - SHA256 identici.
+- OFF corrente vs OFF baseline: SHA256 identici (nessun regression a feature spenta).
+- xverse-dense (architettura diversa), greedy (`--temp 0`): ON == OFF identici.
+- Test funzionale 6/6 PASS, smoke OK (max_err ~2e-6).
+
+Nota 1: con il sampler stocastico di default (temp>0) un run xverse ON/OFF diverge
+dal token 17 e poi riconverge: comportamento atteso (differenze di logit ~1e-5
+capovolgono il token campionato), non un difetto di correctness. Per i confronti
+byte-identici usare `--temp 0`.
+
+Nota 2: in questa versione llama-cli e' un client chat sopra un server in-process:
+il prompt passa dal chat template (es. "The capital of France is" = 15 token) e al
+via c'e' un warmup server di 2 token (BOS/EOS) seguito da cache clear, indipendente
+da `--no-warmup` di common_init. Warmup, prefill e decode attraversano tutti il
+kernel Kvex con n_kv corretto.
+
+### 6.4 Limitazioni v1 (documentate)
+
+- device 0 hardcoded nel manager.
+- n_stream == 1 e una sola sequenza per ubatch: il kernel non ha mask e il limite
+  causal e' globale (n_kv - n_q). Ubatch multi-sequenza (es. server con slot
+  paralleli) non supportati in v1.
+- softcap/alibi/swa/sinks/kq_b esclusi dal gate (fallback a FA), check nel
+  costruttore della cache.
+- draft model con head config diversa non supportato (init del manager mantiene i
+  parametri del primo modello).
+- pinned buft: fallback a pageable se l'alloc pinned fallisce.

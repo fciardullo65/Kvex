@@ -63,6 +63,8 @@ void kv_stream_manager::shutdown() {
         return;
     }
 
+    cudaSetDevice(params.device);
+
     for (cache_entry & c : caches) {
         for (int i = 0; i < 2; ++i) {
             if (c.staging_k[i]) {
@@ -86,6 +88,13 @@ bool kv_stream_manager::is_initialized() const {
 
 int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride) {
     if (!initialized || n_stream <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
+        return -1;
+    }
+
+    // the current device is not stable here: other CUDA backends may have set it
+    // since init, and the staging must land on the manager device
+    if (cudaSetDevice(params.device) != cudaSuccess) {
+        fprintf(stderr, "[KVEX] cudaSetDevice(%d) failed\n", params.device);
         return -1;
     }
 
@@ -167,6 +176,11 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     const cache_entry & c = caches[l.cache_id];
     if (n_stream != c.n_stream) {
         fprintf(stderr, "[KVEX] n_stream %d != cache n_stream %d\n", n_stream, c.n_stream);
+        return false;
+    }
+
+    // the staging and the workspace live on the manager device, launch there
+    if (cudaSetDevice(params.device) != cudaSuccess) {
         return false;
     }
 

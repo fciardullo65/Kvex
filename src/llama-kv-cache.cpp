@@ -5,6 +5,10 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#ifdef KVEX_HOST_ATTN
+#include "kvex-api.h"
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -79,7 +83,9 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-               const char * name_tag) :
+               const char * name_tag,
+               bool         kv_host_attn,
+               int32_t      kv_host_block_size) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -161,6 +167,53 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: gate on the supported configuration before allocating, so the
+    // cache is either fully host-resident (feature on) or fully offloaded (feature off).
+    if (kv_host_attn) {
+        // v1 supports a single stream and a uniform head_dim of 128
+        int32_t kvex_head_dim = 0;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                continue;
+            }
+            const int32_t hd = (int32_t) hparams.n_embd_head_k(il);
+            if (kvex_head_dim == 0) {
+                kvex_head_dim = hd;
+            } else if (kvex_head_dim != hd) {
+                kvex_head_dim = -1;
+                break;
+            }
+        }
+
+        if (n_stream != 1) {
+            LLAMA_LOG_WARN("%s: kv_host_attn requires a single stream (got %u) - disabling\n", __func__, n_stream);
+            kv_host_attn = false;
+        } else if (is_mla) {
+            LLAMA_LOG_WARN("%s: kv_host_attn does not support MLA - disabling\n", __func__);
+            kv_host_attn = false;
+        } else if (kvex_head_dim != 128) {
+            LLAMA_LOG_WARN("%s: kv_host_attn requires uniform head_dim 128 (got %d) - disabling\n", __func__, kvex_head_dim);
+            kv_host_attn = false;
+        } else if (hparams.attn_soft_cap) {
+            LLAMA_LOG_WARN("%s: kv_host_attn does not support attention softcap - disabling\n", __func__);
+            kv_host_attn = false;
+        } else if (hparams.f_max_alibi_bias > 0.0f) {
+            LLAMA_LOG_WARN("%s: kv_host_attn does not support alibi - disabling\n", __func__);
+            kv_host_attn = false;
+        } else if (!kvex_kv_host_attn_init(0,
+                                kv_host_block_size > 0 ? kv_host_block_size : 1024,
+                                (int) hparams.n_head(0), (int) hparams.n_head_kv(0), kvex_head_dim, false)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize the Kvex stream manager - disabling kv_host_attn\n", __func__);
+            kv_host_attn = false;
+        } else {
+            // the streaming kernel is F16-only; force F16 K/V
+            type_k = GGML_TYPE_F16;
+            type_v = GGML_TYPE_F16;
+        }
+    }
+#endif
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -214,9 +267,17 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
 
-            dev_name = ggml_backend_dev_name(dev);
+            if (kv_host_attn) {
+                // Kvex Module B: keep the KV cache in pinned host RAM (streamed to the GPU).
+                // falls back to a plain CPU buffer if the device has no pinned host buft
+                ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+                buft     = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
+                dev_name = host_buft ? "CPU (pinned)" : "CPU";
+            } else {
+                buft     = ggml_backend_dev_buffer_type(dev);
+                dev_name = ggml_backend_dev_name(dev);
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -278,6 +339,27 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: register the cache in the host-KV stream manager.
+    // done after the allocation, so the tensor base pointers are valid
+    if (kv_host_attn && !no_alloc && !layers.empty()) {
+        const auto & first = layers.front();
+        kvex_cache_id = kvex_kv_host_attn_register_cache((int) n_stream, (int64_t) first.k->nb[2], (int64_t) first.v->nb[2]);
+        if (kvex_cache_id < 0) {
+            LLAMA_LOG_ERROR("%s: failed to register the Kvex KV cache - disabling kv_host_attn\n", __func__);
+            kv_host_attn = false;
+        } else {
+            for (auto & layer : layers) {
+                if (layer.k && layer.v) {
+                    kvex_kv_host_attn_register_layer(layer.k->data, layer.v->data, kvex_cache_id);
+                }
+            }
+            LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d)\n",
+                    __func__, kvex_cache_id, layers.size(), kv_host_block_size > 0 ? kv_host_block_size : 1024);
+        }
+    }
+#endif
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -2884,6 +2966,14 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+uint32_t llama_kv_cache_context::get_kvex_n_kv(const llama_ubatch & ubatch) const {
+    if (ubatch.n_tokens == 0) {
+        return 0;
+    }
+    const llama_seq_id seq = ubatch.seq_id[ubatch.n_tokens - 1][0];
+    return kv->get_cells(seq).used_max_p1();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

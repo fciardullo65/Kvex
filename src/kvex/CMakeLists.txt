@@ -19,6 +19,9 @@ add_library(llama-kvex
 
 target_link_libraries(llama-kvex PRIVATE ggml)
 
+# expose kvex-api.h to consumers that link llama-kvex (the llama library)
+target_include_directories(llama-kvex PUBLIC .)
+
 target_compile_features(llama-kvex PRIVATE cxx_std_17)
 
 if (BUILD_SHARED_LIBS)

@@ -1680,6 +1680,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--kv-host-attn"},
+        "keep the KV cache in host RAM and stream it to the GPU in blocks during attention (Kvex Module B, default: false)",
+        [](common_params & params) {
+            params.kv_host_attn = true;
+        }
+    ).set_env("LLAMA_ARG_KV_HOST_ATTN"));
+    add_opt(common_arg(
+        {"--kv-host-block-size"}, "N",
+        string_format("KV block size in tokens streamed per H2D copy (Kvex Module B, default: %d)", params.kv_host_block_size),
+        [](common_params & params, int value) {
+            params.kv_host_block_size = value;
+        }
+    ).set_env("LLAMA_ARG_KV_HOST_BLOCK_SIZE"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

@@ -599,6 +599,10 @@ struct common_params {
 
     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
 
+    // Kvex Module B: host-resident KV streaming attention (off by default)
+    int32_t kv_host_block_size = 1024; // KV block size (tokens) streamed per H2D copy
+    bool    kv_host_attn       = false; // enable host-resident KV streaming attention
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

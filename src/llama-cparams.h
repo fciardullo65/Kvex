@@ -59,6 +59,10 @@ struct llama_cparams {
 
     size_t moe_cache_size;
 
+    // Kvex Module B: host-resident KV streaming attention (off by default)
+    int32_t kv_host_block_size; // KV block size (tokens) streamed per H2D copy
+    bool    kv_host_attn;       // enable host-resident KV streaming attention
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 
     enum llama_context_type ctx_type;

@@ -114,7 +114,9 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+                         bool           kv_host_attn = false,
+                      int32_t        kv_host_block_size = 0);
 
     ~llama_kv_cache() = default;
 
@@ -158,6 +160,9 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+
+    // Kvex Module B: the id of this cache in the host-KV stream manager (-1 if not registered)
+    int32_t get_kvex_cache_id() const { return kvex_cache_id; }
 
     bool get_has_shift() const;
 
@@ -283,6 +288,9 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
+    // Kvex Module B: id of this cache in the host-KV stream manager (-1 if not registered)
+    int32_t kvex_cache_id = -1;
+
     // pre-computed hadamard martrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
 
@@ -402,6 +410,13 @@ public:
 
     uint32_t get_n_kv() const;
 
+    // Kvex Module B: valid KV count of the ubatch's last sequence
+    // (get_n_kv is padded to a multiple of 256 for the graph dimensions)
+    uint32_t get_kvex_n_kv(const llama_ubatch & ubatch) const;
+
+    // Kvex Module B: id of the cache in the host-KV stream manager (-1 if not registered)
+    int32_t get_kvex_cache_id() const { return kv ? kv->get_kvex_cache_id() : -1; }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -440,8 +455,8 @@ public:
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv   = nullptr;
+    llama_context *  lctx = nullptr;
 
     //
     // update context

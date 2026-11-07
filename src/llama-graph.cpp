@@ -17,6 +17,10 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#ifdef KVEX_HOST_ATTN
+#include "kvex-api.h"
+#endif
+
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -554,6 +558,17 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_kq_mask && self_kq_mask->buffer) {
         mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: tell the stream manager the valid KV count for this ubatch
+    if (cparams.kv_host_attn) {
+        const int32_t kvex_cache_id = mctx->get_kvex_cache_id();
+        if (kvex_cache_id >= 0) {
+            const int n_kv = ubatch ? (int) mctx->get_kvex_n_kv(*ubatch) : 0;
+            kvex_kv_host_attn_update_state(kvex_cache_id, &n_kv, 1);
+        }
+    }
+#endif
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -2917,6 +2932,33 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
     ggml_tensor * cur;
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: host-resident KV streaming attention.
+    // the kernel requires the plain causal FA configuration: no KQ bias, sinks,
+    // alibi, softcap, top-k or MLA, and a single stream.
+    // the handle lookup fails for caches that are not registered (feature disabled)
+    if (cparams.kv_host_attn && kq_b == nullptr && sinks == nullptr && v_mla == nullptr &&
+        n_kv_max == 0 && hparams.f_max_alibi_bias <= 0 && !hparams.attn_soft_cap &&
+        cparams.causal_attn && n_stream == 1) {
+        const ggml_tensor * k_base = k;
+        while (k_base->view_src) {
+            k_base = k_base->view_src;
+        }
+        const int32_t handle = kvex_kv_host_attn_handle(k_base->data);
+        if (handle >= 0) {
+            static bool kvex_host_attn_logged = false;
+            if (!kvex_host_attn_logged) {
+                kvex_host_attn_logged = true;
+                LLAMA_LOG_INFO("%s: Kvex Module B: host-resident KV streaming attention is active\n", __func__);
+            }
+            cur = ggml_kv_host_attn(ctx0, q, handle, kq_scale);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+            ggml_build_forward_expand(gf, cur);
+            return cur;
+        }
+    }
+#endif
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     if (use_flash_attn) {

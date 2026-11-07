@@ -399,6 +399,13 @@ extern "C" {
 
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
 
+        // Kvex Module B: host-resident KV streaming attention. When enabled, the
+        // K/V cache is kept in host memory and streamed to the GPU in blocks during
+        // attention. Off by default; requires a single CUDA device, MHA with
+        // head_dim 128, and no SWA/alibi/sinks/softcap. [EXPERIMENTAL]
+        int32_t kv_host_block_size; // KV block size (tokens) streamed per H2D copy
+        bool    kv_host_attn;       // enable host-resident KV streaming attention
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

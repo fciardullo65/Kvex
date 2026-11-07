@@ -1085,6 +1085,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "FLASH_ATTN_EXT",
     "FLASH_ATTN_BACK",
+    "KV_HOST_ATTN",
     "SSM_CONV",
     "SSM_SCAN",
     "WIN_PART",
@@ -1118,7 +1119,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1201,6 +1202,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "flash_attn_ext(x)",
     "flash_attn_back(x)",
+    "kv_host_attn(q)",
     "ssm_conv(x)",
     "ssm_scan(x)",
     "win_part(x)",
@@ -1234,7 +1236,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5643,6 +5645,28 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+// ggml_kv_host_attn
+
+struct ggml_tensor * ggml_kv_host_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        int32_t               n_kv) {
+    GGML_ASSERT(q);
+    GGML_ASSERT(n_kv >= 0);
+
+    // output in FA layout [head_dim, n_head, n_q, n_batch], same as ggml_flash_attn_ext
+    int64_t ne[4] = { q->ne[0], q->ne[2], q->ne[1], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    int32_t params[] = { n_kv };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_KV_HOST_ATTN;
+    result->src[0] = q;
+
+    return result;
 }
 
 // ggml_flash_attn_back

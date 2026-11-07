@@ -574,6 +574,7 @@ extern "C" {
 
         GGML_OP_FLASH_ATTN_EXT,
         GGML_OP_FLASH_ATTN_BACK,
+        GGML_OP_KV_HOST_ATTN,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
         GGML_OP_WIN_PART,
@@ -2533,6 +2534,14 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    // Kvex Module B: host-resident KV streaming attention.
+    // K/V are not graph inputs: the backend resolves them from the host store.
+    // n_kv: number of KV entries in the host store.
+    GGML_API struct ggml_tensor * ggml_kv_host_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            int32_t               n_kv);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

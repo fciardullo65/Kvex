@@ -1694,6 +1694,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_HOST_BLOCK_SIZE"));
     add_opt(common_arg(
+        {"--kvex-comp-kv"},
+        "LZ4-compress the host KV cache in VRAM; the GPU decompresses it during attention (Kvex, requires --kv-host-attn, default: false)",
+        [](common_params & params) {
+            params.kvex_comp_kv = true;
+        }
+    ).set_env("LLAMA_ARG_KVEX_COMP_KV"));
+    add_opt(common_arg(
+        {"--kvex-comp-vram"}, "N",
+        string_format("VRAM budget in MiB per cache for the compressed KV arena (Kvex, 0 = worst case for the full ctx, default: %d)", params.kvex_comp_vram_mib),
+        [](common_params & params, int value) {
+            params.kvex_comp_vram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_KVEX_COMP_VRAM"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

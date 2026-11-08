@@ -7,6 +7,43 @@ if (NOT CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES native)
 endif()
 
+#
+# LZ4 + nvCOMP: compressed KV cache in VRAM (Kvex Module B, comp path)
+# The CPU compresses the complete chunks with the vendored LZ4; the GPU
+# decompresses them with nvCOMP. The nvCOMP binaries come from the NVIDIA
+# package layout (the pip nvidia-libnvcomp-cuXX wheel works too).
+# KVEX_NVCOMP_DIR points to an install with include/, lib/, bin/
+#
+set(_kvex_lz4_dir "${CMAKE_SOURCE_DIR}/vendor/lz4")
+set(_kvex_lz4_src "${_kvex_lz4_dir}/lz4.c")
+license_add_file("lz4" "${_kvex_lz4_dir}/LICENSE")
+if (CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    set_source_files_properties(${_kvex_lz4_src} PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(${_kvex_lz4_src} PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+
+if (NOT KVEX_NVCOMP_DIR)
+    find_program(KVEX_PYTHON_EXECUTABLE NAMES python python3)
+    if (KVEX_PYTHON_EXECUTABLE)
+        execute_process(
+            COMMAND ${KVEX_PYTHON_EXECUTABLE} -c "import os, nvidia.libnvcomp as m; print(os.path.dirname(m.__file__))"
+            OUTPUT_VARIABLE _kvex_nvcomp_dir
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _kvex_nvcomp_rc)
+        if (_kvex_nvcomp_rc EQUAL 0 AND EXISTS "${_kvex_nvcomp_dir}/include/nvcomp/lz4.h")
+            set(KVEX_NVCOMP_DIR "${_kvex_nvcomp_dir}")
+        endif()
+    endif()
+endif()
+if (NOT KVEX_NVCOMP_DIR OR NOT EXISTS "${KVEX_NVCOMP_DIR}/include/nvcomp/lz4.h")
+    message(FATAL_ERROR
+        "KVEX_NVCOMP_DIR not found - set it to an nvCOMP install (include/, lib/, bin/) "
+        "or install the pip wheel: pip install nvidia-libnvcomp-cu13")
+endif()
+message(STATUS "Kvex: using nvCOMP from ${KVEX_NVCOMP_DIR}")
+
 add_library(llama-kvex
     kvex-api.h
     kvex-api.cpp
@@ -15,12 +52,20 @@ add_library(llama-kvex
     kvex_fa_kernel.cuh
     kvex_fa_kernel.cu
     kvex-handler.cpp
+    ${_kvex_lz4_src}
 )
 
-target_link_libraries(llama-kvex PRIVATE ggml)
+target_link_libraries(llama-kvex PRIVATE ggml "${KVEX_NVCOMP_DIR}/lib/nvcomp.lib")
 
 # expose kvex-api.h to consumers that link llama-kvex (the llama library)
 target_include_directories(llama-kvex PUBLIC .)
+target_include_directories(llama-kvex PRIVATE ${_kvex_lz4_dir} "${KVEX_NVCOMP_DIR}/include")
+
+# copy the nvCOMP runtime DLLs next to the built targets so the exes find them
+file(GLOB _kvex_nvcomp_dlls "${KVEX_NVCOMP_DIR}/bin/nvcomp*.dll")
+add_custom_command(TARGET llama-kvex POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_kvex_nvcomp_dlls} $<TARGET_FILE_DIR:llama-kvex>
+    COMMENT "Copying the nvCOMP runtime DLLs")
 
 target_compile_features(llama-kvex PRIVATE cxx_std_17)
 

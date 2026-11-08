@@ -85,7 +85,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                bool         kv_host_attn,
-               int32_t      kv_host_block_size) :
+               int32_t      kv_host_block_size,
+               bool         kvex_comp_kv,
+               int32_t      kvex_comp_vram_mib) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -176,6 +178,10 @@ llama_kv_cache::llama_kv_cache(
     int32_t kvex_n_head    = 0;
     int32_t kvex_n_head_kv = 0;
     bool    kvex_all_gpu   = true;
+    if (kvex_comp_kv && !kv_host_attn) {
+        LLAMA_LOG_WARN("%s: kvex_comp_kv requires kv_host_attn - ignoring\n", __func__);
+        kvex_comp_kv = false;
+    }
     if (kv_host_attn) {
         // the streaming kernel requires a uniform head configuration of 128 or 256
         for (uint32_t il = 0; il < n_layer; il++) {
@@ -216,7 +222,7 @@ llama_kv_cache::llama_kv_cache(
         } else if (hparams.f_max_alibi_bias > 0.0f) {
             LLAMA_LOG_WARN("%s: kv_host_attn does not support alibi - disabling\n", __func__);
             kv_host_attn = false;
-        } else if (!kvex_kv_host_attn_init(kv_host_block_size > 0 ? kv_host_block_size : 1024, false)) {
+        } else if (!kvex_kv_host_attn_init(kv_host_block_size > 0 ? kv_host_block_size : 1024, kvex_comp_kv, kvex_comp_vram_mib)) {
             LLAMA_LOG_ERROR("%s: failed to initialize the Kvex stream manager - disabling kv_host_attn\n", __func__);
             kv_host_attn = false;
         } else {

@@ -127,6 +127,7 @@ int main(int argc, char ** argv) {
     int   head_dim   = 128;
     float tol        = 1e-2f;
     bool  q8         = false;
+    bool  comp       = false;
 
     for (int i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "-d")   && i + 1 < argc) { device     = atoi(argv[++i]); }
@@ -135,7 +136,8 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "-nhk") && i + 1 < argc) { n_head_kv  = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-hd")  && i + 1 < argc) { head_dim   = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-tol") && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
-        else if (!strcmp(argv[i], "--q8")) { q8 = true; }
+        else if (!strcmp(argv[i], "--q8"))   { q8   = true; }
+        else if (!strcmp(argv[i], "--comp")) { comp = true; }
     }
 
     if (head_dim != 128 && head_dim != 256) {
@@ -144,7 +146,7 @@ int main(int argc, char ** argv) {
     }
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    if (!kvex_kv_host_attn_init(block_size, false)) {
+    if (!kvex_kv_host_attn_init(block_size, comp, 0)) {
         fprintf(stderr, "TEST FAIL: manager init failed\n");
         return 1;
     }
@@ -289,6 +291,144 @@ int main(int argc, char ** argv) {
     run_case("sd n_kv=4100",       1, 0, 1, { 4096 + 4 },    4, device, q8);
     run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device, q8);
     run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device, q8);
+
+    // rewind: the cache is reset with new data and a shorter n_kv; the comp
+    // path must drop the old chunks and recompress from token 0
+    auto run_rewind_case = [&](const char * name, int dev, bool q8) {
+        const int n_kv_max = 512;
+        const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
+        const size_t kv_elems  = (size_t) kv_stride;
+
+        void * K = nullptr, * V = nullptr;
+        half * K_ref = nullptr, * V_ref = nullptr;
+
+        auto fill_store = [&]() {
+            if (q8) {
+                q8_0_block * Kq = (q8_0_block *) K;
+                q8_0_block * Vq = (q8_0_block *) V;
+                const size_t kv_blocks = kv_elems / 32;
+                for (size_t i = 0; i < kv_blocks; ++i) {
+                    float xk[32], xv[32];
+                    for (int j = 0; j < 32; ++j) {
+                        xk[j] = rand_f32();
+                        xv[j] = rand_f32();
+                    }
+                    quantize_q8_0_block(xk, Kq[i]);
+                    quantize_q8_0_block(xv, Vq[i]);
+                    for (int j = 0; j < 32; ++j) {
+                        K_ref[i * 32 + j] = dequant_q8_0(&Kq[i], j);
+                        V_ref[i * 32 + j] = dequant_q8_0(&Vq[i], j);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < kv_elems; ++i) {
+                    K_ref[i] = __float2half(rand_f32());
+                    V_ref[i] = __float2half(rand_f32());
+                }
+            }
+        };
+
+        if (q8) {
+            const size_t kv_blocks = kv_elems / 32;
+            cudaMallocHost(&K, kv_blocks * sizeof(q8_0_block));
+            cudaMallocHost(&V, kv_blocks * sizeof(q8_0_block));
+            cudaMallocHost(&K_ref, kv_elems * sizeof(half));
+            cudaMallocHost(&V_ref, kv_elems * sizeof(half));
+        } else {
+            cudaMallocHost(&K, kv_elems * sizeof(half));
+            cudaMallocHost(&V, kv_elems * sizeof(half));
+            K_ref = (half *) K;
+            V_ref = (half *) V;
+        }
+        fill_store();
+
+        const size_t q_elems = (size_t) n_head * head_dim;
+        float * Q = (float *) malloc(q_elems * sizeof(float));
+
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+            n_fail++;
+            return;
+        }
+
+        cudaStream_t stream = nullptr;
+        cudaStreamCreate(&stream);
+
+        float * q_dev   = nullptr, * out_dev = nullptr;
+        cudaMalloc(&q_dev, q_elems * sizeof(float));
+        cudaMalloc(&out_dev, q_elems * sizeof(float));
+
+        const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
+        int32_t cache_id = kvex_kv_host_attn_register_cache(1, k_stream_stride_bytes, k_stream_stride_bytes,
+                                                            n_head, n_head_kv, head_dim, q8, q8);
+        int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
+
+        const int64_t q_nb1 = (int64_t) head_dim * n_head * sizeof(float);
+        const int64_t q_nb2 = (int64_t) head_dim * sizeof(float);
+        const int64_t q_nb3 = (int64_t) head_dim * n_head * sizeof(float);
+
+        bool pass = cache_id >= 0 && handle >= 0;
+        float max_err = 0.0f;
+
+        // one phase: (re)fill the store, run attn for n_kv_new, compare to the
+        // reference computed from the same store
+        auto phase = [&](int n_kv_new, bool refill) -> bool {
+            if (refill) {
+                fill_store();
+            }
+            for (size_t i = 0; i < q_elems; ++i) {
+                Q[i] = rand_f32();
+            }
+            cudaMemcpy(q_dev, Q, q_elems * sizeof(float), cudaMemcpyHostToDevice);
+
+            const int n_kv1 = n_kv_new;
+            kvex_kv_host_attn_update_state(cache_id, 0, &n_kv1, 1);
+
+            const bool ok = kvex_kv_host_attn_attn(handle, (void *) stream, q_dev, out_dev,
+                    1, 1, q_nb1, q_nb2, q_nb3, scale);
+            cudaStreamSynchronize(stream);
+
+            float * out_host = (float *) malloc(q_elems * sizeof(float));
+            float * ref      = (float *) malloc(q_elems * sizeof(float));
+            cudaMemcpy(out_host, out_dev, q_elems * sizeof(float), cudaMemcpyDeviceToHost);
+            reference_attn(Q, K_ref, V_ref, ref, 1, &n_kv1, 1, n_head, n_head_kv, head_dim, kv_stride, scale);
+
+            for (size_t i = 0; i < q_elems; ++i) {
+                const float e = fabsf(out_host[i] - ref[i]);
+                if (e > max_err) {
+                    max_err = e;
+                }
+            }
+            free(out_host);
+            free(ref);
+            return ok;
+        };
+
+        if (pass) {
+            pass = phase(n_kv_max, false) && phase(n_kv_max / 2, true);
+        }
+        pass = pass && max_err < tol;
+
+        printf("%-24s %s  max_err=%.6f (tol %.6f)\n", name, pass ? "PASS" : "FAIL", max_err, tol);
+        if (pass) {
+            n_pass++;
+        } else {
+            n_fail++;
+        }
+
+        cudaStreamDestroy(stream);
+        free(Q);
+        cudaFreeHost(K);
+        cudaFreeHost(V);
+        if (q8) {
+            cudaFreeHost(K_ref);
+            cudaFreeHost(V_ref);
+        }
+        cudaFree(q_dev);
+        cudaFree(out_dev);
+    };
+
+    run_rewind_case("rewind reset", device, q8);
 
     // dual device: the same case on every CUDA device; the staging of each
     // device is allocated lazily on first use, exactly as in the real op

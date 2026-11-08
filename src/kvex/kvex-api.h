@@ -20,7 +20,10 @@ extern "C" {
 #endif
 
 // initialize the global manager. idempotent. called from the llama KV cache.
-KVEX_API bool kvex_kv_host_attn_init(int block_size, bool verbose);
+// comp: LZ4-compress the host KV cache in VRAM; the GPU decompresses it during
+// attention. comp_vram_mib: VRAM budget per cache in MiB for the compressed
+// arena (0 = worst case for the full context)
+KVEX_API bool kvex_kv_host_attn_init(int block_size, bool comp, int32_t comp_vram_mib);
 
 // register a KV cache (one per llama_kv_cache) and return its id
 // k_q8/v_q8: whether the host K/V store is q8_0 (else F16)

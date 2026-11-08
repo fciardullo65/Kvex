@@ -668,3 +668,43 @@ un backend senza implementazione.
   compressione richiede un dump 27B via KVEX_DUMP_KV (creare la cartella in
   anticipo; usare un prompt moderato, 2-5k token; con MTP il dump scatta al
   primo passo di decode senza draft, altrimenti rilanciare senza MTP).
+
+### 10.8 Punto 2: KV compressa in VRAM (implementato)
+
+Design (confermato dall'utente): la KV e' LZ4-compressa in VRAM, compressa
+dal CPU alla scrittura, decompressa dal GPU (nvCOMP) durante l'attention.
+La cache grezza resta la store in RAM (il percorso non compresso non tocca
+niente).
+
+- Chunking: cblk = divisore piu' grande di block_size con cblk*bpt <= 64 KB.
+  I confini dei chunk coincidono con i confini dei blocchi FA, quindi ogni
+  blocco FA e' (chunk interi decompressati dall'arena) + (coda parziale
+  H2D grezza, come il percorso attuale). Nessun leading pad.
+  27B q8_0: cblk=32 (34 KB); qwen2 q8_0 e F16: cblk=128.
+- Arena: append-only per (stream, tensor), lazily per (cache, device).
+  Budget: `--kvex-comp-vram N` = N MiB per cache (K+V totali); 0 = caso
+  peggiore (dati incompressibili) dell'intero contesto. Overflow = errore
+  pulito (diventa l'overflow RAM nel Punto 3).
+- Reset: se n_kv diminuisce, i chunk dello stream vengono scartati e la
+  compressione riparte da token 0 (l'arena si riutilizza, tutto e'
+  stream-ordered quindi nessun race).
+- Sincronizzazione: `cudaStreamSynchronize` nella compressione solo quando
+  ci sono chunk nuovi (il set_rows GPU deve essere atterrato nella store).
+  Costo prefill stimato ~3-6%; ottimizzazione in Punto 3.
+- API: `kvex_kv_host_attn_init(block_size, comp, comp_vram_mib)`; flag CLI
+  `--kvex-comp-kv` e `--kvex-comp-vram N` (richiedono `--kv-host-attn`,
+  altrimenti warning + disattiva).
+- Build: LZ4 v1.10.0 vendored in vendor/lz4 (compilato dentro llama-kvex);
+  nvCOMP dal layout NVIDIA (env KVEX_NVCOMP_DIR, fallback wheel pip
+  nvidia-libnvcomp-cu13); i DLL nvcomp*.dll sono copiati in bin/Release.
+
+Verifica:
+
+- Unit test `kvex-host-attn-test` (riferimento CPU, tol 1e-2): 10/10 in
+  tutte le 4 combinazioni (F16/q8_0 x comp on/off), incluso il caso
+  rewind (reset con dati nuovi e n_kv piu' corto).
+- E2E byte-identity (llama-dense e qwen2-dense, -c 256 -n 32, prompt200):
+  comp ON e' byte-identico a comp OFF in F16 e in q8_0 (solo la riga di
+  timing differisce). Il round-trip LZ4 e' lossless per costruzione; la
+  identidade E2E conferma che il decompresso alimenta l'FA esattamente
+  come il grezzo.

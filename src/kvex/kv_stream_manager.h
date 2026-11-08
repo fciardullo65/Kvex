@@ -24,6 +24,10 @@ namespace kvex {
 struct kv_host_params {
     int block_size = 1024; // KV tokens per streaming block
     bool verbose   = false;
+    // LZ4 compressed KV in VRAM: the CPU compresses complete chunks at write
+    // time, the GPU decompresses them at attention time. off by default
+    bool    comp          = false;
+    int32_t comp_vram_mib = 0; // VRAM budget per cache in MiB (0 = worst case for the full ctx)
 };
 
 class kv_stream_manager {
@@ -77,6 +81,32 @@ private:
         void * v_f16[2];
     };
 
+    // compressed KV: LZ4 chunk metadata of one stream of one tensor (K or V)
+    struct comp_stream {
+        std::vector<uint64_t> off;      // device offset of each chunk in the arena
+        std::vector<uint32_t> n_comp;   // compressed size of each chunk
+        uint64_t used = 0;              // arena bytes used
+        int n_compressed = 0;           // tokens in complete chunks
+        int n_seen = -1;                // last observed n_kv (reset detection)
+    };
+
+    // per (cache, device) workspace for the compressed KV
+    struct device_comp {
+        size_t arena_size = 0;           // size of each (stream, tensor) arena
+        std::vector<void *> arena_k;     // one arena per cache stream
+        std::vector<void *> arena_v;
+        int max_chunks = 0;              // max chunks of one FA block
+        void * temp = nullptr;            // nvCOMP temp buffer
+        size_t temp_bytes = 0;
+        // nvCOMP per-call arrays, preallocated to max_chunks
+        void ** d_cptrs = nullptr;        // device pointers to the compressed chunks
+        void ** d_optrs = nullptr;        // device pointers to the output buffers
+        size_t * d_csz = nullptr;         // compressed sizes
+        size_t * d_osz = nullptr;         // output buffer sizes
+        size_t * d_asz = nullptr;         // actual decompressed sizes
+        void * d_status = nullptr;        // nvcompStatus_t array
+    };
+
     struct cache_entry {
         int n_stream;             // stream count of the cache
         int64_t k_stream_stride;  // bytes per stream (cache k tensor nb[2])
@@ -92,6 +122,25 @@ private:
         // 2 slots per device so the copy of the next block overlaps the
         // kernel of the current block on the compute stream
         std::unordered_map<int, device_staging> staging;
+        // compressed KV (params.comp): chunking of the host store
+        int    cblk_k = 0;            // tokens per compressed chunk (divides block_size)
+        int    cblk_v = 0;
+        size_t bpt_k = 0;              // host store bytes per token
+        size_t bpt_v = 0;
+        size_t chunk_raw_k = 0;        // raw bytes per chunk
+        size_t chunk_raw_v = 0;
+        size_t chunk_bound_k = 0;      // LZ4_compressBound of one chunk
+        size_t chunk_bound_v = 0;
+        int    max_chunks = 0;         // max chunks of one FA block (K or V)
+        std::vector<comp_stream> cs_k;  // compressed state per cache stream
+        std::vector<comp_stream> cs_v;
+        std::unordered_map<int, device_comp> comp_dev;
+        // host scratch for compression and the nvCOMP calls
+        char * h_comp = nullptr;        // LZ4 output buffer (largest chunk bound)
+        void ** h_cptrs = nullptr;
+        void ** h_optrs = nullptr;
+        size_t * h_csz = nullptr;
+        size_t * h_osz = nullptr;
     };
 
     struct layer_entry {
@@ -99,6 +148,19 @@ private:
         const void * v;
         int32_t cache_id;
     };
+
+    // compressed KV helpers. stream is the compute stream (void so the header
+    // stays CUDA-free); return false on error
+    void comp_rewind(cache_entry & c, int s_abs);
+    bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
+    bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
+                              int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
+                              void * arena, size_t arena_size, int n_kv_new, void * stream);
+    bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
+                           int s_abs, int n_kv_new, void * stream);
+    bool load_block_comp(cache_entry & c, int dev, const device_staging & stg,
+                         const char * k_s, const char * v_s, int s_abs,
+                         int b_idx, int n_kv_s, int slot, void * stream);
 
     kv_host_params params;
     bool initialized = false;

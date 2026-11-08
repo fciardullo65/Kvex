@@ -42,7 +42,9 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                             /* Kvex Module B */
                      bool   kv_host_attn = false,
-                  int32_t   kv_host_block_size = 0);
+                  int32_t   kv_host_block_size = 0,
+                     bool   kvex_comp_kv = false,
+                  int32_t   kvex_comp_vram_mib = 0);
 
     ~llama_memory_hybrid() = default;
 

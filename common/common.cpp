@@ -1787,6 +1787,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.kv_host_block_size = params.kv_host_block_size;
     cparams.kv_host_attn       = params.kv_host_attn;
+    cparams.kvex_comp_kv       = params.kvex_comp_kv;
+    cparams.kvex_comp_vram_mib = params.kvex_comp_vram_mib;
 
     return cparams;
 }

@@ -602,6 +602,8 @@ struct common_params {
     // Kvex Module B: host-resident KV streaming attention (off by default)
     int32_t kv_host_block_size = 1024; // KV block size (tokens) streamed per H2D copy
     bool    kv_host_attn       = false; // enable host-resident KV streaming attention
+    bool    kvex_comp_kv       = false; // LZ4-compress the host KV cache in VRAM (requires kv_host_attn)
+    int32_t kvex_comp_vram_mib = 0;     // VRAM budget per cache in MiB for the compressed arena (0 = worst case)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

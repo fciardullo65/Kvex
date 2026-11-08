@@ -405,6 +405,8 @@ extern "C" {
         // head_dim 128, and no SWA/alibi/sinks/softcap. [EXPERIMENTAL]
         int32_t kv_host_block_size; // KV block size (tokens) streamed per H2D copy
         bool    kv_host_attn;       // enable host-resident KV streaming attention
+        bool    kvex_comp_kv;       // LZ4-compress the host KV cache in VRAM (requires kv_host_attn)
+        int32_t kvex_comp_vram_mib; // VRAM budget per cache in MiB for the compressed arena (0 = worst case)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

@@ -111,7 +111,7 @@ int main() {
         return 1;
     }
 
-    if (!kvex_kv_host_attn_init(block_size, false)) {
+    if (!kvex_kv_host_attn_init(block_size, false, 0)) {
         fprintf(stderr, "SMOKE FAIL: manager init failed\n");
         return 1;
     }

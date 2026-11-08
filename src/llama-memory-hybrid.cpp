@@ -31,7 +31,9 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                      bool   kv_host_attn,
-                  int32_t   kv_host_block_size) :
+                  int32_t   kv_host_block_size,
+                     bool   kvex_comp_kv,
+                  int32_t   kvex_comp_vram_mib) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -54,7 +56,9 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         "",
         kv_host_attn,
-        kv_host_block_size
+        kv_host_block_size,
+        kvex_comp_kv,
+        kvex_comp_vram_mib
     )),
     mem_recr(new llama_memory_recurrent(
         model,

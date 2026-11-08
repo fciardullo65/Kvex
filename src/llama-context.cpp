@@ -372,6 +372,8 @@ llama_context::llama_context(
 
     cparams.kv_host_attn       = params.kv_host_attn;
     cparams.kv_host_block_size = params.kv_host_block_size;
+    cparams.kvex_comp_kv       = params.kvex_comp_kv;
+    cparams.kvex_comp_vram_mib = params.kvex_comp_vram_mib;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -415,6 +417,9 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
     if (cparams.kv_host_attn) {
         LLAMA_LOG_INFO("%s: kv_host_attn        = true (block size %d)\n", __func__, cparams.kv_host_block_size);
+        if (cparams.kvex_comp_kv) {
+            LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget %d MiB per cache)\n", __func__, cparams.kvex_comp_vram_mib);
+        }
     }
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
@@ -4078,6 +4083,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.kv_host_block_size          =*/ 1024,
         /*.kv_host_attn                =*/ false,
+        /*.kvex_comp_kv                =*/ false,
+        /*.kvex_comp_vram_mib          =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

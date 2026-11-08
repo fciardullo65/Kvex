@@ -118,7 +118,7 @@ public:
                          bool           kv_host_attn = false,
                       int32_t        kv_host_block_size = 0,
                          bool           kvex_comp_kv = false,
-                      int32_t      kvex_comp_vram_mib = 0);
+                      double       kvex_comp_vram_mib = 0);
 
     ~llama_kv_cache() = default;
 

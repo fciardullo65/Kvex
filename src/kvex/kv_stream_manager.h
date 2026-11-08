@@ -27,7 +27,10 @@ struct kv_host_params {
     // LZ4 compressed KV in VRAM: the CPU compresses complete chunks at write
     // time, the GPU decompresses them at attention time. off by default
     bool    comp          = false;
-    int32_t comp_vram_mib = 0; // VRAM budget per cache in MiB (0 = worst case for the full ctx)
+    // VRAM budget per cache in MiB (fractional allowed), 0 = worst case for the
+    // full ctx. the rest of the worst case lives in a pinned RAM region that
+    // the chunks overflow into (no eviction, vram + ram covers the worst case)
+    double  comp_vram_mib = 0;
 };
 
 class kv_stream_manager {
@@ -81,23 +84,31 @@ private:
         void * v_f16[2];
     };
 
-    // compressed KV: LZ4 chunk metadata of one stream of one tensor (K or V)
+    // compressed KV: LZ4 chunk metadata of one stream of one tensor (K or V).
+    // the chunks are routed to the VRAM arena first, then to the pinned RAM
+    // region when the arena is full (vram + ram covers the worst case, so a
+    // chunk always fits somewhere: no eviction, no token drop)
     struct comp_stream {
-        std::vector<uint64_t> off;      // device offset of each chunk in the arena
+        std::vector<uint64_t> off;      // offset of each chunk in its tier region
         std::vector<uint32_t> n_comp;   // compressed size of each chunk
-        uint64_t used = 0;              // arena bytes used
+        std::vector<uint8_t> tier;      // 0 = VRAM arena, 1 = pinned RAM region
+        uint64_t used_vram = 0;         // bytes used in the VRAM arena
+        uint64_t used_ram  = 0;         // bytes used in the RAM region
         int n_compressed = 0;           // tokens in complete chunks
         int n_seen = -1;                // last observed n_kv (reset detection)
     };
 
     // per (cache, device) workspace for the compressed KV
     struct device_comp {
-        size_t arena_size = 0;           // size of each (stream, tensor) arena
-        std::vector<void *> arena_k;     // one arena per cache stream
+        size_t arena_size_k = 0;         // size of each (stream, tensor) VRAM arena (K)
+        size_t arena_size_v = 0;
+        std::vector<void *> arena_k;     // one VRAM arena per cache stream
         std::vector<void *> arena_v;
         int max_chunks = 0;              // max chunks of one FA block
         void * temp = nullptr;            // nvCOMP temp buffer
         size_t temp_bytes = 0;
+        void * ram_scratch = nullptr;     // device scratch for the H2D of the RAM-tier
+        size_t ram_scratch_bytes = 0;     // chunks of one FA block
         // nvCOMP per-call arrays, preallocated to max_chunks
         void ** d_cptrs = nullptr;        // device pointers to the compressed chunks
         void ** d_optrs = nullptr;        // device pointers to the output buffers
@@ -132,6 +143,14 @@ private:
         size_t chunk_bound_k = 0;      // LZ4_compressBound of one chunk
         size_t chunk_bound_v = 0;
         int    max_chunks = 0;         // max chunks of one FA block (K or V)
+        size_t worst_k = 0;            // worst case bytes per (stream, tensor) over the full ctx
+        size_t worst_v = 0;
+        size_t vram_k = 0;             // VRAM tier size per (stream, tensor)
+        size_t vram_v = 0;
+        size_t ram_size_k = 0;         // pinned RAM tier size per (stream, tensor), 0 = no RAM tier
+        size_t ram_size_v = 0;
+        std::vector<char *> ram_k;     // pinned RAM region per cache stream (K), host memory
+        std::vector<char *> ram_v;
         std::vector<comp_stream> cs_k;  // compressed state per cache stream
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
@@ -155,7 +174,9 @@ private:
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
-                              void * arena, size_t arena_size, int n_kv_new, void * stream);
+                              void * arena_vram, size_t vram_size,
+                              void * arena_ram,  size_t ram_size,
+                              int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int s_abs, int n_kv_new, void * stream);
     bool load_block_comp(cache_entry & c, int dev, const device_staging & stg,

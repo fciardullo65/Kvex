@@ -17,7 +17,7 @@ kvex::kv_stream_manager & manager() {
 
 extern "C" {
 
-bool kvex_kv_host_attn_init(int block_size, bool comp, int32_t comp_vram_mib) {
+bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib) {
     kvex::kv_host_params p;
     p.block_size      = block_size;
     p.comp            = comp;

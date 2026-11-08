@@ -87,7 +87,7 @@ llama_kv_cache::llama_kv_cache(
                bool         kv_host_attn,
                int32_t      kv_host_block_size,
                bool         kvex_comp_kv,
-               int32_t      kvex_comp_vram_mib) :
+               double       kvex_comp_vram_mib) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),

@@ -708,3 +708,49 @@ Verifica:
   timing differisce). Il round-trip LZ4 e' lossless per costruzione; la
   identidade E2E conferma che il decompresso alimenta l'FA esattamente
   come il grezzo.
+
+### 10.9 Punto 3: VRAM dinamica con overflow RAM (implementato)
+
+Design (confermato dall'utente): dual-tier per (stream, tensor). L'arena VRAM
+tiene la quota di budget; una regione RAM pinned preallocata tiene il resto
+del caso peggiore. I chunk overflowano in RAM quando l'arena VRAM e' piena:
+nessun evict, vram + ram copre il caso peggiore esatto quindi nessun token
+va perso. La decompressione resta uniforme per blocco FA: i chunk RAM del
+blocco sono contigui nella regione RAM, li si H2D compressi in un'unica copia
+in uno scratch device, e poi TUTTI i chunk del blocco (VRAM + RAM) si
+decomprimono in una sola chiamata nvcompBatchedLZ4DecompressAsync. Metadata
+del chunk: offset + flag tier. Rewind come prima (resetta entrambe le tier).
+
+- Sizing: worst per (stream, tensor) = n_max * ((bound + cblk + 15) / cblk)
+  (stessa formula dell'arena del Punto 2). VRAM = min(share, worst) con
+  share = budget MiB / (2 * n_stream); RAM = worst - VRAM + chunk_bound + 16.
+  Il margine +chunk_bound+16 e' necessario: se un chunk non entra in VRAM
+  (S_vram + 16 + nb > vram) e il totale resta nel caso peggiore
+  (S_vram + S_ram + 16 + nb <= worst, nb <= bound), allora
+  S_ram + 16 + nb <= worst - vram + bound + 16. Senza margine, un residuo
+  dell'arena VRAM piu' piccolo di un chunk frammenta lo split (preso dal
+  unit test: budget 1 MiB, "tiers full" a n_kv=4097).
+- Budget 0 (o >= worst): VRAM = worst, RAM = 0: comportamento identico al
+  Punto 2 (niente allocazioni pinned, niente scratch).
+- La RAM pinned si alloca una volta per cache (host memory, indipendente
+  dal device), lazily alla prima compressione; lo scratch e' per
+  (cache, device): max_chunks * (max bound + 16).
+- Il flag `--kvex-comp-vram` accetta ora MiB frazionari (double); la C API
+  init prende un double. Necessario per testare l'overflow sul modello di
+  test (worst ~128 KB per (stream, tensor)).
+- Costo RAM pinned: ~worst per (stream, tensor), dell'ordine della host
+  store gia' allocata (~190 MB per (stream, tensor) per il 27B q8_0 a
+  174k ctx).
+
+Verifica:
+
+- Unit test `kvex-host-attn-test` (riferimento CPU, tol 1e-2): 10/10 in
+  tutte le combinazioni: F16 comp off, F16 comp budget 0, F16 comp budget
+  1 MiB, q8_0 comp budget 0, q8_0 comp budget 1 MiB, head_dim 256 comp
+  budget 1 MiB (F16 e q8_0). Con budget 1 MiB l'overflow scatta in tutti i
+  casi con n_kv > ~250 token (VRAM tiene ~8 chunk = 256 token, il resto in
+  RAM: blocchi misti, coda parziale, multistream, rewind).
+- E2E byte-identity (llama-dense e qwen2-dense, -c 256 -n 32, prompt200):
+  comp+overflow (0.05 MiB: chunk K in RAM, chunk V in RAM in F16 / in VRAM
+  in q8_0) e' byte-identico a comp ON (VRAM piena) e a comp OFF, in F16 e
+  in q8_0.

@@ -125,19 +125,21 @@ int main(int argc, char ** argv) {
     int   n_head     = 16;
     int   n_head_kv  = 8;
     int   head_dim   = 128;
-    float tol        = 1e-2f;
-    bool  q8         = false;
-    bool  comp       = false;
+    float  tol       = 1e-2f;
+    bool   q8        = false;
+    bool   comp      = false;
+    double comp_vram = 0.0;
 
     for (int i = 1; i < argc; ++i) {
-        if      (!strcmp(argv[i], "-d")   && i + 1 < argc) { device     = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "-b")   && i + 1 < argc) { block_size = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "-nh")  && i + 1 < argc) { n_head     = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "-nhk") && i + 1 < argc) { n_head_kv  = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "-hd")  && i + 1 < argc) { head_dim   = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "-tol") && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
-        else if (!strcmp(argv[i], "--q8"))   { q8   = true; }
-        else if (!strcmp(argv[i], "--comp")) { comp = true; }
+        if      (!strcmp(argv[i], "-d")    && i + 1 < argc) { device     = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-b")    && i + 1 < argc) { block_size = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-nh")   && i + 1 < argc) { n_head     = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-nhk")  && i + 1 < argc) { n_head_kv  = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-hd")   && i + 1 < argc) { head_dim   = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-tol")  && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--q8"))    { q8        = true; }
+        else if (!strcmp(argv[i], "--comp"))  { comp      = true; }
+        else if (!strcmp(argv[i], "--comp-vram") && i + 1 < argc) { comp_vram = atof(argv[++i]); }
     }
 
     if (head_dim != 128 && head_dim != 256) {
@@ -146,7 +148,7 @@ int main(int argc, char ** argv) {
     }
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    if (!kvex_kv_host_attn_init(block_size, comp, 0)) {
+    if (!kvex_kv_host_attn_init(block_size, comp, comp_vram)) {
         fprintf(stderr, "TEST FAIL: manager init failed\n");
         return 1;
     }

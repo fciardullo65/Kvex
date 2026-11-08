@@ -33,7 +33,7 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   kv_host_attn,
                   int32_t   kv_host_block_size,
                      bool   kvex_comp_kv,
-                  int32_t   kvex_comp_vram_mib) :
+                  double    kvex_comp_vram_mib) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,

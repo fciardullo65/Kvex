@@ -35,6 +35,11 @@ namespace {
         } \
     } while (0)
 
+// headroom left free on each device in auto mode: transient allocations after
+// model load (activations, draft eval); the CUDA graph memory is already
+// reserved by the time the first compress runs
+constexpr size_t KVEX_VRAM_RESERVE = 512u << 20;
+
 } // namespace
 
 kv_stream_manager::~kv_stream_manager() {
@@ -196,20 +201,25 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
         const size_t n_max = (size_t) k_stream_stride / c.bpt_k;
         c.worst_k = n_max * ((c.chunk_bound_k + c.cblk_k + 15) / c.cblk_k);
         c.worst_v = n_max * ((c.chunk_bound_v + c.cblk_v + 15) / c.cblk_v);
-        // VRAM budget: the explicit MiB split evenly, or the worst case. The
+        // VRAM budget: the explicit MiB split evenly, the worst case, or auto
+        // (each device sized to its own free VRAM at the first compress). The
         // pinned RAM region takes the rest, so a chunk always fits somewhere
         // (no eviction, no token drop). The +chunk_bound+16 margin covers the
         // VRAM arena leftover that is too small for the next chunk: if a chunk
         // does not fit the VRAM arena (S_vram + 16 + nb > vram) while the total
         // stays within the worst case (S_vram + S_ram + 16 + nb <= worst) and
         // nb <= chunk_bound, then S_ram + 16 + nb <= worst - vram + chunk_bound + 16
-        size_t share = params.comp_vram_mib > 0.0 ?
-            (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_stream) :
-            std::max(c.worst_k, c.worst_v);
-        c.vram_k = std::min(c.worst_k, share);
-        c.vram_v = std::min(c.worst_v, share);
-        c.ram_size_k = c.vram_k < c.worst_k ? c.worst_k - c.vram_k + c.chunk_bound_k + 16 : 0;
-        c.ram_size_v = c.vram_v < c.worst_v ? c.worst_v - c.vram_v + c.chunk_bound_v + 16 : 0;
+        if (params.comp_vram_mib < 0.0) {
+            c.auto_vram = true;
+        } else {
+            size_t share = params.comp_vram_mib > 0.0 ?
+                (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_stream) :
+                std::max(c.worst_k, c.worst_v);
+            c.vram_k = std::min(c.worst_k, share);
+            c.vram_v = std::min(c.worst_v, share);
+            c.ram_size_k = c.vram_k < c.worst_k ? c.worst_k - c.vram_k + c.chunk_bound_k + 16 : 0;
+            c.ram_size_v = c.vram_v < c.worst_v ? c.worst_v - c.vram_v + c.chunk_bound_v + 16 : 0;
+        }
         c.ram_k.assign(n_stream, nullptr);
         c.ram_v.assign(n_stream, nullptr);
 
@@ -280,9 +290,68 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int s_abs) {
     }
 }
 
+bool kv_stream_manager::comp_auto_resolve(cache_entry & c) {
+    // size the VRAM arena of each device to the free VRAM of that device minus
+    // a reserve. free VRAM can only be queried for the current device, so the
+    // current device is switched per device and restored afterwards. this runs
+    // once at the first compress, after the model is fully loaded. the pinned
+    // RAM region covers the largest overflow, i.e. the device with the
+    // smallest arena
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        fprintf(stderr, "[KVEX] cudaGetDeviceCount failed\n");
+        return false;
+    }
+    int orig = 0;
+    const bool has_orig = cudaGetDevice(&orig) == cudaSuccess;
+    size_t free_override = 0;
+    const char * env = getenv("KVEX_AUTO_FREE_MIB");
+    if (env) {
+        // dev hook: fake the measured free VRAM in MiB
+        free_override = (size_t) (atof(env) * 1048576.0);
+    }
+    size_t min_k = (size_t) -1;
+    size_t min_v = (size_t) -1;
+    for (int d = 0; d < n_dev; ++d) {
+        size_t free = 0;
+        size_t total = 0;
+        if (free_override > 0) {
+            free = free_override;
+        } else if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] free VRAM query failed for device %d, sizing its arena to 0\n", d);
+            free = 0;
+        }
+        const size_t avail = free > KVEX_VRAM_RESERVE ? free - KVEX_VRAM_RESERVE : 0;
+        const size_t denom = 2 * (size_t) c.n_stream;
+        const size_t ak = std::min(c.worst_k, avail / denom);
+        const size_t av = std::min(c.worst_v, avail / denom);
+        c.auto_arena_k[d] = ak;
+        c.auto_arena_v[d] = av;
+        min_k = std::min(min_k, ak);
+        min_v = std::min(min_v, av);
+        fprintf(stderr, "[KVEX] auto VRAM: device %d free %zu MiB, arena %zu/%zu B per (stream, tensor) K/V\n",
+                d, free >> 20, ak, av);
+    }
+    if (has_orig && cudaSetDevice(orig) != cudaSuccess) {
+        fprintf(stderr, "[KVEX] device restore failed\n");
+        return false;
+    }
+    c.vram_k = min_k;
+    c.vram_v = min_v;
+    c.ram_size_k = c.vram_k < c.worst_k ? c.worst_k - c.vram_k + c.chunk_bound_k + 16 : 0;
+    c.ram_size_v = c.vram_v < c.worst_v ? c.worst_v - c.vram_v + c.chunk_bound_v + 16 : 0;
+    c.auto_resolved = true;
+    return true;
+}
+
 bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream) {
     if (c.comp_dev.find(dev) != c.comp_dev.end()) {
         return true;
+    }
+    if (c.auto_vram && !c.auto_resolved) {
+        if (!comp_auto_resolve(c)) {
+            return false;
+        }
     }
     cudaStream_t s = (cudaStream_t) stream;
 
@@ -302,15 +371,26 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
 
     device_comp dc;
-    dc.arena_size_k = c.vram_k;
-    dc.arena_size_v = c.vram_v;
+    if (c.auto_vram) {
+        const auto it_k = c.auto_arena_k.find(dev);
+        const auto it_v = c.auto_arena_v.find(dev);
+        if (it_k == c.auto_arena_k.end() || it_v == c.auto_arena_v.end()) {
+            fprintf(stderr, "[KVEX] auto VRAM arena missing for device %d\n", dev);
+            return false;
+        }
+        dc.arena_size_k = it_k->second;
+        dc.arena_size_v = it_v->second;
+    } else {
+        dc.arena_size_k = c.vram_k;
+        dc.arena_size_v = c.vram_v;
+    }
     dc.max_chunks = c.max_chunks;
     dc.arena_k.resize(c.n_stream, nullptr);
     dc.arena_v.resize(c.n_stream, nullptr);
     for (int i = 0; i < c.n_stream; ++i) {
-        if ((c.vram_k > 0 && cudaMalloc(&dc.arena_k[i], c.vram_k) != cudaSuccess) ||
-            (c.vram_v > 0 && cudaMalloc(&dc.arena_v[i], c.vram_v) != cudaSuccess)) {
-            fprintf(stderr, "[KVEX] compressed KV arena alloc failed (%zu/%zu bytes per arena, K/V)\n", c.vram_k, c.vram_v);
+        if ((dc.arena_size_k > 0 && cudaMalloc(&dc.arena_k[i], dc.arena_size_k) != cudaSuccess) ||
+            (dc.arena_size_v > 0 && cudaMalloc(&dc.arena_v[i], dc.arena_size_v) != cudaSuccess)) {
+            fprintf(stderr, "[KVEX] compressed KV arena alloc failed (%zu/%zu bytes per arena, K/V)\n", dc.arena_size_k, dc.arena_size_v);
             for (int j = 0; j < c.n_stream; ++j) {
                 if (dc.arena_k[j]) { cudaFree(dc.arena_k[j]); }
                 if (dc.arena_v[j]) { cudaFree(dc.arena_v[j]); }
@@ -366,7 +446,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
 
     c.comp_dev.emplace(dev, std::move(dc));
     fprintf(stderr, "[KVEX] compressed KV on device %d: VRAM %zu/%zu B, RAM %zu/%zu B per (stream, tensor), chunk %d/%d tokens (K/V)\n",
-            dev, c.vram_k, c.vram_v, c.ram_size_k, c.ram_size_v, c.cblk_k, c.cblk_v);
+            dev, dc.arena_size_k, dc.arena_size_v, c.ram_size_k, c.ram_size_v, c.cblk_k, c.cblk_v);
     return true;
 }
 

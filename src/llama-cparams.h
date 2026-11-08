@@ -63,7 +63,7 @@ struct llama_cparams {
     int32_t kv_host_block_size; // KV block size (tokens) streamed per H2D copy
     bool    kv_host_attn;       // enable host-resident KV streaming attention
     bool    kvex_comp_kv;       // LZ4-compress the host KV cache in VRAM (requires kv_host_attn)
-    double kvex_comp_vram_mib;    // VRAM budget per cache in MiB for the compressed arena (0 = worst case)
+    double kvex_comp_vram_mib;    // VRAM budget per cache in MiB for the compressed arena (0 = worst case, negative = auto)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

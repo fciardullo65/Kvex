@@ -28,8 +28,10 @@ struct kv_host_params {
     // time, the GPU decompresses them at attention time. off by default
     bool    comp          = false;
     // VRAM budget per cache in MiB (fractional allowed), 0 = worst case for the
-    // full ctx. the rest of the worst case lives in a pinned RAM region that
-    // the chunks overflow into (no eviction, vram + ram covers the worst case)
+    // full ctx, negative = auto: each device arena is sized to the free VRAM of
+    // its own device minus a reserve at the first compress. the rest of the
+    // worst case lives in a pinned RAM region that the chunks overflow into
+    // (no eviction, vram + ram covers the worst case)
     double  comp_vram_mib = 0;
 };
 
@@ -154,6 +156,10 @@ private:
         std::vector<comp_stream> cs_k;  // compressed state per cache stream
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
+        bool auto_vram = false;                // comp_vram_mib < 0: arenas sized per device
+        bool auto_resolved = false;            // the free VRAM of every device was measured
+        std::unordered_map<int, size_t> auto_arena_k; // per device VRAM arena size (auto mode)
+        std::unordered_map<int, size_t> auto_arena_v;
         // host scratch for compression and the nvCOMP calls
         char * h_comp = nullptr;        // LZ4 output buffer (largest chunk bound)
         void ** h_cptrs = nullptr;
@@ -171,6 +177,7 @@ private:
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
     void comp_rewind(cache_entry & c, int s_abs);
+    bool comp_auto_resolve(cache_entry & c);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,

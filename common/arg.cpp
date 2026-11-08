@@ -1702,9 +1702,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KVEX_COMP_KV"));
     add_opt(common_arg(
         {"--kvex-comp-vram"}, "N",
-        string_format("VRAM budget in MiB per cache for the compressed KV arena (Kvex, fractional allowed, 0 = worst case for the full ctx, default: %g)", params.kvex_comp_vram_mib),
+        string_format("VRAM budget in MiB per cache for the compressed KV arena (Kvex, fractional allowed, 0 = worst case for the full ctx, auto = free VRAM of each device minus a 512 MiB reserve, default: %g)", params.kvex_comp_vram_mib),
         [](common_params & params, const std::string & value) {
-            params.kvex_comp_vram_mib = std::stod(value);
+            params.kvex_comp_vram_mib = value == "auto" ? -1.0 : std::stod(value);
         }
     ).set_env("LLAMA_ARG_KVEX_COMP_VRAM"));
     add_opt(common_arg(

@@ -139,7 +139,7 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "-tol")  && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
         else if (!strcmp(argv[i], "--q8"))    { q8        = true; }
         else if (!strcmp(argv[i], "--comp"))  { comp      = true; }
-        else if (!strcmp(argv[i], "--comp-vram") && i + 1 < argc) { comp_vram = atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--comp-vram") && i + 1 < argc) { comp_vram = std::string(argv[++i]) == "auto" ? -1.0 : atof(argv[i]); }
     }
 
     if (head_dim != 128 && head_dim != 256) {

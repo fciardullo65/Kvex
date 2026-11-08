@@ -418,7 +418,11 @@ llama_context::llama_context(
     if (cparams.kv_host_attn) {
         LLAMA_LOG_INFO("%s: kv_host_attn        = true (block size %d)\n", __func__, cparams.kv_host_block_size);
         if (cparams.kvex_comp_kv) {
-            LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget %g MiB per cache)\n", __func__, cparams.kvex_comp_vram_mib);
+            if (cparams.kvex_comp_vram_mib < 0.0) {
+                LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget auto)\n", __func__);
+            } else {
+                LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget %g MiB per cache)\n", __func__, cparams.kvex_comp_vram_mib);
+            }
         }
     }
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);

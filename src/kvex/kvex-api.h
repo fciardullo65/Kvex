@@ -22,8 +22,9 @@ extern "C" {
 // initialize the global manager. idempotent. called from the llama KV cache.
 // comp: LZ4-compress the host KV cache in VRAM; the GPU decompresses it during
 // attention. comp_vram_mib: VRAM budget per cache in MiB for the compressed
-// arena (0 = worst case for the full context). the rest of the worst case
-// overflows into a pinned RAM region (no eviction)
+// arena (0 = worst case for the full context, negative = auto: each device
+// arena is sized to the free VRAM of its own device minus a reserve). the rest
+// of the worst case overflows into a pinned RAM region (no eviction)
 KVEX_API bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib);
 
 // register a KV cache (one per llama_kv_cache) and return its id

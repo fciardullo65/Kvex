@@ -754,3 +754,45 @@ Verifica:
   comp+overflow (0.05 MiB: chunk K in RAM, chunk V in RAM in F16 / in VRAM
   in q8_0) e' byte-identico a comp ON (VRAM piena) e a comp OFF, in F16 e
   in q8_0.
+
+### 10.10 Budget VRAM automatico (implementato)
+
+Motivazione: con 2 GPU la VRAM libera dopo il load del modello e' divisa
+in modo diseguale tra i device. Il budget esplicito di `--kvex-comp-vram`
+e' per device (totale = valore * n_devices), quindi per far stare il device
+piu' piccolo bisogna sprecare VRAM sul piu' grande. La modalita' auto usa
+tutta la libera.
+
+- Sintassi: `--kvex-comp-vram auto` (C API: `comp_vram_mib < 0`, sentinella
+  -1.0). Valori numerici e 0 invariati (retrocompatibile).
+- Risoluzione: alla prima compressione (dopo che pesi + CUDA graph sono gia'
+  allocati, quindi la misura e' significativa) il manager misura la VRAM
+  libera di OGNI device e dimensiona l'arena di ciascuno sulla sua libera:
+  arena per (stream, tensor) = min(worst, (libera - 512 MiB) / (2 * n_stream)).
+  La VRAM libera si puo' interrogare solo per il device corrente
+  (CUDA 13 ha rimosso la variante driver per-device di cuMemGetInfo), quindi
+  il device corrente viene commutato per device e ripristinato dopo; e' una
+  misura one-shot di sola osservazione, non una selezione: l'op resta sul
+  device scelto da ggml.
+- Regione RAM pinned: dimensionata per l'overflow massimo, cioe' il device
+  con l'arena piu' piccola: worst - min(arena) + chunk_bound + 16. Nessun
+  evict.
+- Riserva: 512 MiB per device (costante KVEX_VRAM_RESERVE), margine per le
+  allocazioni transitorie post-load (attivazioni, draft eval); la memoria
+  dei CUDA graph e' gia' riservata al momento della misura.
+- Degradazione: device con libera < riserva -> arena 0, tutti i suoi chunk
+  in RAM; il sizing della RAM lo copre (min_arena = 0 -> RAM = worst).
+- Dev hook: l'env var KVEX_AUTO_FREE_MIB finge la VRAM libera misurata (MiB,
+  per tutti i device), per forzare l'overflow in auto nei test.
+- Nota: il valore del flag esplicito resta per device; "auto" e' l'unico modo
+  per sfruttare split diseguali senza OOM.
+
+Verifica:
+
+- Unit test 10/10: auto con VRAM reale (arena = worst, RAM = 0, tutti i
+  casi) e auto con KVEX_AUTO_FREE_MIB=520 (arena 4 MiB per (stream, tensor),
+  overflow forzato in tutti i casi: blocchi misti, coda parziale,
+  multistream, rewind). Matrice fissa invariata: 10/10 in tutte le 8
+  combinazioni (F16/q8_0 x comp off/budget 0/budget 1 MiB, hd 128/256).
+- E2E byte-identity: casi G/H `--kvex-comp-vram auto` byte-identici a comp
+  ON e comp OFF su llama-dense e qwen2-dense (F16 e q8_0).

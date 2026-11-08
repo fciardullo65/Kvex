@@ -44,8 +44,11 @@ public:
 
     // the host KV store is owned by the llama KV cache; the manager only
     // tracks base pointers, per-stream strides and valid KV counts
+    // k_q8/v_q8: whether the host K/V store is q8_0 (else F16); only these two
+    // types are supported by the streaming kernel
     int32_t register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
-                           int n_head, int n_head_kv, int head_dim);
+                           int n_head, int n_head_kv, int head_dim,
+                           bool k_q8, bool v_q8);
     int32_t register_layer(const void * k, const void * v, int32_t cache_id);
     int32_t handle_for(const void * k) const;
     // s0: first stream of the ubatch; the graph K/V view covers streams s0..s0+n_stream-1
@@ -64,8 +67,14 @@ public:
 
 private:
     struct device_staging {
-        void * k[2];
-        void * v[2];
+        // 2 slots per tensor so the copy of the next block overlaps the kernel
+        // of the current block on the compute stream
+        // _q8:  raw q8_0 H2D destination, null when that tensor is F16
+        // _f16: F16 H2D destination (tensor is F16) or dequant output (q8_0)
+        void * k_q8[2];
+        void * v_q8[2];
+        void * k_f16[2];
+        void * v_f16[2];
     };
 
     struct cache_entry {
@@ -75,6 +84,8 @@ private:
         int n_head;
         int n_head_kv;
         int head_dim;
+        bool k_q8;                // host K store is q8_0 (else F16)
+        bool v_q8;                // host V store is q8_0 (else F16)
         int s0;                   // stream range of the current ubatch
         int ns;
         std::vector<int> n_kv;    // valid KV count per cache stream

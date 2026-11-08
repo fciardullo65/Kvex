@@ -5,6 +5,13 @@
 // -INFINITY for device code, independent of the host math headers
 #define KVEX_FA_NEG_INF __int_as_float(0xff800000)
 
+// q8_0 block, layout identical to ggml's block_q8_0 (a half delta + 32 int8)
+struct kvex_q8_0_block {
+    half   d;
+    int8_t qs[32];
+};
+static_assert(sizeof(kvex_q8_0_block) == 34, "q8_0 block must be 34 bytes");
+
 // block-wide reduction over up to 8 warps (256 threads)
 // red[] holds the per-warp slots red[0..n_warps-1] plus the broadcast slot red[n_warps]
 // back-to-back calls are safe: the broadcast slot is disjoint from the
@@ -147,6 +154,20 @@ __global__ void kvex_fa_reset_kernel(
     }
 }
 
+// dequantize one q8_0 KV block to F16; the head_dim is a multiple of 32, so the
+// 32-element q8_0 blocks align with the d axis of the (p, h, d) layout
+__global__ void kvex_fa_dequant_q8_kernel(
+        const kvex_q8_0_block * __restrict__ in,
+        half * __restrict__ out,
+        int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const kvex_q8_0_block & b = in[i >> 5];
+        out[i] = __float2half(__half2float(b.d) * (float) b.qs[i & 31]);
+    }
+}
+
 void kvex_fa_launch_block(const float * Q, const half * K_blk, const half * V_blk,
         float * Acc, float * M_State, float * L_State, float scale,
         int n_q, int n_head, int n_head_kv, int head_dim, int B_actual,
@@ -174,4 +195,10 @@ void kvex_fa_launch_reset(float * Acc, float * M_State, float * L_State,
     const size_t total = n_acc > n_m ? n_acc : n_m;
     const int threads  = 256;
     kvex_fa_reset_kernel<<<(total + threads - 1) / threads, threads, 0, s>>>(Acc, M_State, L_State, n_acc, n_m);
+}
+
+void kvex_fa_launch_dequant_q8(const void * K_q8, half * K_f16, int n_elems, cudaStream_t s) {
+    const int threads = 256;
+    const int blocks  = (n_elems + threads - 1) / threads;
+    kvex_fa_dequant_q8_kernel<<<blocks, threads, 0, s>>>((const kvex_q8_0_block *) K_q8, K_f16, n_elems);
 }

@@ -35,6 +35,32 @@ static float rand_f32() {
     return ((rng_state >> 8) & 0xffffff) / (float) 0x1000000 - 1.0f;
 }
 
+// q8_0 block, layout identical to ggml's block_q8_0 (a half delta + 32 int8)
+struct q8_0_block {
+    half   d;
+    int8_t qs[32];
+};
+static_assert(sizeof(q8_0_block) == 34, "q8_0 block must be 34 bytes");
+
+// quantize 32 floats to one q8_0 block (matches ggml's q8_0 row quantization)
+static void quantize_q8_0_block(const float * x, q8_0_block & y) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        amax = fmaxf(amax, fabsf(x[i]));
+    }
+    const float d  = amax / 127.0f;
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+    y.d = __float2half(d);
+    for (int i = 0; i < 32; ++i) {
+        y.qs[i] = (int8_t) llroundf(x[i] * id);
+    }
+}
+
+// dequantize one q8_0 element to F16 (same math as the manager's kernel)
+static inline half dequant_q8_0(const q8_0_block * b, int i) {
+    return __float2half(__half2float(b->d) * (float) b->qs[i & 31]);
+}
+
 // naive F32 reference.
 // Q:   [n_stream, n_q, n_head, head_dim],  (s,i,h,d) at s*n_q*n_head*head_dim + i*n_head*head_dim + h*head_dim + d
 // K/V: [n_stream, n_kv_max, n_head_kv, head_dim], (s,p,kv_h,d) at s*kv_stride + p*n_head_kv*head_dim + kv_h*head_dim + d
@@ -100,6 +126,7 @@ int main(int argc, char ** argv) {
     int   n_head_kv  = 8;
     int   head_dim   = 128;
     float tol        = 1e-2f;
+    bool  q8         = false;
 
     for (int i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "-d")   && i + 1 < argc) { device     = atoi(argv[++i]); }
@@ -108,6 +135,7 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "-nhk") && i + 1 < argc) { n_head_kv  = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-hd")  && i + 1 < argc) { head_dim   = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-tol") && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--q8")) { q8 = true; }
     }
 
     if (head_dim != 128 && head_dim != 256) {
@@ -125,18 +153,48 @@ int main(int argc, char ** argv) {
 
     // n_stream_cache: streams of the cache; s0/ns: stream range of the ubatch.
     // the K/V buffer covers all cache streams; only the ubatch streams are attended.
-    auto run_case = [&](const char * name, int n_stream_cache, int s0, int ns, const std::vector<int> & n_kv, int n_q, int dev) {
-        const int    n_kv_max = *std::max_element(n_kv.begin(), n_kv.end());
+    auto run_case = [&](const char * name, int n_stream_cache, int s0, int ns, const std::vector<int> & n_kv, int n_q, int dev, bool q8) {
+        const int     n_kv_max = *std::max_element(n_kv.begin(), n_kv.end());
         const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
         const size_t  kv_elems  = (size_t) n_stream_cache * kv_stride;
-        const size_t  kv_bytes  = kv_elems * sizeof(half);
 
-        half * K = nullptr, * V = nullptr;
-        cudaMallocHost(&K, kv_bytes);
-        cudaMallocHost(&V, kv_bytes);
-        for (size_t i = 0; i < kv_elems; ++i) {
-            K[i] = __float2half(rand_f32());
-            V[i] = __float2half(rand_f32());
+        // host store the manager reads: F16 or q8_0
+        void * K = nullptr, * V = nullptr;
+        // F16 copy of the store for the CPU reference (== the store when F16)
+        half * K_ref = nullptr, * V_ref = nullptr;
+
+        if (q8) {
+            const size_t kv_blocks = kv_elems / 32;
+            q8_0_block * Kq = nullptr;
+            q8_0_block * Vq = nullptr;
+            cudaMallocHost(&Kq, kv_blocks * sizeof(q8_0_block));
+            cudaMallocHost(&Vq, kv_blocks * sizeof(q8_0_block));
+            cudaMallocHost(&K_ref, kv_elems * sizeof(half));
+            cudaMallocHost(&V_ref, kv_elems * sizeof(half));
+            K = Kq;
+            V = Vq;
+            for (size_t i = 0; i < kv_blocks; ++i) {
+                float xk[32], xv[32];
+                for (int j = 0; j < 32; ++j) {
+                    xk[j] = rand_f32();
+                    xv[j] = rand_f32();
+                }
+                quantize_q8_0_block(xk, Kq[i]);
+                quantize_q8_0_block(xv, Vq[i]);
+                for (int j = 0; j < 32; ++j) {
+                    K_ref[i * 32 + j] = dequant_q8_0(&Kq[i], j);
+                    V_ref[i * 32 + j] = dequant_q8_0(&Vq[i], j);
+                }
+            }
+        } else {
+            cudaMallocHost(&K, kv_elems * sizeof(half));
+            cudaMallocHost(&V, kv_elems * sizeof(half));
+            K_ref = (half *) K;
+            V_ref = (half *) V;
+            for (size_t i = 0; i < kv_elems; ++i) {
+                K_ref[i] = __float2half(rand_f32());
+                V_ref[i] = __float2half(rand_f32());
+            }
         }
 
         const size_t q_elems = (size_t) ns * n_q * n_head * head_dim;
@@ -162,9 +220,9 @@ int main(int argc, char ** argv) {
         cudaMemcpy(q_dev, Q, q_elems * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemset(out_dev, 0, q_elems * sizeof(float));
 
-        const int64_t k_stream_stride_bytes = (int64_t) kv_stride * sizeof(half);
+        const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
         int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, k_stream_stride_bytes, k_stream_stride_bytes,
-                                                            n_head, n_head_kv, head_dim);
+                                                            n_head, n_head_kv, head_dim, q8, q8);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
         bool pass = false;
@@ -189,7 +247,7 @@ int main(int argc, char ** argv) {
 
             // the reference reads the ubatch streams s0..s0+ns-1 of the cache
             float * ref = (float *) malloc(q_elems * sizeof(float));
-            reference_attn(Q, K + (size_t) s0 * kv_stride, V + (size_t) s0 * kv_stride,
+            reference_attn(Q, K_ref + (size_t) s0 * kv_stride, V_ref + (size_t) s0 * kv_stride,
                     ref, ns, n_kv.data(), n_q, n_head, n_head_kv, head_dim, kv_stride, scale);
 
             max_err = 0.0f;
@@ -216,25 +274,29 @@ int main(int argc, char ** argv) {
         free(Q);
         cudaFreeHost(K);
         cudaFreeHost(V);
+        if (q8) {
+            cudaFreeHost(K_ref);
+            cudaFreeHost(V_ref);
+        }
         cudaFree(q_dev);
         cudaFree(out_dev);
     };
 
-    run_case("decode n_kv=4097",   1, 0, 1, { 4097 },        1, device);
-    run_case("decode n_kv=32768",  1, 0, 1, { 32768 },       1, device);
-    run_case("decode n_kv=131072", 1, 0, 1, { 131072 },      1, device);
-    run_case("prefill n_kv=512",   1, 0, 1, { 512 },         64, device);
-    run_case("sd n_kv=4100",       1, 0, 1, { 4096 + 4 },    4, device);
-    run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device);
-    run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device);
+    run_case("decode n_kv=4097",   1, 0, 1, { 4097 },        1, device, q8);
+    run_case("decode n_kv=32768",  1, 0, 1, { 32768 },       1, device, q8);
+    run_case("decode n_kv=131072", 1, 0, 1, { 131072 },      1, device, q8);
+    run_case("prefill n_kv=512",   1, 0, 1, { 512 },         64, device, q8);
+    run_case("sd n_kv=4100",       1, 0, 1, { 4096 + 4 },    4, device, q8);
+    run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device, q8);
+    run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device, q8);
 
     // dual device: the same case on every CUDA device; the staging of each
     // device is allocated lazily on first use, exactly as in the real op
     int n_dev = 0;
     cudaGetDeviceCount(&n_dev);
     for (int d = 0; d < n_dev; ++d) {
-        std::string name = "dual device " + std::to_string(d);
-        run_case(name.c_str(), 1, 0, 1, { 2048 }, 1, d);
+        std::string name = (q8 ? "dual device q8 " : "dual device ") + std::to_string(d);
+        run_case(name.c_str(), 1, 0, 1, { 2048 }, 1, d, q8);
     }
 
     printf("\n%d/%d cases passed\n", n_pass, n_pass + n_fail);

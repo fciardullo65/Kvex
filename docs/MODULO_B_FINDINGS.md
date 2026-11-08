@@ -485,3 +485,65 @@ nessun op hook esiste: zero impatto.
   dell'attention sotto CUDA graph replay (output costante); la correctness
   reale e' data dai test a livello manager (sez. 4/7) + dalla validazione
   27B di questa sezione, ora con graph disabilitati (bug E).
+
+---
+
+## 9. Abilitazione KV q8_0 (Step 3)
+
+Obiettivo: supportare la cache KV in q8_0 con host-KV streaming, raddoppiando
+la capacita' di contesto a parita' di RAM host (q8_0 = 34 byte per 32 elem,
+~0.53x di F16).
+
+### 9.1 Design: tipi K/V indipendenti
+
+- Gate nel costruttore della cache: accetta F16 e Q8_0 per K e V
+  indipendentemente (es. K q8_0 + V f16); ogni altro tipo -> fallback a F16
+  con warning esplicito.
+- Il buffer host KV e' alloccato nel tipo della cache; la scrittura e' il
+  `ggml_set_rows` standard F32 -> tipo cache (già in llama.cpp, costo zero).
+- Percorso di lettura: i byte q8_0 salgono in VRAM via H2D, poi un kernel
+  dedicato `kvex_fa_dequant_q8` (q8_0 -> F16) li dequantizza nello staging
+  F16; il kernel FA F16 esistente e' **invariato** (garantisce bit-identity
+  del percorso F16 e segue il pattern `need_f16_K/V -> to_fp16` di FA
+  standard, `fattn-common.cuh`).
+- Il percorso F16 del manager resta byte-identico: il lambda `load_block` in
+  `attn()` fa esattamente le chiamate H2D originali (stesso ordine/size) quando
+  il tipo e' F16; la dequant viene inserita solo per q8_0.
+- Layout q8_0: `block_q8_0 = {half d; int8_t qs[32];}` = 34 byte / 32 elem;
+  quantizzazione lungo l'asse d (head_dim), che per 128/256 e' multiplo di 32
+  quindi i blocchi sono allineati; byte per token =
+  `n_head_kv * (head_dim/32) * 34`.
+- `kvex_q8_0_block` (34 byte, static_assert) e' locale al file del kernel,
+  nessuna dipendenza da ggml.
+
+### 9.2 Bug F: backend CPU dichiara supporto per l'op hook
+
+Sintomo: q8_0 + `--kv-host-attn` crasha con `ggml_get_n_tasks: op not
+implemented: KV_HOST_ATTN` (abort nel compute CPU), mentre F16 funzionava.
+
+Root cause: `ggml_backend_cpu_device_supports_op` (ggml-cpu.cpp) ritorna
+`true` per ogni op non esplicitato (caso `default`). Questo include l'op
+hook `KV_HOST_ATTN`, che solo il backend che registra l'handler (CUDA) sa
+calcolare. Lo scheduler poteva quindi instradare l'op sul backend CPU
+(espansione adiacenti / "most supported inputs"), che poi abortiva perche'
+non ne ha l'implementazione.
+
+Fix: il backend CPU rifiuta esplicitamente `KV_HOST_ATTN` (caso dedicato che
+ritorna `false`), cosi' lo scheduler la instrada solo sul backend con
+handler. Il fix e' generale: copre anche i casi in cui l'op poteva finire su
+un backend senza implementazione.
+
+### 9.3 Verifica
+
+- Build verde incrementale (VS2022 Release, CUDA 86;89).
+- Test unitari 9/9 PASS per F16 hd128, F16 hd256, q8_0 hd128, q8_0 hd256
+  (reference CPU F32, tol 1e-2; q8_0 max_err <= 1e-5).
+- Smoke OK (max_err ~2e-6).
+- E2E modello di test (llama-dense, `-ngl 99 -c 256 -fa on -n 32 --temp 0
+  --seed 42`): q8_0 ON (`--kv-host-attn`) == q8_0 OFF byte-identici (il
+  riferimento q8_0 e' il FA standard q8_0 con Kvex spento); F16 ON == F16 OFF
+  byte-identici (nessun regression dal fix CPU). Staging log conferma "with
+  q8_0 slots".
+- Nota: il confronto ON vs OFF a parita' di quantizzazione e' il check di
+  correctness; q8_0 e' lossy rispetto a F16, quindi il riferimento e' il FA
+  standard q8_0, non il riferimento F16.

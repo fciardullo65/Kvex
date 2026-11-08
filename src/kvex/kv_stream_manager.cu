@@ -55,11 +55,17 @@ void kv_stream_manager::shutdown() {
         for (auto & entry : c.staging) {
             cudaSetDevice(entry.first);
             for (int i = 0; i < 2; ++i) {
-                if (entry.second.k[i]) {
-                    cudaFree(entry.second.k[i]);
+                if (entry.second.k_q8[i]) {
+                    cudaFree(entry.second.k_q8[i]);
                 }
-                if (entry.second.v[i]) {
-                    cudaFree(entry.second.v[i]);
+                if (entry.second.v_q8[i]) {
+                    cudaFree(entry.second.v_q8[i]);
+                }
+                if (entry.second.k_f16[i]) {
+                    cudaFree(entry.second.k_f16[i]);
+                }
+                if (entry.second.v_f16[i]) {
+                    cudaFree(entry.second.v_f16[i]);
                 }
             }
         }
@@ -76,7 +82,8 @@ bool kv_stream_manager::is_initialized() const {
 }
 
 int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
-                                          int n_head, int n_head_kv, int head_dim) {
+                                          int n_head, int n_head_kv, int head_dim,
+                                          bool k_q8, bool v_q8) {
     if (!initialized || n_stream <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
         return -1;
     }
@@ -88,6 +95,11 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
         fprintf(stderr, "[KVEX] invalid head counts (%d/%d)\n", n_head, n_head_kv);
         return -1;
     }
+    // q8_0 quantizes in 32-element blocks, so the head_dim must be a multiple of 32
+    if ((k_q8 || v_q8) && head_dim % 32 != 0) {
+        fprintf(stderr, "[KVEX] q8_0 KV requires a head_dim that is a multiple of 32 (got %d)\n", head_dim);
+        return -1;
+    }
 
     cache_entry c;
     c.n_stream        = n_stream;
@@ -96,6 +108,8 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
     c.n_head          = n_head;
     c.n_head_kv       = n_head_kv;
     c.head_dim        = head_dim;
+    c.k_q8            = k_q8;
+    c.v_q8            = v_q8;
     c.s0              = 0;
     c.ns              = 0;
     c.n_kv.resize(n_stream, 0);
@@ -164,29 +178,36 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     KVEX_CUDA_CHECK(cudaGetDevice(&dev), false);
 
     // the staging is device memory: allocate it on first use per device
+    // the F16 slots are always allocated; the q8_0 slots only when that store
+    // is q8_0 (the dequant output lands in the F16 slot)
     auto it = c.staging.find(dev);
     if (it == c.staging.end()) {
-        const size_t slot_bytes = (size_t) params.block_size * (size_t) c.n_head_kv * (size_t) c.head_dim * sizeof(half);
+        const size_t slot_f16 = (size_t) params.block_size * (size_t) c.n_head_kv * (size_t) c.head_dim * sizeof(half);
+        const size_t slot_q8  = (size_t) params.block_size * (size_t) c.n_head_kv * ((size_t) c.head_dim / 32) * 34;
         device_staging stg;
-        for (int i = 0; i < 2; ++i) {
-            stg.k[i] = nullptr;
-            stg.v[i] = nullptr;
-            if (cudaMalloc(&stg.k[i], slot_bytes) != cudaSuccess ||
-                cudaMalloc(&stg.v[i], slot_bytes) != cudaSuccess) {
-                for (int j = 0; j <= i; ++j) {
-                    if (stg.k[j]) {
-                        cudaFree(stg.k[j]);
-                    }
-                    if (stg.v[j]) {
-                        cudaFree(stg.v[j]);
-                    }
-                }
-                fprintf(stderr, "[KVEX] staging alloc failed (%zu bytes per slot)\n", slot_bytes);
-                return false;
-            }
+        bool ok = true;
+        for (int i = 0; i < 2 && ok; ++i) {
+            stg.k_q8[i]  = nullptr;
+            stg.v_q8[i]  = nullptr;
+            stg.k_f16[i] = nullptr;
+            stg.v_f16[i] = nullptr;
+            if (c.k_q8) { ok = (cudaMalloc(&stg.k_q8[i], slot_q8) == cudaSuccess); }
+            if (ok && c.v_q8) { ok = (cudaMalloc(&stg.v_q8[i], slot_q8) == cudaSuccess); }
+            if (ok) { ok = (cudaMalloc(&stg.k_f16[i], slot_f16) == cudaSuccess); }
+            if (ok) { ok = (cudaMalloc(&stg.v_f16[i], slot_f16) == cudaSuccess); }
         }
-        fprintf(stderr, "[KVEX] cache %d: staging allocated on device %d (%zu bytes per slot)\n",
-                l.cache_id, dev, slot_bytes);
+        if (!ok) {
+            for (int j = 0; j < 2; ++j) {
+                if (stg.k_q8[j]) { cudaFree(stg.k_q8[j]); }
+                if (stg.v_q8[j]) { cudaFree(stg.v_q8[j]); }
+                if (stg.k_f16[j]) { cudaFree(stg.k_f16[j]); }
+                if (stg.v_f16[j]) { cudaFree(stg.v_f16[j]); }
+            }
+            fprintf(stderr, "[KVEX] staging alloc failed (%zu bytes per F16 slot)\n", slot_f16);
+            return false;
+        }
+        fprintf(stderr, "[KVEX] cache %d: staging allocated on device %d (%zu bytes per F16 slot%s)\n",
+                l.cache_id, dev, slot_f16, (c.k_q8 || c.v_q8) ? ", with q8_0 slots" : "");
         it = c.staging.emplace(dev, stg).first;
     }
     const device_staging & stg = it->second;
@@ -217,6 +238,31 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     KVEX_CUDA_CHECK(cudaMallocAsync(&mst, n_m * sizeof(float), s), false);
     KVEX_CUDA_CHECK(cudaMallocAsync(&lst, n_m * sizeof(float), s), false);
 
+    // load one KV block of a single tensor (K or V) into the staging slots for
+    // block b_idx. if the store is q8_0, copy the q8_0 bytes then dequantize
+    // them into the F16 slot; otherwise copy the F16 bytes straight into the
+    // F16 slot (byte-identical to the original single-type copy)
+    const auto load_block = [&](bool is_q8, const char * hp, void * q8_slot, void * f16_slot,
+                                int b_idx, int n_act) -> bool {
+        const size_t elems_per_token = (size_t) n_head_kv * (size_t) hd;
+        const size_t bytes_per_token = is_q8 ? (elems_per_token / 32) * 34 : elems_per_token * sizeof(half);
+        const size_t off = (size_t) b_idx * block * bytes_per_token;
+        const size_t nb  = (size_t) n_act * bytes_per_token;
+        if (is_q8) {
+            if (cudaMemcpyAsync(q8_slot, hp + off, nb, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] H2D copy failed (q8_0 block %d)\n", b_idx);
+                return false;
+            }
+            kvex_fa_launch_dequant_q8(q8_slot, (half *) f16_slot, n_act * (int) elems_per_token, s);
+        } else {
+            if (cudaMemcpyAsync(f16_slot, hp + off, nb, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] H2D copy failed (F16 block %d)\n", b_idx);
+                return false;
+            }
+        }
+        return true;
+    };
+
     for (int st = 0; st < c.ns; ++st) {
         const int s_abs  = c.s0 + st;
         const int n_kv_s = c.n_kv[s_abs];
@@ -237,24 +283,28 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
         const int n_blocks = (n_kv_s + block - 1) / block;
 
         // load block 0 into slot 0 before the loop starts
-        {
-            const size_t nb = (size_t) std::min(block, n_kv_s) * (size_t) n_head_kv * (size_t) hd * sizeof(half);
-            KVEX_CUDA_CHECK(cudaMemcpyAsync(stg.k[0], k_s, nb, cudaMemcpyHostToDevice, s), false);
-            KVEX_CUDA_CHECK(cudaMemcpyAsync(stg.v[0], v_s, nb, cudaMemcpyHostToDevice, s), false);
+        if (!load_block(c.k_q8, k_s, stg.k_q8[0], stg.k_f16[0], 0, std::min(block, n_kv_s))) {
+            return false;
+        }
+        if (!load_block(c.v_q8, v_s, stg.v_q8[0], stg.v_f16[0], 0, std::min(block, n_kv_s))) {
+            return false;
         }
 
         for (int b = 0; b < n_blocks; ++b) {
             // prefetch block b+1 into the other slot; everything is enqueued on
             // s, so the copy into slot (b+1)&1 cannot race the kernel of b&1
             if (b + 1 < n_blocks) {
-                const size_t nb  = (size_t) std::min(block, n_kv_s - (b + 1) * block) * (size_t) n_head_kv * (size_t) hd * sizeof(half);
-                const size_t off = (size_t) (b + 1) * block * (size_t) n_head_kv * (size_t) hd * sizeof(half);
-                KVEX_CUDA_CHECK(cudaMemcpyAsync(stg.k[(b + 1) & 1], k_s + off, nb, cudaMemcpyHostToDevice, s), false);
-                KVEX_CUDA_CHECK(cudaMemcpyAsync(stg.v[(b + 1) & 1], v_s + off, nb, cudaMemcpyHostToDevice, s), false);
+                const int n_act = std::min(block, n_kv_s - (b + 1) * block);
+                if (!load_block(c.k_q8, k_s, stg.k_q8[(b + 1) & 1], stg.k_f16[(b + 1) & 1], b + 1, n_act)) {
+                    return false;
+                }
+                if (!load_block(c.v_q8, v_s, stg.v_q8[(b + 1) & 1], stg.v_f16[(b + 1) & 1], b + 1, n_act)) {
+                    return false;
+                }
             }
 
             const int b_act = std::min(block, n_kv_s - b * block);
-            kvex_fa_launch_block(q_s, (const half *) stg.k[b & 1], (const half *) stg.v[b & 1],
+            kvex_fa_launch_block(q_s, (const half *) stg.k_f16[b & 1], (const half *) stg.v_f16[b & 1],
                     acc, mst, lst, scale,
                     n_q, n_head, n_head_kv, hd, b_act, b * block, n_kv_s - n_q,
                     q_nb1_el, q_nb2_el, (size_t) block, s);

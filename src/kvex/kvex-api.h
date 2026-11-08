@@ -23,8 +23,10 @@ extern "C" {
 KVEX_API bool kvex_kv_host_attn_init(int block_size, bool verbose);
 
 // register a KV cache (one per llama_kv_cache) and return its id
+// k_q8/v_q8: whether the host K/V store is q8_0 (else F16)
 KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
-                                                  int n_head, int n_head_kv, int head_dim);
+                                                  int n_head, int n_head_kv, int head_dim,
+                                                  bool k_q8, bool v_q8);
 
 // register an attention layer of a cache; returns the per-layer handle
 // embedded in the GGML_OP_KV_HOST_ATTN op

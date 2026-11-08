@@ -46,3 +46,8 @@ void kvex_fa_launch_finalize(const float * Acc, const float * L_State, float * O
 // reset the online-softmax state for a new pass: Acc/L to 0, M to -INFINITY
 void kvex_fa_launch_reset(float * Acc, float * M_State, float * L_State,
         int n_q, int n_head, int head_dim, cudaStream_t s);
+
+// dequantize one q8_0 KV block to F16, one thread per element. used when the
+// host KV store is q8_0; the F16 attention kernel then runs on the result
+// K_q8/K_f16 are the same logical layout, flat index (p*n_head_kv+h)*head_dim+d
+void kvex_fa_launch_dequant_q8(const void * K_q8, half * K_f16, int n_elems, cudaStream_t s);

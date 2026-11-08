@@ -220,9 +220,16 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_ERROR("%s: failed to initialize the Kvex stream manager - disabling kv_host_attn\n", __func__);
             kv_host_attn = false;
         } else {
-            // the streaming kernel is F16-only; force F16 K/V
-            type_k = GGML_TYPE_F16;
-            type_v = GGML_TYPE_F16;
+            // the streaming kernel supports F16 and Q8_0; keep the requested type
+            // when supported, else fall back to F16
+            const bool k_ok = type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_Q8_0;
+            const bool v_ok = type_v == GGML_TYPE_F16 || type_v == GGML_TYPE_Q8_0;
+            if (!k_ok || !v_ok) {
+                LLAMA_LOG_WARN("%s: kv_host_attn supports F16 or Q8_0 KV, not %s/%s - falling back to F16\n",
+                        __func__, ggml_type_name(type_k), ggml_type_name(type_v));
+                type_k = GGML_TYPE_F16;
+                type_v = GGML_TYPE_F16;
+            }
         }
     }
 #endif
@@ -359,7 +366,7 @@ llama_kv_cache::llama_kv_cache(
     if (kv_host_attn && !no_alloc && !layers.empty()) {
         const auto & first = layers.front();
         kvex_cache_id = kvex_kv_host_attn_register_cache((int) n_stream, (int64_t) first.k->nb[2], (int64_t) first.v->nb[2],
-                kvex_n_head, kvex_n_head_kv, kvex_head_dim);
+                kvex_n_head, kvex_n_head_kv, kvex_head_dim, type_k == GGML_TYPE_Q8_0, type_v == GGML_TYPE_Q8_0);
         if (kvex_cache_id < 0) {
             LLAMA_LOG_ERROR("%s: failed to register the Kvex KV cache - disabling kv_host_attn\n", __func__);
             kv_host_attn = false;
@@ -369,8 +376,9 @@ llama_kv_cache::llama_kv_cache(
                     kvex_kv_host_attn_register_layer(layer.k->data, layer.v->data, kvex_cache_id);
                 }
             }
-            LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d)\n",
-                    __func__, kvex_cache_id, layers.size(), kv_host_block_size > 0 ? kv_host_block_size : 1024);
+            LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d, K %s / V %s)\n",
+                    __func__, kvex_cache_id, layers.size(), kv_host_block_size > 0 ? kv_host_block_size : 1024,
+                    ggml_type_name(type_k), ggml_type_name(type_v));
         }
     }
 #endif

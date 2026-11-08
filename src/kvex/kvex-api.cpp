@@ -25,8 +25,10 @@ bool kvex_kv_host_attn_init(int block_size, bool verbose) {
 }
 
 int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
-                                         int n_head, int n_head_kv, int head_dim) {
-    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim);
+                                         int n_head, int n_head_kv, int head_dim,
+                                          bool k_q8, bool v_q8) {
+    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim,
+                                    k_q8, v_q8);
 }
 
 int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id) {

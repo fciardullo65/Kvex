@@ -5,32 +5,34 @@
 // -INFINITY for device code, independent of the host math headers
 #define KVEX_FA_NEG_INF __int_as_float(0xff800000)
 
-// block-wide reduction over 4 warps, red[] is 5 float scratch slots
-// back-to-back calls are safe: the broadcast slot red[4] is disjoint from
-// the per-warp slots red[0..3] written by the next call
+// block-wide reduction over up to 8 warps (256 threads)
+// red[] holds the per-warp slots red[0..n_warps-1] plus the broadcast slot red[n_warps]
+// back-to-back calls are safe: the broadcast slot is disjoint from the
+// per-warp slots written by the next call
 __device__ float kvex_fa_block_reduce(float v, float * red, bool is_max) {
     for (int off = 16; off > 0; off >>= 1) {
         const float n = __shfl_down_sync(0xffffffffu, v, off);
         v = is_max ? fmaxf(v, n) : v + n;
     }
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
+    const int n_warps = (blockDim.x + 31) >> 5;
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
     if (lane == 0) {
         red[warp] = v;
     }
     __syncthreads();
     if (warp == 0) {
-        v = (lane < 4) ? red[lane] : (is_max ? KVEX_FA_NEG_INF : 0.0f);
-        for (int off = 2; off > 0; off >>= 1) {
+        v = (lane < n_warps) ? red[lane] : (is_max ? KVEX_FA_NEG_INF : 0.0f);
+        for (int off = 4; off > 0; off >>= 1) {
             const float n = __shfl_down_sync(0xffffffffu, v, off);
             v = is_max ? fmaxf(v, n) : v + n;
         }
         if (lane == 0) {
-            red[4] = v;
+            red[n_warps] = v;
         }
     }
     __syncthreads();
-    return red[4];
+    return red[n_warps];
 }
 
 // one (query row i, head h) per block, thread tid owns output dim d = tid
@@ -53,7 +55,7 @@ __global__ void kvex_fa_block_kernel(
     float * S    = (float *) smem_raw;               // [B_actual]
     float * P    = S + B_actual;                     // [B_actual]
     half  * q_sh = (half *) (P + B_actual);          // [head_dim]
-    float * red  = (float *) (q_sh + head_dim);      // [5]
+    float * red  = (float *) (q_sh + head_dim);      // [9]
 
     const int i    = blockIdx.x / n_head;
     const int h    = blockIdx.x % n_head;
@@ -67,7 +69,7 @@ __global__ void kvex_fa_block_kernel(
     __syncthreads();
 
     // S[j] = (q . K[:, j, kv_h]) * scale, one full dot product per thread
-    for (int j = tid; j < B_actual; j += KVEX_FA_THREADS) {
+    for (int j = tid; j < B_actual; j += blockDim.x) {
         float s = 0.0f;
         for (int d = 0; d < head_dim; ++d) {
             s += __half2float(q_sh[d]) * __half2float(K_blk[(j * n_head_kv + kv_h) * head_dim + d]);
@@ -77,14 +79,14 @@ __global__ void kvex_fa_block_kernel(
     __syncthreads();
 
     float m_part = KVEX_FA_NEG_INF;
-    for (int j = tid; j < B_actual; j += KVEX_FA_THREADS) {
+    for (int j = tid; j < B_actual; j += blockDim.x) {
         m_part = fmaxf(m_part, S[j]);
     }
     const float m_block = kvex_fa_block_reduce(m_part, red, true);
     __syncthreads();
 
     float l_part = 0.0f;
-    for (int j = tid; j < B_actual; j += KVEX_FA_THREADS) {
+    for (int j = tid; j < B_actual; j += blockDim.x) {
         float p = 0.0f;
         if (!masked || (b0 + j <= lim)) {
             p = expf(S[j] - m_block);
@@ -151,7 +153,7 @@ void kvex_fa_launch_block(const float * Q, const half * K_blk, const half * V_bl
         int b0, int row_limit_base, int64_t q_nb1, int64_t q_nb2,
         size_t block_size, cudaStream_t s)
 {
-    kvex_fa_block_kernel<<<n_q * n_head, KVEX_FA_THREADS, kvex_fa_smem_bytes(block_size, head_dim), s>>>(
+    kvex_fa_block_kernel<<<n_q * n_head, kvex_fa_threads(head_dim), kvex_fa_smem_bytes(block_size, head_dim), s>>>(
             Q, K_blk, V_blk, Acc, M_State, L_State, scale,
             n_q, n_head, n_head_kv, head_dim, B_actual, b0, row_limit_base, q_nb1, q_nb2);
 }

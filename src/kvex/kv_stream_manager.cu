@@ -80,8 +80,8 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
     if (!initialized || n_stream <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
         return -1;
     }
-    if (head_dim != 128) {
-        fprintf(stderr, "[KVEX] unsupported head_dim %d (the streaming kernel requires 128)\n", head_dim);
+    if (head_dim != 128 && head_dim != 256) {
+        fprintf(stderr, "[KVEX] unsupported head_dim %d (the streaming kernel requires 128 or 256)\n", head_dim);
         return -1;
     }
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv != 0) {

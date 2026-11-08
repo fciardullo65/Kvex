@@ -2887,6 +2887,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        if (node->op == GGML_OP_KV_HOST_ATTN) {
+            // the streamed KV block count changes with the cache size on every decode step,
+            // so a captured sequence would attend a stale KV window
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
+            }
+        }
+
         if (!use_cuda_graph) {
             break;
         }

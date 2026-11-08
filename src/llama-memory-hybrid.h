@@ -39,7 +39,10 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* Kvex Module B */
+                     bool   kv_host_attn = false,
+                  int32_t   kv_host_block_size = 0);
 
     ~llama_memory_hybrid() = default;
 

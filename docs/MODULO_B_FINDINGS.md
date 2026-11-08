@@ -386,3 +386,102 @@ unified cache ns=1/s0=0; `split_seq` -> ns=1. Quindi lo stato per-ubatch
     metteva entrambi i blocchi su GPU0 (solo l'output su GPU1): per un
     scenario dual-GPU reale serve `--tensor-split` esplicito.
   - `--temp 0` per i confronti byte-identici (sez. 6.3 Nota 1).
+
+---
+
+## 8. Abilitazione su modello reale 27B (hybrid, head_dim 256)
+
+Obiettivo: far funzionare Kvex sul 27B dell'utente (qwen35, hybrid
+attn+recurrent, 16 layer KV, head_dim k/v 256, n_head 24, n_head_kv 4).
+Kvex era silenziosamente INATTIVO su quel modello: due blocker indipendenti
+(A e B) piu' tre bug emersi durante la validazione (C, D, E).
+
+### 8.1 Blocker A: plumbing mancante nel percorso hybrid
+
+Il costruttore `llama_memory_hybrid` non passava `kv_host_attn`/
+`kv_host_block_size` alla cache interna `llama_kv_cache`: la feature veniva
+dichiarata nei `cparams` ma la cache hybrid la ignorava (solo il percorso
+`llama_kv_cache` diretto, `llama-model.cpp`, li leggeva). Fix: i due
+parametri passano ora dal costruttore hybrid alla cache interna
+(`llama-memory-hybrid.h/.cpp`, call site `llama-model.cpp`). La variante
+`_iswa` e' intenzionalmente invariata (stesso gap latente, follow-up).
+
+### 8.2 Blocker B: kernel solo head_dim 128
+
+Il kernel FA streaming era 128-thread/1-thread-per-elemento con riduzione
+hardcoded su 4 warp. Generalizzato a head_dim 128 o 256:
+`kvex_fa_threads(head_dim)` (128/256 thread), loop su `blockDim.x`,
+riduzione block su fino a 8 warp (slot per-warp `red[0..n_warps-1]` +
+broadcast `red[n_warps]`, shuffle finale off=4,2,1; con 4 warp le lane
+extra portano identita' quindi il percorso 128 e' bit-identico), smem 9 slot
+float. Gate e manager accettano {128, 256}.
+
+### 8.3 Bug C: hook op su layer CPU -> abort
+
+Con layer di attenzione su CPU (es. `-ngl 0` o offload parziale) l'op hook
+cade nel compute CPU legacy (`ggml-cpu.c`, `ggml_get_n_tasks`): default case
+`GGML_ABORT` ("op not implemented: KV_HOST_ATTN") durante il warmup. Fix:
+il gate nel costruttore della cache richiede che tutti i layer di attenzione
+siano su device GPU (check del buffer type di `model.dev_layer(il)`);
+altrimenti disattiva la feature con warning esplicito. Con questa regola
+`-ngl 0` e offload parziale tornano al comportamento standard, senza crash.
+
+### 8.4 Bug D: hybrid bypassa `update_state`
+
+Sintomo: 27B `-ngl 99`, warning `[KVEX] n_stream 1 != ubatch n_stream 0`
+per ogni layer KV nel warmup, staging mai allocato, `attn()` in `false`.
+
+Root cause: `update_state` era chiamato in
+`llm_graph_input_attn_kv::set_input`, ma i grafi hybrid usano
+`llm_graph_input_mem_hybrid::set_input`, che chiama i singoli
+`set_input_k_idxs/v_idxs/kq_mask` su `mctx->get_attn()` e **non** passa mai
+per il `set_input` della input piana. Senza stato, il manager (c.ns=0)
+rifiutava ogni `attn()`. Fix: chiamata `update_state` duplicata nel
+`set_input` hybrid (stesso blocco della versione piana, guardato da
+`get_kvex_cache_id() >= 0`). Il contesto MTP (cache piana) non era
+colpito: il suo grafo usa il percorso piana.
+
+### 8.5 Bug E: CUDA graphs catturano una finestra KV stale
+
+La cattura CUDA graph registra la sequenza di streaming **con il conteggio
+di blocchi KV del passo di cattura** (n H2D copy + n kernel con parametri
+bake-in). `graph_key = nodes[0]` e `uid` stabile -> replay in ogni decode
+step successivo, senza ricattura: l'attention replayata coprirebbe solo la
+finestra KV della cattura, ignorando i token nuovi. Silenzioso (nessun
+errore). Il modello di test sintetico non lo rivelava (output costante
+indipendente dalla qualita' dell'attention); i test a livello manager
+non usano CUDA graph.
+
+Fix: in `ggml_cuda_graph_check_compability` (ggml-cuda.cu), un op
+`KV_HOST_ATTN` nel grafo disabilita i CUDA graph per quel grafo, seguendo
+il pattern esistente del gate `GGML_OP_MUL_MAT_ID`. Con la feature spenta
+nessun op hook esiste: zero impatto.
+
+### 8.6 Verifica (27B, build con A+B+C+D+E)
+
+- Unit test: 9/9 PASS head_dim 128 (regressione) e 9/9 PASS head_dim 256
+  (`-hd 256`), reference CPU F32, tol 1e-2.
+- E2E modello di test (llama-dense, `-ngl 99 -c 256 -n 128`): ON == OFF
+  byte-identici (SHA256 `9027E4AF...` su stdout completo, greedy `--temp 0`),
+  ora con CUDA graph disabilitati nel percorso ON.
+- 27B `-ngl 0` + `--kv-host-attn`: warning "requires all attention layers to
+  be on a GPU device - disabling", nessun crash, warmup e listen OK (gate C).
+- 27B `-ngl 4` (offload parziale): stesso gate, nessun crash.
+- 27B `-ngl 99` + MTP (`--spec-type draft-mtp`): cache 0 registrata
+  (16 layer), cache 1 registrata (1 layer nextn), staging allocato su
+  device 0 **e** device 1 (layer spalmati sui due GPU dall'auto-fit,
+  streaming per-device confermato in ambiente reale), nessun warning,
+  warmup e listen OK.
+- 27B richieste chat reali, Kvex attivo:
+  - "capital of France?" -> "Paris" (corretto), prompt 64 tok 55.6 t/s,
+    decode 31 tok 24.1 t/s, MTP attivo (draft acceptance 0.667, len media
+    3.0).
+  - Generazione lunga (1900 token, n_kv ~1963 > block 1024): streaming
+    multi-block (2 blocchi/stream, double-buffer) senza errori, 18.2 t/s,
+    MTP acceptance 0.48 (1118/2340, len media 2.43).
+  - KV in RAM host: `CUDA_Host KV buffer size = 128.00 MiB` (ctx 2048, 16
+    layer) + 8 MiB (MTP) - obiettivo "no VRAM prealloc" confermato.
+- Nota: il test E2E sul modello sintetico non copre la correctness
+  dell'attention sotto CUDA graph replay (output costante); la correctness
+  reale e' data dai test a livello manager (sez. 4/7) + dalla validazione
+  27B di questa sezione, ora con graph disabilitati (bug E).

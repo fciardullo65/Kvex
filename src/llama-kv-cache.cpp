@@ -175,8 +175,9 @@ llama_kv_cache::llama_kv_cache(
     int32_t kvex_head_dim  = 0;
     int32_t kvex_n_head    = 0;
     int32_t kvex_n_head_kv = 0;
+    bool    kvex_all_gpu   = true;
     if (kv_host_attn) {
-        // the streaming kernel requires a uniform head configuration of 128
+        // the streaming kernel requires a uniform head configuration of 128 or 256
         for (uint32_t il = 0; il < n_layer; il++) {
             if (!hparams.has_kv(il) || (filter && !filter(il))) {
                 continue;
@@ -192,14 +193,22 @@ llama_kv_cache::llama_kv_cache(
                 kvex_head_dim = -1;
                 break;
             }
+            // the hook op runs on the layer's device; the CPU backend has no handler
+            if (ggml_backend_dev_buffer_type(model.dev_layer(il)) == ggml_backend_cpu_buffer_type()) {
+                kvex_all_gpu = false;
+                break;
+            }
         }
 
         if (is_mla) {
             LLAMA_LOG_WARN("%s: kv_host_attn does not support MLA - disabling\n", __func__);
             kv_host_attn = false;
-        } else if (kvex_head_dim != 128) {
-            LLAMA_LOG_WARN("%s: kv_host_attn requires a uniform head configuration with head_dim 128 (n_head %d, n_head_kv %d) - disabling\n",
+        } else if (kvex_head_dim != 128 && kvex_head_dim != 256) {
+            LLAMA_LOG_WARN("%s: kv_host_attn requires a uniform head configuration with head_dim 128 or 256 (n_head %d, n_head_kv %d) - disabling\n",
                     __func__, kvex_n_head, kvex_n_head_kv);
+            kv_host_attn = false;
+        } else if (!kvex_all_gpu) {
+            LLAMA_LOG_WARN("%s: kv_host_attn requires all attention layers to be on a GPU device - disabling\n", __func__);
             kv_host_attn = false;
         } else if (hparams.attn_soft_cap) {
             LLAMA_LOG_WARN("%s: kv_host_attn does not support attention softcap - disabling\n", __func__);

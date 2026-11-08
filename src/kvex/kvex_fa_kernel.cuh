@@ -13,15 +13,18 @@
 // - no slot flags: the caller enqueues the H2D copies and the kernels on
 //   the same stream, so stream ordering is the sync
 //
-// one CUDA block per (query row, head) pair, 128 threads, head_dim must be 128
+// one CUDA block per (query row, head) pair, one thread per head_dim element
+// (128 threads for head_dim 128, 256 for head_dim 256)
 // the S tile of one KV block fits in shared memory, so the online-softmax
 // rescale happens once per KV block, not once per position
 
-#define KVEX_FA_THREADS 128
+static inline int kvex_fa_threads(int head_dim) {
+    return head_dim <= 128 ? 128 : 256;
+}
 
-// S[B] + P[B] in float, q row in half, 5 float reduction slots
+// S[B] + P[B] in float, q row in half, reduction slots for up to 8 warps + 1 broadcast
 static inline size_t kvex_fa_smem_bytes(size_t block_size, size_t head_dim) {
-    return 2 * block_size * sizeof(float) + head_dim * sizeof(half) + 5 * sizeof(float);
+    return 2 * block_size * sizeof(float) + head_dim * sizeof(half) + 9 * sizeof(float);
 }
 
 // consume one KV block with the online-softmax update

@@ -1138,6 +1138,18 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: tell the stream manager the stream range and valid KV count of this ubatch
+    if (cparams.kv_host_attn && ubatch) {
+        const auto * attn_ctx = mctx->get_attn();
+        const int32_t kvex_cache_id = attn_ctx->get_kvex_cache_id();
+        if (kvex_cache_id >= 0) {
+            const auto kvex_state = attn_ctx->get_kvex_ubatch_state();
+            kvex_kv_host_attn_update_state(kvex_cache_id, (int) kvex_state.s0, kvex_state.n_kv.data(), (int) kvex_state.ns);
+        }
+    }
+#endif
+
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {

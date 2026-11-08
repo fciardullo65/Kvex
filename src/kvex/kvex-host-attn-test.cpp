@@ -110,8 +110,8 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "-tol") && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
     }
 
-    if (head_dim != 128) {
-        fprintf(stderr, "TEST FAIL: head_dim must be 128\n");
+    if (head_dim != 128 && head_dim != 256) {
+        fprintf(stderr, "TEST FAIL: head_dim must be 128 or 256\n");
         return 1;
     }
     const float scale = 1.0f / sqrtf((float) head_dim);

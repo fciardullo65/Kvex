@@ -3525,23 +3525,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_idx        */ std::move(filter_idx));
                     } else {
                         res = new llama_memory_hybrid(
-                            /* model             */ *this,
-                            /* no_alloc          */ params.no_alloc,
-                            /* attn_type_k       */ params.type_k,
-                            /* attn_type_v       */ params.type_v,
-                            /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
-                            /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ GGML_TYPE_F32,
-                            /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
-                            /* n_seq_max         */ cparams.n_seq_max,
-                            /* n_rs_seq          */ cparams.n_rs_seq,
-                            /* offload           */ cparams.offload_kqv,
-                            /* unified           */ cparams.kv_unified,
-                            /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* model              */ *this,
+                            /* no_alloc           */ params.no_alloc,
+                            /* attn_type_k        */ params.type_k,
+                            /* attn_type_v        */ params.type_v,
+                            /* attn_v_trans       */ !cparams.flash_attn,
+                            /* attn_kv_size       */ cparams.n_ctx_seq,
+                            /* attn_n_swa         */ hparams.n_swa,
+                            /* attn_swa_type      */ hparams.swa_type,
+                            /* recurrent_type_k   */ GGML_TYPE_F32,
+                            /* recurrent_type_v   */ GGML_TYPE_F32,
+                            /* recurrent_kv_size  */ std::max((uint32_t) 1, cparams.n_seq_max),
+                            /* n_seq_max          */ cparams.n_seq_max,
+                            /* n_rs_seq           */ cparams.n_rs_seq,
+                            /* offload            */ cparams.offload_kqv,
+                            /* unified            */ cparams.kv_unified,
+                            /* filter_attn        */ std::move(filter_attn),
+                            /* filter_recr        */ std::move(filter_recr),
+                            /* kv_host_attn       */ cparams.kv_host_attn,
+                            /* kv_host_block_size */ cparams.kv_host_block_size);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;

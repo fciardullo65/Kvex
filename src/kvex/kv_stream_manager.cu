@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 
 namespace kvex {
 
@@ -40,6 +41,15 @@ bool kv_stream_manager::init(const kv_host_params & p) {
 
     params      = p;
     initialized = true;
+
+    // dev-only: dump the host store on the first decode step
+    dump_dir[0]   = 0;
+    dump_pending  = false;
+    if (const char * env = std::getenv("KVEX_DUMP_KV")) {
+        snprintf(dump_dir, sizeof(dump_dir), "%s", env);
+        dump_pending = true;
+        fprintf(stderr, "[KVEX] KVEX_DUMP_KV set: the host store will be dumped to %s\n", dump_dir);
+    }
 
     fprintf(stderr, "[KVEX] Manager initialized (block %d)\n", p.block_size);
     return true;
@@ -316,6 +326,47 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     KVEX_CUDA_CHECK(cudaFreeAsync(acc, s), false);
     KVEX_CUDA_CHECK(cudaFreeAsync(mst, s), false);
     KVEX_CUDA_CHECK(cudaFreeAsync(lst, s), false);
+
+    // dev-only: on the first decode step the prefill is done, so the host
+    // store is complete; dump it for offline analysis
+    if (dump_pending && n_q == 1 && c.n_kv[c.s0] > 1) {
+        KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const layer_entry & le = layers[i];
+            const cache_entry & ce = caches[le.cache_id];
+            const int n_kv_s = ce.n_kv[ce.s0];
+            if (n_kv_s <= 0) {
+                continue;
+            }
+            const size_t elems = (size_t) ce.n_head_kv * (size_t) ce.head_dim;
+            const char * k_s   = (const char *) le.k + (size_t) ce.s0 * ce.k_stream_stride;
+            const char * v_s   = (const char *) le.v + (size_t) ce.s0 * ce.v_stream_stride;
+            const size_t k_nb  = (size_t) n_kv_s * (ce.k_q8 ? elems / 32 * 34 : elems * 2);
+            const size_t v_nb  = (size_t) n_kv_s * (ce.v_q8 ? elems / 32 * 34 : elems * 2);
+            char path[320];
+            snprintf(path, sizeof(path), "%s/layer_%03d_k.%s", dump_dir, (int) i, ce.k_q8 ? "q8" : "f16");
+            FILE * f = fopen(path, "wb");
+            if (!f || fwrite(k_s, 1, k_nb, f) != k_nb) {
+                fprintf(stderr, "[KVEX] dump: cannot write %s\n", path);
+            } else {
+                fprintf(stderr, "[KVEX] dump: %s (%zu bytes)\n", path, k_nb);
+            }
+            if (f) {
+                fclose(f);
+            }
+            snprintf(path, sizeof(path), "%s/layer_%03d_v.%s", dump_dir, (int) i, ce.v_q8 ? "q8" : "f16");
+            f = fopen(path, "wb");
+            if (!f || fwrite(v_s, 1, v_nb, f) != v_nb) {
+                fprintf(stderr, "[KVEX] dump: cannot write %s\n", path);
+            } else {
+                fprintf(stderr, "[KVEX] dump: %s (%zu bytes)\n", path, v_nb);
+            }
+            if (f) {
+                fclose(f);
+            }
+        }
+        dump_pending = false;
+    }
 
     return true;
 }

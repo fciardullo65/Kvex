@@ -547,3 +547,124 @@ un backend senza implementazione.
 - Nota: il confronto ON vs OFF a parita' di quantizzazione e' il check di
   correctness; q8_0 e' lossy rispetto a F16, quindi il riferimento e' il FA
   standard q8_0, non il riferimento F16.
+
+## 10. Compressione LZ4 della KV (feature in corso)
+
+### 10.1 Design (confermato dall'utente)
+
+- Forma di stoccaggio canonica: KV quantizzata (q8_0) e compressa (LZ4).
+  La stessa forma compressa vive sia in RAM sia in VRAM.
+- Scrittura (lato CPU): f16 -> q8_0 -> LZ4 CPU -> RAM (compressa) + copia in
+  VRAM della porzione che ci sta (compressa).
+- Attention (lato GPU): KV compressa (da VRAM se residente, da RAM se
+  overflow) -> [se da RAM: H2D dei byte compressi] -> decompressione LZ4 GPU
+  (nvCOMP, dipendenza esterna accettata dall'utente) -> dequant q8_0 -> f16 ->
+  attention. La GPU decomprime comunque, da RAM o da VRAM.
+- Vantaggi: risparmio RAM e VRAM; il trasferimento RAM->VRAM (solo overflow)
+  e' sui byte compressi; la base e' il percorso standard KV-in-VRAM gia'
+  esistente con Kvex spento.
+- Piano: Punto 1 = compressione/decompressione per layer standalone + misure
+  (rapporto su dati reali, costo decompressione GPU vs attention); Punto 2 =
+  integrazione nella gestione cache (blocchi compressi a dimensione variabile);
+  Punto 3 = gestione dinamica VRAM + overflow RAM.
+
+### 10.2 Dump hook (dev-only)
+
+- `KVEX_DUMP_KV=<dir>`: al primo passo di decode (n_q == 1 e n_kv > 1, cioe'
+  prefill completato) il manager scrive i byte q8_0/f16 del host store di
+  ogni layer in `<dir>/layer_NNN_{k,v}.q8|f16`. Zero impatto se non set.
+- Il dump cattura lo stream 0 (s0), token 0..n_kv-1, layout identico a
+  quello letto da load_block (n_head_kv*head_dim elementi per token,
+  34 byte per 32 elementi in q8_0).
+
+### 10.3 Modello di test: slice qwen2-dense
+
+- `build-kvhost/test-models/qwen2-dense.gguf`: arch qwen2, n_embd 256,
+  n_head 2, n_head_kv 2 (head_dim 128, compatibile con il kernel), 2 layer,
+  n_ctx_train 256 (limite duro: -c oltre 256 viene rifiutato), tokenizer di
+  TEST (vocab 128, tok_0..tok_127): i prompt in inglese vengono tokenizzati
+  in sequenze arbitrarie, ~3.5 caratteri/token.
+- Nota: qwen3-dense e' head_dim 64 (fuori gate); qwen35-dense e' head_dim 128.
+
+### 10.4 Prime misure del rapporto di compressione (Punto 1)
+
+- Dati: 193 token (192 prompt + 1 decode) di KV q8_0 reali (pesi reali del
+  slice, prompt ~130 parole), 2 layer x (K+V) = 4 file da 52496 byte.
+- LZ4 v1.10.0 (default e HC9), misurato con tool dev-only fuori dal repo
+  (D:\AI\kvex-dev):
+
+  | file           | raw     | LZ4     | rapporto |
+  |----------------|---------|---------|----------|
+  | layer_000 k    | 52496 B | 52703 B | 1.00x    |
+  | layer_000 v    | 52496 B | 27987 B | 1.88x    |
+  | layer_001 k    | 52496 B | 52479 B | 1.00x    |
+  | layer_001 v    | 52496 B | 28379 B | 1.85x    |
+
+- Totale: 209984 -> 161548 B = 1.30x (23% di risparmio).
+- K e' incompressibile: RoPE e' applicato a K prima della cache (nodo ROPE
+  nel grafo), il che "scrambla" i valori tra token. V (senza RoPE) comprime
+  ~2x. Conseguenza di design: comprimere solo V (K grezzo) ha lo stesso
+  ingombro totale e risparmia il lavoro CPU su K.
+- Limiti della misura: tokenizer di TEST (input non naturale), modello di
+  2 layer, 193 token. Servono misure sul 27B (prompt reali, 1024+ token,
+  block 1024 token = 16 MB/layer in q8_0) prima di considerare il punto
+  chiuso.
+
+### 10.5 Note operative
+
+- Quirk `--main-gpu 1` (llama-cli, build b12032): con -ngl 99 i layer
+  0..n-1 restano su CUDA0 e solo il layer output va su CUDA1; l'op
+  KV_HOST_ATTN gira su CUDA0 (dove e' il modello), senza crash. Il device
+  selection dell'op hook sotto multi-GPU va verificato nel Punto 3.
+- Con `-n 1` non esiste un passo di decode: il token generato viene dai
+  logit dell'ultima posizione del prefill (eval time 0 ms), quindi il dump
+  (che scatta al primo decode) non si attiva: usare -n >= 2.
+
+### 10.6 nvCOMP (setup decompressione GPU)
+
+- Il repo GitHub NVIDIA/nvcomp e' archiviato: il percorso ufficiale sono i
+  pacchetti binari. Installato come wheel dev-only (fuori dal repo):
+  `pip install nvidia-libnvcomp-cu13` (v6.0.0.12, variante CUDA 13,
+  compatibile con CUDA 13.4; headers + nvcomp.lib + nvcomp64_6.dll in
+  C:\Python39\Lib\site-packages\nvidia\libnvcomp).
+- Tool dev-only `D:\AI\kvex-dev\nvcompbench.exe`: compressione CPU
+  `LZ4_compress_default` (raw block format) -> GPU
+  `nvcompBatchedLZ4DecompressAsync`, verifica byte-per-byte del round-trip,
+  timing cudaEvent (min di 50 reps).
+
+### 10.7 Misure decompressione GPU (Punto 1, chiuso)
+
+- Round-trip OK: il decompressore LZ4 di nvCOMP accetta il raw block format
+  prodotto da `LZ4_compress_default` (niente LZ4 frame). E' esattamente il
+  pipeline previsto per la cache KV.
+- La dimensione del chunk e' decisiva (backend SM; DE hardware solo su
+  Blackwell, non su Ada/Ampere):
+
+  | forma (chunk x dim)  | dati | rapporto | tempo   | throughput |
+  |----------------------|------|----------|---------|------------|
+  | 1 x 16 MB            | K    | x1.0     | 66449 us| 0.25 GB/s  |
+  | 32 x 1 MB            | K    | x18.5    | 10417 us| 3.22 GB/s  |
+  | 512 x 64 KB          | K    | x1.24    | 682 us  | 49.2 GB/s  |
+  | 2048 x 64 KB         | K    | x1.24    | 2222 us | 60.4 GB/s  |
+  | 512 x 64 KB          | V    | x2.34    | 454 us  | 74.0 GB/s  |
+
+  (RTX 3060, GPU 1; RTX 4060 Ti, GPU 0: 512 x 64 KB K = 47.8 GB/s,
+  V = 111 GB/s. K = caso peggiore, incompressibile; V = caso migliore.)
+
+- Implicazioni di design:
+  - Blocchi da circa 64 KB obbligatori (raccomandazione stessa di nvcomp);
+    un chunk unico di 16 MB e' 15x piu' lento. Per il 27B (1088 B/token
+    q8_0) 64 KB corrispondono a ~59 token per blocco.
+  - Confronto con l'H2D misurato (sez. 4.1: 12.6 GB/s flat, ~8.5 effettivo):
+    la decompressione GPU della KV compressa in VRAM e' ~5-8x piu' veloce
+    dell'H2D della KV grezza da RAM, in ogni regime di contesto.
+  - Budget stimato per step di decode (27B, 16 layer KV, 2176 B/token K+V,
+    4060 Ti, K @47.8 + V @111 GB/s):
+    - 10k tok:  ~5 ms  (vs 28-41 ms H2D grezza)
+    - 50k tok: ~26 ms  (vs 138-205 ms H2D grezza)
+    - 174k tok: ~91 ms (vs 481-713 ms H2D grezza)
+- Limiti della misura: dati sintetici (ripetizione del dump reale da 52 KB,
+  rapporti x1.24/x2.34), non dati 27B; la misura definitiva del rapporto di
+  compressione richiede un dump 27B via KVEX_DUMP_KV (creare la cartella in
+  anticipo; usare un prompt moderato, 2-5k token; con MTP il dump scatta al
+  primo passo di decode senza draft, altrimenti rilanciare senza MTP).

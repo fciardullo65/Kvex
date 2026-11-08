@@ -102,6 +102,10 @@ private:
 
     kv_host_params params;
     bool initialized = false;
+    // dev-only: when the KVEX_DUMP_KV env var is set, the host store of every
+    // layer is dumped to that directory on the first decode step
+    char dump_dir[256];
+    bool dump_pending = false;
     std::vector<cache_entry> caches;
     std::vector<layer_entry> layers;
 };

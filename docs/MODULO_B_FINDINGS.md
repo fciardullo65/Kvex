@@ -863,3 +863,104 @@ Verifica:
   (comp) su llama-dense e qwen35-dense; suite e2e_comp 8/8 byte-identici.
 - Gate: server con `--kv-host-attn --context-shift` logga "KV cache
   shifting is not supported for this context, disabling KV cache shifting".
+
+## 11. Redesign memoria (Step 1) e pin piazzamento (Step 3)
+
+### 11.1 Root cause: velocita' (CPU-bound) e OOM a 174K
+
+Due problemi separati, entrambi emersi con il server reale 27B (ctx 174K,
+q8_0, `--kv-host-attn --kvex-comp-kv --kvex-comp-vram auto`):
+
+1. Velocita': 7 t/s con CPU al 90-99% (baseline vanilla: 15-20 t/s, CPU
+   20-30%). Root cause: il nodo hook `GGML_OP_KV_HOST_ATTN` e' marcato
+   `use_cuda_graph = false` nel backend CUDA (ggml-cuda.cu), quindi ogni
+   ubatch lo esegue fuori dai CUDA graph: la decompressione e' un lancio
+   manuale di ~1000 kernel nvCOMP + ~1000 H2D di chunk per step a ctx
+   pieno, piu' i kernel FA. La CPU diventa il collo di bottiglia.
+   Da risolvere nello Step 2 (kernel persistente + riattivazione CUDA
+   graph).
+2. OOM al load: `comp_dev_ensure` PRE-ALLOCAVA il worst case per
+   (device, layer, stream, tensor): arene VRAM = (libera - 512 MiB)/32
+   per entry + regione RAM pinned ~4.5 GB. Con il ctx a 174K il worst
+   case per entry e' ~360 MiB: la pre-allocazione assorbiva tutta la
+   VRAM residua e l'allocazione del buffer di compute (931127936 B)
+   andava in OOM.
+
+### 11.2 Step 1: pool espandibili, nessuna allocazione preventiva
+
+Design (confermato dall'utente): niente allocazione preventiva; la RAM si
+usa SOLO quando lo spazio VRAM e' finito; crescita "layer per layer".
+
+- Pool espandibili per (device, entry) in VRAM e per (entry) in RAM
+  pinned: `vram_pool`/`ram_pool` con slab da 256 MiB (VRAM) / 512 MiB
+  (RAM), offset globali nel pool, risoluzione `slabs[off/slab_size] +
+  off%slab_size`, allineamento 16 B per chunk (richiesto da nvCOMP).
+- Capacita' per entry (cap): modalita' esplicita/0 invariata (budget
+  diviso su tutti gli entry); in auto: cap per device =
+  min(worst, (libera - riserva) / (2 * n_entry)). Riserva: 1 GiB per
+  device (default, overridabile con l'env var KVEX_RESERVE_MIB al posto
+  della costante 512 MiB). Il cap e' solo un limite: niente memoria fin
+  al primo chunk.
+- Routing per chunk: VRAM pool del device corrente primo; RAM pool
+  (condiviso da tutti i device) quando il cap VRAM e' raggiunto o una
+  slab VRAM non si alloca (flag `full` sticky). I due pool insieme
+  coprono il worst case (+ margine per lo scarto ai confini slab):
+  nessun evict, nessun token dropping.
+- Scrittura RAM tier: `memcpy` host->host (niente DMA alla scrittura);
+  l'H2D dei chunk RAM avviene solo alla lettura, come una run
+  contigua su `ram_scratch` spezzata ai confini slab.
+- Il chunk non puo' mai attraversare un confine slab: se non sta nel
+  resto della slab corrente viene spostato a inizio della slab
+  successiva (scarto < 1 chunk per attraversamento). Scoperto dai test:
+  l'H2D di un chunk a cavallo della slab finiva in memoria non
+  allocata (cudaErrorInvalidValue) e l'errore CUDA sticky propagava
+  `nvcompErrorCudaError (1000)` ai decompress successivi.
+- `comp_rewind`: il prefisso trattenuto resta nei pool; `used` di ogni
+  pool viene ricalcolato alla fine dell'ultimo chunk trattenuto (lo
+  spazio della coda scartata viene riusato). Assunzione documentata:
+  piazzamento per layer stabile (curata dallo Step 3).
+- `reset`: i pool si riusano da offset 0 (le slab restano allocate,
+  `full` azzzerato).
+- `shutdown`: libera slab VRAM per device + slab RAM pinned; fix leak
+  pregresso di `ram_scratch` (mai liberata).
+
+### 11.3 Step 3: pin del piazzamento dell'op hook
+
+Problema: l'op hook non ha src di tipo weight, quindi il piazzamento del
+scheduler non era vincolato al device dei pesi del layer: in pratica
+cadrava sul primo backend (dev 0), mentre i layer del 27B sono distribuiti
+sui 2 device. Conseguenze: staging/pool allocati solo su dev 0 (il log
+dimostrava staging solo su device 0) e H2D da RAM pinned su PCIe x8
+invece di x16.
+
+Fix (src/llama-graph.cpp, nel blocco hook di `build_attn_mha`):
+`kvex_pin_attn_backend` risale la catena dei producer di `q`
+(prof. < 16, salta gli op view VIEW/RESHAPE/PERMUTE/TRANSPOSE, cerca il
+primo src con buffer a uso WEIGHTS) e pinna il nodo hook al backend
+quello che ha lo stesso device dei pesi (verificando
+`ggml_backend_supports_op`), via
+`ggml_backend_sched_set_tensor_backend`. Se sched e' nullptr (test
+standalone) o il weight non si trova, il piazzamento resta quello del
+scheduler.
+
+Nota: il primo weight trovato nella catena e' il norm del layer (piu'
+vicino a q), che il scheduler usa proprio per piazzare l'op: e' il
+device su cui vive Q, dove l'hook deve stare.
+
+Debug: riga `[KVEX] cache %d layer %d: first attn on device %d` per
+(layer, device) nel manager (mask `seen_dev_mask`), per verificare il
+piazzamento reale sul 27B.
+
+### 11.4 Verifica (locale, pre-server)
+
+- Unit test: 10 run x 11/11 casi (matrice fissa + 2 run auto con i cap
+  on-demand; il caso f16 n_kv=131072 con budget 0 forza 2 slab VRAM per
+  entry e ha catturato il bug del confine slab).
+- E2E byte-identity 8/8 su llama-dense (A-H, incluso overflow 0.05 MiB
+  e auto F16/q8_0). Smoke OK.
+- Da verificare sul server 27B: ctx 174K senza OOM, piazzamento per
+  layer coerente (righe [KVEX] layer), coerenza output.
+- Step 2 (a seguire, confermato): kernel persistente per (layer,
+  stream), decompressione LZ4 in-kernel via nvCOMP, meta zero-copy
+  pinned, split-KV/flash-decoding, riattivazione CUDA graph (~16 lanci
+  per step invece di ~1000).

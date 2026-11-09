@@ -2918,6 +2918,57 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+#ifdef KVEX_HOST_ATTN
+// Kvex Module B: the hook op has no weight src of its own, so the scheduler
+// cannot place it by the weight rule and it inherits the placement of the
+// adjacent ops (in practice the first backend). Pin it to the backend of the
+// device that hosts the Q projection weights, found by walking up the q
+// producer chain
+static bool kvex_is_view_op(ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+}
+
+static ggml_backend_dev_t kvex_q_weight_dev(const ggml_tensor * q) {
+    const ggml_tensor * cur = q;
+    for (int depth = 0; cur && depth < 16; ++depth) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            const ggml_tensor * src = cur->src[i];
+            if (src && src->buffer && ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src->buffer));
+            }
+        }
+        const ggml_tensor * next = nullptr;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            const ggml_tensor * src = cur->src[i];
+            if (src && !kvex_is_view_op(src->op)) {
+                next = src;
+                break;
+            }
+        }
+        cur = next;
+    }
+    return nullptr;
+}
+
+static void kvex_pin_attn_backend(ggml_backend_sched_t sched, ggml_tensor * node, const ggml_tensor * q) {
+    if (!sched) {
+        return;
+    }
+    const ggml_backend_dev_t dev = kvex_q_weight_dev(q);
+    if (!dev) {
+        return; // no weight found in the chain: keep the scheduler placement
+    }
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int b = 0; b < n; ++b) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, b);
+        if (ggml_backend_get_device(backend) == dev && ggml_backend_supports_op(backend, node)) {
+            ggml_backend_sched_set_tensor_backend(sched, node, backend);
+            return;
+        }
+    }
+}
+#endif
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -2966,6 +3017,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 LLAMA_LOG_INFO("%s: Kvex Module B: host-resident KV streaming attention is active\n", __func__);
             }
             cur = ggml_kv_host_attn(ctx0, q, handle, kq_scale);
+            kvex_pin_attn_backend(sched, cur, q);
             cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
             ggml_build_forward_expand(gf, cur);
             return cur;

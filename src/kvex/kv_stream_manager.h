@@ -28,10 +28,11 @@ struct kv_host_params {
     // time, the GPU decompresses them at attention time. off by default
     bool    comp          = false;
     // VRAM budget per cache in MiB (fractional allowed), 0 = worst case for the
-    // full ctx, negative = auto: each device arena is sized to the free VRAM of
-    // its own device minus a reserve at the first compress. the rest of the
-    // worst case lives in a pinned RAM region that the chunks overflow into
-    // (no eviction, vram + ram covers the worst case)
+    // full ctx, negative = auto: the per-entry VRAM pool cap of each device is
+    // set to the free VRAM of its own device minus a reserve (default 1 GiB,
+    // KVEX_RESERVE_MIB) at the first compress. nothing is allocated up front:
+    // the pools grow on demand with the actual compressed chunks, VRAM first,
+    // then the pinned RAM pool (no eviction, vram + ram covers the worst case)
     double  comp_vram_mib = 0;
 };
 
@@ -93,25 +94,42 @@ private:
     };
 
     // compressed KV: LZ4 chunk metadata of one (layer, stream) of one tensor
-    // (K or V). the chunks are routed to the VRAM arena first, then to the
-    // pinned RAM region when the arena is full (vram + ram covers the worst
-    // case, so a chunk always fits somewhere: no eviction, no token drop)
+    // (K or V). the chunks are routed to the VRAM pool first, then to the
+    // pinned RAM pool when the VRAM pool is full (vram + ram covers the worst
+    // case, so a chunk always fits somewhere: no eviction, no token drop). the
+    // per-tier byte usage is tracked in the pools themselves
     struct comp_stream {
-        std::vector<uint64_t> off;      // offset of each chunk in its tier region
+        std::vector<uint64_t> off;      // offset of each chunk in its tier pool
         std::vector<uint32_t> n_comp;   // compressed size of each chunk
-        std::vector<uint8_t> tier;      // 0 = VRAM arena, 1 = pinned RAM region
-        uint64_t used_vram = 0;         // bytes used in the VRAM arena
-        uint64_t used_ram  = 0;         // bytes used in the RAM region
+        std::vector<uint8_t> tier;      // 0 = VRAM pool, 1 = pinned RAM pool
         int n_compressed = 0;           // tokens in complete chunks
         int n_seen = -1;                // last observed n_kv (reset detection)
     };
 
+    // on-demand growable pool of fixed-size slabs: nothing is allocated until
+    // the first chunk, the slabs grow as chunks arrive, up to cap. chunk i
+    // lives at slabs[off/slab_size] + off%slab_size (all slabs are the same
+    // size). used is recomputed on rewind/reset from the kept chunks
+    struct vram_pool {
+        std::vector<void *> slabs;
+        size_t slab_size = 0;
+        uint64_t used = 0;
+        size_t cap = 0;
+        bool full = false;               // cap reached or a slab alloc failed: route to RAM
+    };
+
+    // pinned host pool, same layout as vram_pool (the RAM tier)
+    struct ram_pool {
+        std::vector<char *> slabs;
+        size_t slab_size = 0;
+        uint64_t used = 0;
+        size_t cap = 0;
+    };
+
     // per (cache, device) workspace for the compressed KV
     struct device_comp {
-        size_t arena_size_k = 0;         // size of each (layer, stream, tensor) VRAM arena (K)
-        size_t arena_size_v = 0;
-        std::vector<void *> arena_k;     // one VRAM arena per (layer, stream), K
-        std::vector<void *> arena_v;
+        std::vector<vram_pool> pool_k;   // one growable VRAM pool per (layer, stream, tensor) K
+        std::vector<vram_pool> pool_v;
         int max_chunks = 0;              // max chunks of one FA block
         void * temp = nullptr;            // nvCOMP temp buffer
         size_t temp_bytes = 0;
@@ -130,7 +148,7 @@ private:
         int n_stream;             // stream count of the cache
         int n_layer;              // layer count of the cache; the compressed state
                                   // is per (layer, stream, tensor): every layer has
-                                  // its own store, chunks, arena and RAM region
+                                  // its own store, chunks, VRAM pool and RAM pool
         int64_t k_stream_stride;  // bytes per stream (cache k tensor nb[2])
         int64_t v_stream_stride;  // bytes per stream (cache v tensor nb[2])
         int n_head;
@@ -156,19 +174,17 @@ private:
         int    max_chunks = 0;         // max chunks of one FA block (K or V)
         size_t worst_k = 0;            // worst case bytes per (layer, stream, tensor) over the full ctx
         size_t worst_v = 0;
-        size_t vram_k = 0;             // VRAM tier size per (layer, stream, tensor)
+        size_t vram_k = 0;             // per-entry VRAM pool cap (explicit/worst mode; auto mode uses cap_k)
         size_t vram_v = 0;
-        size_t ram_size_k = 0;         // pinned RAM tier size per (layer, stream, tensor), 0 = no RAM tier
-        size_t ram_size_v = 0;
-        std::vector<char *> ram_k;     // pinned RAM region per (layer, stream), K, host memory
-        std::vector<char *> ram_v;
+        std::vector<ram_pool> ram_k;   // growable pinned RAM pool per (layer, stream, tensor) K (shared by all devices)
+        std::vector<ram_pool> ram_v;
         std::vector<comp_stream> cs_k;  // compressed state per (layer, stream), K
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
-        bool auto_vram = false;                // comp_vram_mib < 0: arenas sized per device
-        bool auto_resolved = false;            // the free VRAM of every device was measured
-        std::unordered_map<int, size_t> auto_arena_k; // per device VRAM arena size (auto mode)
-        std::unordered_map<int, size_t> auto_arena_v;
+        bool auto_vram = false;                // comp_vram_mib < 0: caps from the free VRAM per device
+        bool caps_resolved = false;            // the free VRAM of every device was measured
+        std::unordered_map<int, size_t> cap_k;  // per device per-entry VRAM pool cap (auto mode)
+        std::unordered_map<int, size_t> cap_v;
         // host scratch for compression and the nvCOMP calls
         char * h_comp = nullptr;        // LZ4 output buffer (largest chunk bound)
         void ** h_cptrs = nullptr;
@@ -182,17 +198,24 @@ private:
         const void * v;
         int32_t cache_id;
         int lidx;               // index of the layer within its cache
+        int seen_dev_mask = 0;  // devices this layer has been seen on (debug log)
     };
+
+    // pool helpers (defined in the .cu): append a chunk growing slabs on
+    // demand, resolve a pool offset to a byte pointer
+    static int64_t pool_append(vram_pool & p, size_t nb);
+    static int64_t pool_append_ram(ram_pool & p, size_t nb);
+    static char *  pool_at(const vram_pool & p, uint64_t off);
+    static char *  pool_at_ram(const ram_pool & p, uint64_t off);
 
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
-    void comp_rewind(cache_entry & c, int lidx, int s_abs, int n_kv_new);
-    bool comp_auto_resolve(cache_entry & c);
+    void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new);
+    bool comp_caps_resolve(cache_entry & c);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
-                              void * arena_vram, size_t vram_size,
-                              void * arena_ram,  size_t ram_size,
+                              vram_pool & pool_vram, ram_pool & pool_ram,
                               int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int lidx, int s_abs, int n_kv_new, void * stream);

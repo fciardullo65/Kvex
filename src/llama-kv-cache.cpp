@@ -371,7 +371,7 @@ llama_kv_cache::llama_kv_cache(
     // done after the allocation, so the tensor base pointers are valid
     if (kv_host_attn && !no_alloc && !layers.empty()) {
         const auto & first = layers.front();
-        kvex_cache_id = kvex_kv_host_attn_register_cache((int) n_stream, (int64_t) first.k->nb[2], (int64_t) first.v->nb[2],
+        kvex_cache_id = kvex_kv_host_attn_register_cache((int) n_stream, (int) layers.size(), (int64_t) first.k->nb[2], (int64_t) first.v->nb[2],
                 kvex_n_head, kvex_n_head_kv, kvex_head_dim, type_k == GGML_TYPE_Q8_0, type_v == GGML_TYPE_Q8_0);
         if (kvex_cache_id < 0) {
             LLAMA_LOG_ERROR("%s: failed to register the Kvex KV cache - disabling kv_host_attn\n", __func__);
@@ -539,6 +539,13 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: the store will be rewritten, invalidate the compressed chunks
+    if (kvex_cache_id >= 0) {
+        kvex_kv_host_attn_reset(kvex_cache_id);
+    }
+#endif
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -611,6 +618,15 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
         }
     }
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: a removal that starts at position 0 rewrites the store data
+    // under the compressed chunks (a pure tail truncation leaves the prefix
+    // intact, the manager keeps those chunks); invalidate in that case
+    if (kvex_cache_id >= 0 && p0 == 0) {
+        kvex_kv_host_attn_reset(kvex_cache_id);
+    }
+#endif
 
     return true;
 }
@@ -1354,6 +1370,13 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
+#ifdef KVEX_HOST_ATTN
+    // Kvex Module B: a shift rewrites the store prefix under the compressed
+    // chunks, which the manager cannot detect
+    if (kvex_cache_id >= 0) {
+        return false;
+    }
+#endif
     return true;
 }
 

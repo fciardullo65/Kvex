@@ -25,15 +25,19 @@ bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib) {
     return manager().init(p);
 }
 
-int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+int32_t kvex_kv_host_attn_register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                                          int n_head, int n_head_kv, int head_dim,
                                           bool k_q8, bool v_q8) {
-    return manager().register_cache(n_stream, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim,
+    return manager().register_cache(n_stream, n_layer, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim,
                                     k_q8, v_q8);
 }
 
 int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id) {
     return manager().register_layer(k, v, cache_id);
+}
+
+void kvex_kv_host_attn_reset(int32_t cache_id) {
+    manager().reset(cache_id);
 }
 
 int32_t kvex_kv_host_attn_handle(const void * k) {

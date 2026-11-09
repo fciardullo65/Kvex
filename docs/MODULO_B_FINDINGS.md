@@ -796,3 +796,70 @@ Verifica:
   combinazioni (F16/q8_0 x comp off/budget 0/budget 1 MiB, hd 128/256).
 - E2E byte-identity: casi G/H `--kvex-comp-vram auto` byte-identici a comp
   ON e comp OFF su llama-dense e qwen2-dense (F16 e q8_0).
+
+### 10.11 Bug: stato comp condiviso tra i layer (trovato e risolto)
+
+Sintomo: output incoerente sul 27B (16 layer di full-attention) con
+`--kv-host-attn --kvex-comp-kv`; senza comp l'output era coerente.
+
+Causa: lo stato comp (`cs_k`/`cs_v`, arena VRAM per device, regione RAM
+pinned) era per (cache, stream, tensor) e CONDIVISO da tutti i layer del
+cache (`cs_k.resize(n_stream)` in `register_cache`). Il primo layer che
+eseguiva `attn()` comprimeva i propri chunk; i layer successivi vedevano
+`n_compressed == n_kv` (stesso vettore) e non comprimono;
+`load_block_comp` leggeva i chunk del PRIMO layer dall'arena condivisa: 15
+layer su 16 facevano attention sul KV del layer 3. I test unit precedenti
+registravano sempre 1 layer per cache: il multilayer non era testato.
+Il draft cache MTP (1 layer) non era affetto.
+
+Riproduzione: caso unit `multilayer 3` (3 layer, K/V distinti per layer,
+n_kv=1024, chunk 32) con `--comp`: layer 0 err 0.000002, layer 1 err
+0.064137, layer 2 err 0.071622 -> FAIL 10/11. Senza comp: 11/11.
+
+Fix (3 step, tutti opt-in e senza toccare il percorso non-comp):
+
+1. Stato comp per (layer, stream, tensor): `layer_entry.lidx` (indice del
+   layer nel cache); `cs_k/cs_v/ram_k/ram_v` di dimensione
+   `n_layer * n_stream`, indice `lidx * n_stream + s_abs`; arena per
+   (device, layer, stream); `register_cache` guadagna il parametro
+   `n_layer` (llama-kv-cache.cpp passa `layers.size()`). Il budget
+   `--kvex-comp-vram` e' ora diviso su tutti gli entry
+   `(2 * n_layer * n_stream)`; in auto: arena per entry =
+   min(worst, (libera - 512 MiB) / (2 * n_layer * n_stream)).
+2. `comp_rewind` a prefisso: una truncation di n_kv (rollback MTP) non
+   modifica i token [0, n_kv_new), quindi i chunk interi sotto il nuovo
+   n_kv restano validi (offset/n_comp/tier del prefisso invariati,
+   used_vram/used_ram ricalcolati sul prefisso, resto scartato). Senza
+   questo, ogni rollback a 32K ricomprimeva tutto (~1-2 s, ~1/3 degli
+   step con acceptance 0.5 e n_max 3).
+3. Gate ctx_shift: `llama_kv_cache::get_can_shift()` restituisce false se
+   il cache e' registrato col manager (kvex_cache_id >= 0): uno shift
+   riscrive il prefisso sotto i chunk e il rewind a prefisso non potrebbe
+   rilevarlo. Il server disinserisce da solo ctx_shift e cache_reuse
+   quando can_shift e' false (warning nel log).
+
+Invalidezze esplicite (necessarie per la correttezza del rewind a
+prefisso): `kvex_kv_host_attn_reset(cache_id)` svuota tutto lo stato comp
+del cache; viene chiamato da `llama_kv_cache::clear()` (reset di contesto)
+e da `llama_kv_cache::seq_rm()` quando la rimozione parte dalla posizione 0
+(seq intero rimosso: i token [0, ...) verranno riscritti). Le truncation di
+coda (rollback MTP, restore di checkpoint) non notificano: il prefisso e'
+intatto e il rewind lo sfrutta.
+
+Impatto memoria 27B (ctx 32K, q8_0, 16 layer, worst 34.2 MiB per entry):
+arena VRAM da ~68 MiB a ~1.1 GB per device nel worst case (16 layer x 2
+tensors x 34.2 MiB); con auto e' min(worst, (libera-512)/32) per entry,
+RAM = worst - arena + margine per entry.
+
+Verifica:
+
+- Unit test 11/11 (nuovo caso `multilayer 3` con 2 fasi di n_kv crescenti
+  sullo stesso store: stato incrementale per layer; caso `rewind + reset`
+  con truncation senza refill + reset con refill e n_kv invariato) in
+  tutte le 12 combinazioni (F16/q8_0 x hd 128/256 x comp off/budget 0/
+  budget 1 MiB/auto). RAM tier effettivamente esercitata con budget
+  0.05/1 MiB (log: "RAM 269287713 B per entry" sul caso n_kv=131072).
+- Smoke OK. E2E byte-identity: V (vanilla) == A (kv-host-attn) == B
+  (comp) su llama-dense e qwen35-dense; suite e2e_comp 8/8 byte-identici.
+- Gate: server con `--kv-host-attn --context-shift` logga "KV cache
+  shifting is not supported for this context, disabling KV cache shifting".

@@ -129,7 +129,7 @@ int main() {
         V[i] = __float2half(rand_f32());
     }
 
-    const int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, kv_stride * sizeof(half), kv_stride * sizeof(half),
+    const int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, 1, kv_stride * sizeof(half), kv_stride * sizeof(half),
                                                               n_head, n_head_kv, head_dim, false, false);
     const int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
     if (cache_id < 0 || handle < 0) {

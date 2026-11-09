@@ -28,14 +28,20 @@ extern "C" {
 KVEX_API bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib);
 
 // register a KV cache (one per llama_kv_cache) and return its id
+// n_layer: number of attention layers of the cache; the compressed state is
+// per (layer, stream, tensor)
 // k_q8/v_q8: whether the host K/V store is q8_0 (else F16)
-KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+KVEX_API int32_t kvex_kv_host_attn_register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                                                   int n_head, int n_head_kv, int head_dim,
                                                   bool k_q8, bool v_q8);
 
 // register an attention layer of a cache; returns the per-layer handle
 // embedded in the GGML_OP_KV_HOST_ATTN op
 KVEX_API int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id);
+
+// invalidate all compressed state of a cache: the store data was rewritten in
+// a way the manager cannot infer (cache clear, seq removal from position 0)
+KVEX_API void kvex_kv_host_attn_reset(int32_t cache_id);
 
 // resolve the per-layer handle from the cache k base pointer (graph build time)
 KVEX_API int32_t kvex_kv_host_attn_handle(const void * k);

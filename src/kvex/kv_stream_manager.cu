@@ -136,10 +136,10 @@ bool kv_stream_manager::is_initialized() const {
     return initialized;
 }
 
-int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                                           int n_head, int n_head_kv, int head_dim,
                                           bool k_q8, bool v_q8) {
-    if (!initialized || n_stream <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
+    if (!initialized || n_stream <= 0 || n_layer <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
         return -1;
     }
     if (head_dim != 128 && head_dim != 256) {
@@ -158,6 +158,7 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
 
     cache_entry c;
     c.n_stream        = n_stream;
+    c.n_layer         = n_layer;
     c.k_stream_stride = k_stream_stride;
     c.v_stream_stride = v_stream_stride;
     c.n_head          = n_head;
@@ -193,11 +194,11 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
         c.chunk_bound_k = (size_t) LZ4_compressBound((int) c.chunk_raw_k);
         c.chunk_bound_v = (size_t) LZ4_compressBound((int) c.chunk_raw_v);
         c.max_chunks    = std::max(params.block_size / c.cblk_k, params.block_size / c.cblk_v);
-        c.cs_k.resize(n_stream);
-        c.cs_v.resize(n_stream);
+        c.cs_k.resize((size_t) n_layer * n_stream);
+        c.cs_v.resize((size_t) n_layer * n_stream);
 
-        // worst case per (stream, tensor) over the full ctx: incompressible
-        // chunks + the 16-byte alignment padding between chunks
+        // worst case per (layer, stream, tensor) over the full ctx:
+        // incompressible chunks + the 16-byte alignment padding between chunks
         const size_t n_max = (size_t) k_stream_stride / c.bpt_k;
         c.worst_k = n_max * ((c.chunk_bound_k + c.cblk_k + 15) / c.cblk_k);
         c.worst_v = n_max * ((c.chunk_bound_v + c.cblk_v + 15) / c.cblk_v);
@@ -212,16 +213,18 @@ int32_t kv_stream_manager::register_cache(int n_stream, int64_t k_stream_stride,
         if (params.comp_vram_mib < 0.0) {
             c.auto_vram = true;
         } else {
+            // the explicit MiB budget is split evenly over all (layer, stream,
+            // tensor) entries of the cache
             size_t share = params.comp_vram_mib > 0.0 ?
-                (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_stream) :
+                (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_layer * (size_t) n_stream) :
                 std::max(c.worst_k, c.worst_v);
             c.vram_k = std::min(c.worst_k, share);
             c.vram_v = std::min(c.worst_v, share);
             c.ram_size_k = c.vram_k < c.worst_k ? c.worst_k - c.vram_k + c.chunk_bound_k + 16 : 0;
             c.ram_size_v = c.vram_v < c.worst_v ? c.worst_v - c.vram_v + c.chunk_bound_v + 16 : 0;
         }
-        c.ram_k.assign(n_stream, nullptr);
-        c.ram_v.assign(n_stream, nullptr);
+        c.ram_k.assign((size_t) n_layer * n_stream, nullptr);
+        c.ram_v.assign((size_t) n_layer * n_stream, nullptr);
 
         c.h_comp  = (char *)  malloc(std::max(c.chunk_bound_k, c.chunk_bound_v));
         c.h_cptrs = (void **) malloc(c.max_chunks * sizeof(void *));
@@ -248,7 +251,15 @@ int32_t kv_stream_manager::register_layer(const void * k, const void * v, int32_
         return -1;
     }
 
-    layers.push_back(layer_entry{k, v, cache_id});
+    // the layer index within its cache; shared layers (same k/v) each get their
+    // own index, their compressed state is identical
+    int lidx = 0;
+    for (const auto & le : layers) {
+        if (le.cache_id == cache_id) {
+            ++lidx;
+        }
+    }
+    layers.push_back(layer_entry{k, v, cache_id, lidx});
     return (int32_t) layers.size() - 1;
 }
 
@@ -278,15 +289,55 @@ void kv_stream_manager::update_state(int32_t cache_id, int s0, const int * n_kv_
     }
 }
 
-void kv_stream_manager::comp_rewind(cache_entry & c, int s_abs) {
+void kv_stream_manager::reset(int32_t cache_id) {
+    if (!initialized || cache_id < 0 || (size_t) cache_id >= caches.size()) {
+        return;
+    }
+    cache_entry & c = caches[cache_id];
+    // the store data was rewritten (cache clear, seq removal from position 0):
+    // every compressed chunk is stale
+    for (size_t idx = 0; idx < c.cs_k.size(); ++idx) {
+        for (int i = 0; i < 2; ++i) {
+            comp_stream & cs = i == 0 ? c.cs_k[idx] : c.cs_v[idx];
+            cs.off.clear();
+            cs.n_comp.clear();
+            cs.tier.clear();
+            cs.used_vram = 0;
+            cs.used_ram  = 0;
+            cs.n_compressed = 0;
+            cs.n_seen = -1;
+        }
+    }
+}
+
+void kv_stream_manager::comp_rewind(cache_entry & c, int lidx, int s_abs, int n_kv_new) {
+    const int idx = lidx * c.n_stream + s_abs;
     for (int i = 0; i < 2; ++i) {
-        comp_stream & cs = i == 0 ? c.cs_k[s_abs] : c.cs_v[s_abs];
-        cs.off.clear();
-        cs.n_comp.clear();
-        cs.tier.clear();
+        comp_stream & cs = i == 0 ? c.cs_k[idx] : c.cs_v[idx];
+        const int cblk = i == 0 ? c.cblk_k : c.cblk_v;
+        // a truncation rewrites only the tail of the store (spec rollback), so
+        // the chunks of the kept prefix are still valid and stay in their tier;
+        // drop only the rest
+        const int n_keep    = (n_kv_new / cblk) * cblk;
+        const size_t n_keep_ch = (size_t) (n_keep / cblk);
+        if (cs.off.size() > n_keep_ch) {
+            cs.off.resize(n_keep_ch);
+            cs.n_comp.resize(n_keep_ch);
+            cs.tier.resize(n_keep_ch);
+        }
         cs.used_vram = 0;
         cs.used_ram  = 0;
-        cs.n_compressed = 0;
+        for (size_t j = 0; j < n_keep_ch; ++j) {
+            // the chunks are appended in order, so the last kept chunk of a
+            // tier holds the write position of the next one
+            if (cs.tier[j] == 0) {
+                cs.used_vram = cs.off[j] + cs.n_comp[j];
+            } else {
+                cs.used_ram  = cs.off[j] + cs.n_comp[j];
+            }
+        }
+        cs.n_compressed = n_keep;
+        cs.n_seen = n_kv_new;
     }
 }
 
@@ -322,15 +373,16 @@ bool kv_stream_manager::comp_auto_resolve(cache_entry & c) {
             free = 0;
         }
         const size_t avail = free > KVEX_VRAM_RESERVE ? free - KVEX_VRAM_RESERVE : 0;
-        const size_t denom = 2 * (size_t) c.n_stream;
+        const size_t n_entry = (size_t) c.n_layer * (size_t) c.n_stream;
+        const size_t denom = 2 * n_entry;
         const size_t ak = std::min(c.worst_k, avail / denom);
         const size_t av = std::min(c.worst_v, avail / denom);
         c.auto_arena_k[d] = ak;
         c.auto_arena_v[d] = av;
         min_k = std::min(min_k, ak);
         min_v = std::min(min_v, av);
-        fprintf(stderr, "[KVEX] auto VRAM: device %d free %zu MiB, arena %zu/%zu B per (stream, tensor) K/V\n",
-                d, free >> 20, ak, av);
+        fprintf(stderr, "[KVEX] auto VRAM: device %d free %zu MiB, arena %zu/%zu B per (layer, stream, tensor) K/V, total %zu MiB\n",
+                d, free >> 20, ak, av, n_entry * (ak + av) >> 20);
     }
     if (has_orig && cudaSetDevice(orig) != cudaSuccess) {
         fprintf(stderr, "[KVEX] device restore failed\n");
@@ -355,17 +407,19 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
     cudaStream_t s = (cudaStream_t) stream;
 
+    const int n_entry = c.n_layer * c.n_stream;
+
     // the RAM region is pinned host memory shared by all devices: allocate it
     // once per cache, not per device
-    for (int i = 0; i < c.n_stream; ++i) {
+    for (int i = 0; i < n_entry; ++i) {
         if (c.ram_size_k > 0 && !c.ram_k[i] &&
                 cudaHostAlloc(&c.ram_k[i], c.ram_size_k, cudaHostAllocDefault) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] pinned RAM alloc failed (%zu bytes per stream, K)\n", c.ram_size_k);
+            fprintf(stderr, "[KVEX] pinned RAM alloc failed (%zu bytes per entry, K)\n", c.ram_size_k);
             return false;
         }
         if (c.ram_size_v > 0 && !c.ram_v[i] &&
                 cudaHostAlloc(&c.ram_v[i], c.ram_size_v, cudaHostAllocDefault) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] pinned RAM alloc failed (%zu bytes per stream, V)\n", c.ram_size_v);
+            fprintf(stderr, "[KVEX] pinned RAM alloc failed (%zu bytes per entry, V)\n", c.ram_size_v);
             return false;
         }
     }
@@ -385,13 +439,13 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
         dc.arena_size_v = c.vram_v;
     }
     dc.max_chunks = c.max_chunks;
-    dc.arena_k.resize(c.n_stream, nullptr);
-    dc.arena_v.resize(c.n_stream, nullptr);
-    for (int i = 0; i < c.n_stream; ++i) {
+    dc.arena_k.resize(n_entry, nullptr);
+    dc.arena_v.resize(n_entry, nullptr);
+    for (int i = 0; i < n_entry; ++i) {
         if ((dc.arena_size_k > 0 && cudaMalloc(&dc.arena_k[i], dc.arena_size_k) != cudaSuccess) ||
             (dc.arena_size_v > 0 && cudaMalloc(&dc.arena_v[i], dc.arena_size_v) != cudaSuccess)) {
             fprintf(stderr, "[KVEX] compressed KV arena alloc failed (%zu/%zu bytes per arena, K/V)\n", dc.arena_size_k, dc.arena_size_v);
-            for (int j = 0; j < c.n_stream; ++j) {
+            for (int j = 0; j < n_entry; ++j) {
                 if (dc.arena_k[j]) { cudaFree(dc.arena_k[j]); }
                 if (dc.arena_v[j]) { cudaFree(dc.arena_v[j]); }
             }
@@ -406,7 +460,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
         dc.ram_scratch_bytes = (size_t) dc.max_chunks * (std::max(c.chunk_bound_k, c.chunk_bound_v) + 16);
         if (cudaMalloc(&dc.ram_scratch, dc.ram_scratch_bytes) != cudaSuccess) {
             fprintf(stderr, "[KVEX] RAM-tier scratch alloc failed (%zu bytes)\n", dc.ram_scratch_bytes);
-            for (int j = 0; j < c.n_stream; ++j) {
+            for (int j = 0; j < n_entry; ++j) {
                 if (dc.arena_k[j]) { cudaFree(dc.arena_k[j]); }
                 if (dc.arena_v[j]) { cudaFree(dc.arena_v[j]); }
             }
@@ -422,7 +476,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     if (dc.temp_bytes > 0 && cudaMalloc(&dc.temp, dc.temp_bytes) != cudaSuccess) {
         fprintf(stderr, "[KVEX] nvCOMP temp alloc failed\n");
         if (dc.ram_scratch) { cudaFree(dc.ram_scratch); }
-        for (int j = 0; j < c.n_stream; ++j) {
+        for (int j = 0; j < n_entry; ++j) {
             if (dc.arena_k[j]) { cudaFree(dc.arena_k[j]); }
             if (dc.arena_v[j]) { cudaFree(dc.arena_v[j]); }
         }
@@ -437,7 +491,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
         fprintf(stderr, "[KVEX] nvCOMP scratch alloc failed\n");
         if (dc.ram_scratch) { cudaFree(dc.ram_scratch); }
         if (dc.temp) { cudaFree(dc.temp); }
-        for (int j = 0; j < c.n_stream; ++j) {
+        for (int j = 0; j < n_entry; ++j) {
             if (dc.arena_k[j]) { cudaFree(dc.arena_k[j]); }
             if (dc.arena_v[j]) { cudaFree(dc.arena_v[j]); }
         }
@@ -445,8 +499,9 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
 
     c.comp_dev.emplace(dev, std::move(dc));
-    fprintf(stderr, "[KVEX] compressed KV on device %d: VRAM %zu/%zu B, RAM %zu/%zu B per (stream, tensor), chunk %d/%d tokens (K/V)\n",
-            dev, dc.arena_size_k, dc.arena_size_v, c.ram_size_k, c.ram_size_v, c.cblk_k, c.cblk_v);
+    fprintf(stderr, "[KVEX] compressed KV on device %d: VRAM %zu/%zu B, RAM %zu/%zu B per (layer, stream, tensor), total VRAM %zu/%zu B, chunk %d/%d tokens (K/V)\n",
+            dev, dc.arena_size_k, dc.arena_size_v, c.ram_size_k, c.ram_size_v,
+            (size_t) n_entry * dc.arena_size_k, (size_t) n_entry * dc.arena_size_v, c.cblk_k, c.cblk_v);
     return true;
 }
 
@@ -512,35 +567,38 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, const char * h_bas
 }
 
 bool kv_stream_manager::comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
-                                          int s_abs, int n_kv_new, void * stream) {
+                                          int lidx, int s_abs, int n_kv_new, void * stream) {
     if (!comp_dev_ensure(c, dev, stream)) {
         return false;
     }
     device_comp & dc = c.comp_dev[dev];
 
-    // a decreasing n_kv means the cache was reset or shifted: rewind the stream
-    if (n_kv_new < c.cs_k[s_abs].n_seen) {
-        comp_rewind(c, s_abs);
-    }
-    c.cs_k[s_abs].n_seen = n_kv_new;
-    c.cs_v[s_abs].n_seen = n_kv_new;
+    const int idx = lidx * c.n_stream + s_abs;
 
-    if (!comp_stream_compress(c, k_s, c.cs_k[s_abs], c.cblk_k, c.bpt_k,
+    // a decreasing n_kv means the cache was truncated (spec rollback): the
+    // prefix chunks stay valid, the rest is dropped
+    if (n_kv_new < c.cs_k[idx].n_seen) {
+        comp_rewind(c, lidx, s_abs, n_kv_new);
+    }
+    c.cs_k[idx].n_seen = n_kv_new;
+    c.cs_v[idx].n_seen = n_kv_new;
+
+    if (!comp_stream_compress(c, k_s, c.cs_k[idx], c.cblk_k, c.bpt_k,
                               c.chunk_raw_k, c.chunk_bound_k,
-                              dc.arena_k[s_abs], dc.arena_size_k,
-                              c.ram_k[s_abs], c.ram_size_k,
+                              dc.arena_k[idx], dc.arena_size_k,
+                              c.ram_k[idx], c.ram_size_k,
                               n_kv_new, stream)) {
         return false;
     }
-    return comp_stream_compress(c, v_s, c.cs_v[s_abs], c.cblk_v, c.bpt_v,
+    return comp_stream_compress(c, v_s, c.cs_v[idx], c.cblk_v, c.bpt_v,
                                 c.chunk_raw_v, c.chunk_bound_v,
-                                dc.arena_v[s_abs], dc.arena_size_v,
-                                c.ram_v[s_abs], c.ram_size_v,
+                                dc.arena_v[idx], dc.arena_size_v,
+                                c.ram_v[idx], c.ram_size_v,
                                 n_kv_new, stream);
 }
 
 bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_staging & stg,
-                                        const char * k_s, const char * v_s, int s_abs,
+                                        const char * k_s, const char * v_s, int lidx, int s_abs,
                                         int b_idx, int n_kv_s, int slot, void * stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const int block = params.block_size;
@@ -554,11 +612,13 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
     }
     device_comp & dc = dc_it->second;
 
+    const int idx = lidx * c.n_stream + s_abs;
+
     // fill one tensor slot: the complete chunks decompressed from the tiers
     // (VRAM arena, or RAM region via the device scratch), then the partial
     // tail copied raw from the host store
     const auto fill = [&](bool is_k) -> bool {
-        comp_stream & cs = is_k ? c.cs_k[s_abs] : c.cs_v[s_abs];
+        comp_stream & cs = is_k ? c.cs_k[idx] : c.cs_v[idx];
         const char * h      = is_k ? k_s : v_s;
         void * q8_slot       = is_k ? stg.k_q8[slot]  : stg.v_q8[slot];
         void * f16_slot      = is_k ? stg.k_f16[slot] : stg.v_f16[slot];
@@ -576,8 +636,8 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
 
         if (n_ch > 0) {
             const nvcompBatchedLZ4DecompressOpts_t opts = nvcompBatchedLZ4DecompressDefaultOpts;
-            const char * vram_base = (char *) (is_k ? dc.arena_k[s_abs] : dc.arena_v[s_abs]);
-            const char * ram_base  = (char *) (is_k ? c.ram_k[s_abs]  : c.ram_v[s_abs]);
+            const char * vram_base = (char *) (is_k ? dc.arena_k[idx] : dc.arena_v[idx]);
+            const char * ram_base  = (char *) (is_k ? c.ram_k[idx]   : c.ram_v[idx]);
 
             // the RAM-tier chunks of the block are contiguous in the RAM
             // region: H2D them as one copy into the device scratch
@@ -764,12 +824,12 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
 
             if (n_kv_s <= 0) {
                 // no valid KV: this stream's output rows are zero
-                comp_rewind(c, s_abs);
+                comp_rewind(c, l.lidx, s_abs, 0);
                 KVEX_CUDA_CHECK(cudaMemsetAsync(o_s, 0, out_slab * sizeof(float), s), false);
                 continue;
             }
 
-            if (!comp_compress_new(c, dev, k_s, v_s, s_abs, n_kv_s, comp_stream)) {
+            if (!comp_compress_new(c, dev, k_s, v_s, l.lidx, s_abs, n_kv_s, comp_stream)) {
                 return false;
             }
 
@@ -777,7 +837,7 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
 
             const int n_blocks = (n_kv_s + block - 1) / block;
 
-            if (!load_block_comp(c, dev, stg, k_s, v_s, s_abs, 0, n_kv_s, 0, comp_stream)) {
+            if (!load_block_comp(c, dev, stg, k_s, v_s, l.lidx, s_abs, 0, n_kv_s, 0, comp_stream)) {
                 return false;
             }
 
@@ -785,7 +845,7 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
                 // prefetch block b+1 into the other slot; everything is enqueued
                 // on s, so the copy into slot (b+1)&1 cannot race the kernel of b&1
                 if (b + 1 < n_blocks) {
-                    if (!load_block_comp(c, dev, stg, k_s, v_s, s_abs, b + 1, n_kv_s, (b + 1) & 1, comp_stream)) {
+                    if (!load_block_comp(c, dev, stg, k_s, v_s, l.lidx, s_abs, b + 1, n_kv_s, (b + 1) & 1, comp_stream)) {
                         return false;
                     }
                 }

@@ -53,15 +53,21 @@ public:
 
     // the host KV store is owned by the llama KV cache; the manager only
     // tracks base pointers, per-stream strides and valid KV counts
+    // n_layer: number of attention layers of the cache; the compressed state
+    // is per (layer, stream, tensor), since every layer has its own store
     // k_q8/v_q8: whether the host K/V store is q8_0 (else F16); only these two
     // types are supported by the streaming kernel
-    int32_t register_cache(int n_stream, int64_t k_stream_stride, int64_t v_stream_stride,
+    int32_t register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                            int n_head, int n_head_kv, int head_dim,
                            bool k_q8, bool v_q8);
     int32_t register_layer(const void * k, const void * v, int32_t cache_id);
     int32_t handle_for(const void * k) const;
     // s0: first stream of the ubatch; the graph K/V view covers streams s0..s0+n_stream-1
     void    update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream);
+
+    // invalidate all compressed state of a cache: the cache store was rewritten
+    // in a way the manager cannot infer (full reset, seq removal from position 0)
+    void    reset(int32_t cache_id);
 
     // stream-ordered streaming attention, called from the core hook.
     // runs on the current CUDA device, which the backend sets for the op
@@ -86,10 +92,10 @@ private:
         void * v_f16[2];
     };
 
-    // compressed KV: LZ4 chunk metadata of one stream of one tensor (K or V).
-    // the chunks are routed to the VRAM arena first, then to the pinned RAM
-    // region when the arena is full (vram + ram covers the worst case, so a
-    // chunk always fits somewhere: no eviction, no token drop)
+    // compressed KV: LZ4 chunk metadata of one (layer, stream) of one tensor
+    // (K or V). the chunks are routed to the VRAM arena first, then to the
+    // pinned RAM region when the arena is full (vram + ram covers the worst
+    // case, so a chunk always fits somewhere: no eviction, no token drop)
     struct comp_stream {
         std::vector<uint64_t> off;      // offset of each chunk in its tier region
         std::vector<uint32_t> n_comp;   // compressed size of each chunk
@@ -102,9 +108,9 @@ private:
 
     // per (cache, device) workspace for the compressed KV
     struct device_comp {
-        size_t arena_size_k = 0;         // size of each (stream, tensor) VRAM arena (K)
+        size_t arena_size_k = 0;         // size of each (layer, stream, tensor) VRAM arena (K)
         size_t arena_size_v = 0;
-        std::vector<void *> arena_k;     // one VRAM arena per cache stream
+        std::vector<void *> arena_k;     // one VRAM arena per (layer, stream), K
         std::vector<void *> arena_v;
         int max_chunks = 0;              // max chunks of one FA block
         void * temp = nullptr;            // nvCOMP temp buffer
@@ -122,6 +128,9 @@ private:
 
     struct cache_entry {
         int n_stream;             // stream count of the cache
+        int n_layer;              // layer count of the cache; the compressed state
+                                  // is per (layer, stream, tensor): every layer has
+                                  // its own store, chunks, arena and RAM region
         int64_t k_stream_stride;  // bytes per stream (cache k tensor nb[2])
         int64_t v_stream_stride;  // bytes per stream (cache v tensor nb[2])
         int n_head;
@@ -145,15 +154,15 @@ private:
         size_t chunk_bound_k = 0;      // LZ4_compressBound of one chunk
         size_t chunk_bound_v = 0;
         int    max_chunks = 0;         // max chunks of one FA block (K or V)
-        size_t worst_k = 0;            // worst case bytes per (stream, tensor) over the full ctx
+        size_t worst_k = 0;            // worst case bytes per (layer, stream, tensor) over the full ctx
         size_t worst_v = 0;
-        size_t vram_k = 0;             // VRAM tier size per (stream, tensor)
+        size_t vram_k = 0;             // VRAM tier size per (layer, stream, tensor)
         size_t vram_v = 0;
-        size_t ram_size_k = 0;         // pinned RAM tier size per (stream, tensor), 0 = no RAM tier
+        size_t ram_size_k = 0;         // pinned RAM tier size per (layer, stream, tensor), 0 = no RAM tier
         size_t ram_size_v = 0;
-        std::vector<char *> ram_k;     // pinned RAM region per cache stream (K), host memory
+        std::vector<char *> ram_k;     // pinned RAM region per (layer, stream), K, host memory
         std::vector<char *> ram_v;
-        std::vector<comp_stream> cs_k;  // compressed state per cache stream
+        std::vector<comp_stream> cs_k;  // compressed state per (layer, stream), K
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
         bool auto_vram = false;                // comp_vram_mib < 0: arenas sized per device
@@ -172,11 +181,12 @@ private:
         const void * k;
         const void * v;
         int32_t cache_id;
+        int lidx;               // index of the layer within its cache
     };
 
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
-    void comp_rewind(cache_entry & c, int s_abs);
+    void comp_rewind(cache_entry & c, int lidx, int s_abs, int n_kv_new);
     bool comp_auto_resolve(cache_entry & c);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
@@ -185,9 +195,9 @@ private:
                               void * arena_ram,  size_t ram_size,
                               int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
-                           int s_abs, int n_kv_new, void * stream);
+                           int lidx, int s_abs, int n_kv_new, void * stream);
     bool load_block_comp(cache_entry & c, int dev, const device_staging & stg,
-                         const char * k_s, const char * v_s, int s_abs,
+                         const char * k_s, const char * v_s, int lidx, int s_abs,
                          int b_idx, int n_kv_s, int slot, void * stream);
 
     kv_host_params params;

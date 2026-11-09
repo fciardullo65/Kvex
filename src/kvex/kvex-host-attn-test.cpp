@@ -225,7 +225,7 @@ int main(int argc, char ** argv) {
         cudaMemset(out_dev, 0, q_elems * sizeof(float));
 
         const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
-        int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, k_stream_stride_bytes, k_stream_stride_bytes,
+        int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, 1, k_stream_stride_bytes, k_stream_stride_bytes,
                                                             n_head, n_head_kv, head_dim, q8, q8);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
@@ -294,8 +294,9 @@ int main(int argc, char ** argv) {
     run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device, q8);
     run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device, q8);
 
-    // rewind: the cache is reset with new data and a shorter n_kv; the comp
-    // path must drop the old chunks and recompress from token 0
+    // rewind: a truncation (spec rollback) leaves the store prefix untouched,
+    // the manager must keep the prefix chunks; a full reset is notified via
+    // kvex_kv_host_attn_reset and drops all chunks
     auto run_rewind_case = [&](const char * name, int dev, bool q8) {
         const int n_kv_max = 512;
         const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
@@ -361,7 +362,7 @@ int main(int argc, char ** argv) {
         cudaMalloc(&out_dev, q_elems * sizeof(float));
 
         const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
-        int32_t cache_id = kvex_kv_host_attn_register_cache(1, k_stream_stride_bytes, k_stream_stride_bytes,
+        int32_t cache_id = kvex_kv_host_attn_register_cache(1, 1, k_stream_stride_bytes, k_stream_stride_bytes,
                                                             n_head, n_head_kv, head_dim, q8, q8);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
@@ -407,7 +408,15 @@ int main(int argc, char ** argv) {
         };
 
         if (pass) {
-            pass = phase(n_kv_max, false) && phase(n_kv_max / 2, true);
+            // phase 2: truncation (spec rollback), the store prefix is
+            // untouched, the manager must keep the prefix chunks
+            // phase 3: full reset, the store is refilled with new data and the
+            // manager is told to drop everything; n_kv does not decrease, so
+            // without the reset the old chunks would be kept
+            pass = phase(n_kv_max, false)
+                    && phase(n_kv_max / 2, false)
+                    && (kvex_kv_host_attn_reset(cache_id), true)
+                    && phase(n_kv_max, true);
         }
         pass = pass && max_err < tol;
 
@@ -430,7 +439,156 @@ int main(int argc, char ** argv) {
         cudaFree(out_dev);
     };
 
-    run_rewind_case("rewind reset", device, q8);
+    run_rewind_case("rewind + reset", device, q8);
+
+    // multilayer: one cache with several layers, each with its own K/V store.
+    // every layer must attend to its own KV, not to another layer's. the n_kv
+    // phases grow over the same store, so the per-layer compressed state is
+    // exercised incrementally (each layer compresses its own new chunks)
+    auto run_multilayer_case = [&](const char * name, int n_layers, const std::vector<int> & n_kv_phases, int dev, bool q8) {
+        const int n_kv = *std::max_element(n_kv_phases.begin(), n_kv_phases.end());
+        const int64_t kv_stride = (int64_t) n_kv * n_head_kv * head_dim; // elements
+        const size_t  kv_elems  = (size_t) kv_stride;
+
+        std::vector<void *>  K(n_layers), V(n_layers);
+        std::vector<half *>  K_ref(n_layers), V_ref(n_layers);
+
+        for (int l = 0; l < n_layers; ++l) {
+            if (q8) {
+                const size_t kv_blocks = kv_elems / 32;
+                q8_0_block * Kq = nullptr, * Vq = nullptr;
+                cudaMallocHost(&Kq, kv_blocks * sizeof(q8_0_block));
+                cudaMallocHost(&Vq, kv_blocks * sizeof(q8_0_block));
+                cudaMallocHost(&K_ref[l], kv_elems * sizeof(half));
+                cudaMallocHost(&V_ref[l], kv_elems * sizeof(half));
+                K[l] = Kq;
+                V[l] = Vq;
+                for (size_t i = 0; i < kv_blocks; ++i) {
+                    float xk[32], xv[32];
+                    for (int j = 0; j < 32; ++j) {
+                        xk[j] = rand_f32();
+                        xv[j] = rand_f32();
+                    }
+                    quantize_q8_0_block(xk, Kq[i]);
+                    quantize_q8_0_block(xv, Vq[i]);
+                    for (int j = 0; j < 32; ++j) {
+                        K_ref[l][i * 32 + j] = dequant_q8_0(&Kq[i], j);
+                        V_ref[l][i * 32 + j] = dequant_q8_0(&Vq[i], j);
+                    }
+                }
+            } else {
+                cudaMallocHost(&K[l], kv_elems * sizeof(half));
+                cudaMallocHost(&V[l], kv_elems * sizeof(half));
+                K_ref[l] = (half *) K[l];
+                V_ref[l] = (half *) V[l];
+                for (size_t i = 0; i < kv_elems; ++i) {
+                    K_ref[l][i] = __float2half(rand_f32());
+                    V_ref[l][i] = __float2half(rand_f32());
+                }
+            }
+        }
+
+        const size_t q_elems = (size_t) n_head * head_dim;
+        float * Q = (float *) malloc(q_elems * sizeof(float));
+
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+            n_fail++;
+            return;
+        }
+
+        cudaStream_t stream = nullptr;
+        cudaStreamCreate(&stream);
+
+        float * q_dev   = nullptr, * out_dev = nullptr;
+        cudaMalloc(&q_dev, q_elems * sizeof(float));
+        cudaMalloc(&out_dev, q_elems * sizeof(float));
+        for (size_t i = 0; i < q_elems; ++i) {
+            Q[i] = rand_f32();
+        }
+        cudaMemcpy(q_dev, Q, q_elems * sizeof(float), cudaMemcpyHostToDevice);
+
+        const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
+        int32_t cache_id = kvex_kv_host_attn_register_cache(1, n_layers, k_stream_stride_bytes, k_stream_stride_bytes,
+                                                            n_head, n_head_kv, head_dim, q8, q8);
+        std::vector<int32_t> handle(n_layers, -1);
+        for (int l = 0; l < n_layers; ++l) {
+            handle[l] = kvex_kv_host_attn_register_layer(K[l], V[l], cache_id);
+        }
+
+        const int64_t q_nb1 = (int64_t) head_dim * n_head * sizeof(float);
+        const int64_t q_nb2 = (int64_t) head_dim * sizeof(float);
+        const int64_t q_nb3 = (int64_t) head_dim * n_head * sizeof(float);
+
+        bool pass = cache_id >= 0;
+        float max_err = 0.0f;
+
+        if (pass) {
+            for (int l = 0; l < n_layers; ++l) {
+                if (handle[l] < 0) {
+                    pass = false;
+                    break;
+                }
+            }
+        }
+
+        if (pass) {
+            for (int ph = 0; ph < (int) n_kv_phases.size(); ++ph) {
+                const int n_kv1 = n_kv_phases[ph];
+                kvex_kv_host_attn_update_state(cache_id, 0, &n_kv1, 1);
+
+                for (int l = 0; l < n_layers; ++l) {
+                    float layer_err = 0.0f;
+                    const bool ok = kvex_kv_host_attn_attn(handle[l], (void *) stream, q_dev, out_dev,
+                            1, 1, q_nb1, q_nb2, q_nb3, scale);
+                    cudaStreamSynchronize(stream);
+
+                    float * out_host = (float *) malloc(q_elems * sizeof(float));
+                    float * ref      = (float *) malloc(q_elems * sizeof(float));
+                    cudaMemcpy(out_host, out_dev, q_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                    reference_attn(Q, K_ref[l], V_ref[l], ref, 1, &n_kv1, 1, n_head, n_head_kv, head_dim, kv_stride, scale);
+
+                    for (size_t i = 0; i < q_elems; ++i) {
+                        const float e = fabsf(out_host[i] - ref[i]);
+                        if (e > layer_err) {
+                            layer_err = e;
+                        }
+                    }
+                    printf("  phase %d layer %d: ok=%d max_err=%.6f\n", ph, l, ok, layer_err);
+                    if (layer_err > max_err) {
+                        max_err = layer_err;
+                    }
+                    pass = pass && ok && layer_err < tol;
+                    free(out_host);
+                    free(ref);
+                }
+            }
+        }
+
+        printf("%-24s %s  max_err=%.6f (tol %.6f)\n", name, pass ? "PASS" : "FAIL", max_err, tol);
+        if (pass) {
+            n_pass++;
+        } else {
+            n_fail++;
+        }
+
+        cudaStreamDestroy(stream);
+        free(Q);
+        for (int l = 0; l < n_layers; ++l) {
+            cudaFreeHost(K[l]);
+            cudaFreeHost(V[l]);
+            if (q8) {
+                cudaFreeHost(K_ref[l]);
+                cudaFreeHost(V_ref[l]);
+            }
+        }
+        cudaFree(q_dev);
+        cudaFree(out_dev);
+    };
+
+    // n_kv well above the chunk size so several full chunks are compressed;
+    // the second phase grows n_kv on the same store (per-layer incremental state)
+    run_multilayer_case("multilayer 3", 3, { 1024, 2048 }, device, q8);
 
     // dual device: the same case on every CUDA device; the staging of each
     // device is allocated lazily on first use, exactly as in the real op

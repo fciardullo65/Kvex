@@ -2945,6 +2945,19 @@ static ggml_backend_dev_t kvex_q_weight_dev(const ggml_tensor * q) {
                 break;
             }
         }
+        if (!next) {
+            // view/permute/reshape carry no data of their own: the base tensor
+            // lives in view_src, keep walking until a real producer is found
+            next = cur->view_src;
+        }
+        if (!next) {
+            for (int i = 0; i < GGML_MAX_SRC; ++i) {
+                if (cur->src[i]) {
+                    next = cur->src[i];
+                    break;
+                }
+            }
+        }
         cur = next;
     }
     return nullptr;

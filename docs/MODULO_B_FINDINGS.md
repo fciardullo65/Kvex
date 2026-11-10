@@ -1002,7 +1002,8 @@ Fasi (ordine confermato: 1 -> 2 -> 3 -> 4):
    per i chunk RAM). [codice fatto, test GPU pendenti]
 3. via lo store host: il cache tensor k/v da [n_ctx] a ring
    [n_ubatch+32] (opt-in solo se kv_host_attn), il pool diventa lo
-   storage persistente, shift/rewind su pool + ring.
+   storage persistente, shift/rewind su pool + ring. [codice fatto,
+   test GPU pendenti]
 4. Step 2: kernel persistente + CUDA graph.
 
 Fase 1 (questo commit):
@@ -1049,3 +1050,52 @@ una volta passato a RAM, i chunk successivi restano in RAM.
   legge indistintamente.
 - Build green; test unit/e2e e server 27B da fare quando le GPU sono
   libere (atteso: output byte-identico, mix VRAM/RAM visibile dai pool).
+
+### 11.6 Fase 3: via lo store host, ring k/v sul device del layer
+
+Con la comp attiva (kv_host_attn && kvex_comp_kv) il contesto completo
+non vive piu' nello store k/v del cache: sta nei pool compressi (VRAM +
+RAM). Lo store diventa un ring circolare in memoria device, sul buft del
+device dello STESSO layer: tiene solo il working set (i token dell'ubatch
+che set_rows sta scrivendo + la coda non ancora compressa, < 1 chunk).
+Senza comp il ring non tiene il contesto intero, quindi il cache si
+tiene lo store host completo (comportamento invariato).
+
+- Scelte (confermate dall'utente): 1A ring sul buft del DEVICE del layer;
+  2A ring_size = n_ubatch + max(cblk_k, cblk_v). 27B: n_ubatch 2048,
+  cblk 32 (q8_0, block 1024) -> ring 2080 token, ~70 MB in VRAM per i
+  16 layer attn.
+- Tensori: k/v da [n_embd, kv_size, n_stream] a [n_embd, ring_size,
+  n_stream] sul device del layer. set_input_k/v_idxs scrivono a
+  idx = pos % ring_size (mappatura fisica); get_k/get_v/cpy_k/cpy_v
+  usano la dimensione fisica (k->ne[1]); state_write/state_read_sinfo
+  throw in ring mode (il ring non contiene il contesto completo).
+- pick_cblk specchiato tra il gate del cache (llama side) e il manager:
+  bpt = q8_0 ? elems/32*34 : elems*2, limit = 65536/bpt, cblk =
+  divisore max di block <= limit. ring_size/ctx_size passano via
+  register_cache; la sizing peggior-case del manager in ring mode viene
+  da ctx_size (lo stride del ring e' troppo piccolo).
+- Il manager legge dal ring: i raw chunk per la compressione sono D2D
+  dal ring (il wrap si spezza in al piu' 2 segmenti fisici), la coda
+  parziale (token piu' recenti, sempre nel ring perche' block <
+  ring_size) e' D2D in load_block_comp, il tier RAM fa prima D2H del
+  raw chunk su uno scratch host (h_raw) e poi LZ4 CPU. Il dump dev-only
+  (KVEX_DUMP_KV) e' saltato in ring mode (non c'e' il contesto intero).
+- Overwrite-safe: live nel ring = coda (< cblk) + write ubatch
+  (<= n_ubatch) < ring_size; il chunk in compressione e la coda sono
+  fisicamente disgiunti dalla regione di write, nessun hazard nemmeno
+  con le copie async.
+- Guard grafico: un cache ring registrato con una configurazione che
+  non e' plain causal FA abortisce (il fallback FA non puo' leggere il
+  contesto completo dal ring); lo store host mantiene il fallback FA.
+- Shift disabilitato (get_can_shift false); rewind/reset toccano solo lo
+  stato compresso (chunk + pool), mai lo store: verificato corretto in
+  ring mode, nessun codice nuovo.
+- q8_0 ring: set_rows ri-quantizza F32->q8_0 in GPU (la fusione rope e'
+  esclusa per dst quantizzati); i byte del ring possono differire
+  leggermente dalla quant CPU. La byte-identity e' richiesta solo con la
+  feature off.
+- In due commit: il lato llama + API (con ring off, ring_supported
+  false) e il manager che legge dal ring (flip di ring_supported a
+  true). Build green; test unit/e2e e server 27B (174K/256K) da fare
+  quando le GPU sono libere.

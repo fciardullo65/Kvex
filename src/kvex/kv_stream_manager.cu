@@ -112,6 +112,15 @@ char * kv_stream_manager::pool_at_ram(const ram_pool & p, uint64_t off) {
     return p.slabs[off / p.slab_size] + off % p.slab_size;
 }
 
+bool kv_stream_manager::gpu_comp_enabled(int dev) const {
+    auto it = gpu_comp_ok.find(dev);
+    return it == gpu_comp_ok.end() || it->second;
+}
+
+void kv_stream_manager::gpu_comp_disable(int dev) {
+    gpu_comp_ok[dev] = false;
+}
+
 kv_stream_manager::~kv_stream_manager() {
     shutdown();
 }
@@ -571,7 +580,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     return true;
 }
 
-bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, const char * h_base, comp_stream & cs,
+bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, int dev, const char * h_base, comp_stream & cs,
                                              int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                                              vram_pool & pool_vram, ram_pool & pool_ram,
                                              int n_kv_new, void * stream) {
@@ -632,10 +641,16 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         probe = off + max_out;
         ++n_vram;
     }
+    // the GPU compression of this device is disabled (an nvCOMP call failed):
+    // compress everything on the CPU
+    if (!gpu_comp_enabled(dev)) {
+        n_vram = 0;
+    }
 
     // VRAM prefix: get the raw chunks into d_comp_in (H2D from the host store, or
     // D2D from the device ring), batch-compress them on the GPU into the scratch,
     // then append the actual sizes to the pool (no gap)
+    int n_cpu0 = n_vram;
     for (int base = 0; base < n_vram; base += dc.max_chunks) {
         const int m = std::min(dc.max_chunks, n_vram - base);
         if (is_ring) {
@@ -666,10 +681,23 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             fprintf(stderr, "[KVEX] H2D of the compress arrays failed\n");
             return false;
         }
-        KVEX_NV_CHECK(nvcompBatchedLZ4CompressAsync(dc.d_cptrs, dc.d_csz, chunk_raw, (size_t) m,
-                                                    dc.comp_temp, dc.comp_temp_bytes,
-                                                    dc.d_optrs, dc.d_osz, opts,
-                                                    (nvcompStatus_t *) dc.d_status, s), false);
+        const nvcompStatus_t st = nvcompBatchedLZ4CompressAsync(dc.d_cptrs, dc.d_csz, chunk_raw, (size_t) m,
+                                                                dc.comp_temp, dc.comp_temp_bytes,
+                                                                dc.d_optrs, dc.d_osz, opts,
+                                                                (nvcompStatus_t *) dc.d_status, s);
+        if (st != nvcompSuccess) {
+            // nvCOMP failed: the device is in OOM or left a sticky CUDA error.
+            // disable the GPU compression of the device (the chunks are then done
+            // on the CPU), clear the sticky error so the decompression path keeps
+            // working, and compress this batch and the rest on the CPU
+            gpu_comp_disable(dev);
+            (void) cudaGetLastError();
+            KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+            fprintf(stderr, "[KVEX] GPU LZ4 compress failed (nvCOMP status %d) on device %d: falling back to the CPU\n",
+                    (int) st, dev);
+            n_cpu0 = base;
+            break;
+        }
         // the sizes and the statuses land on the device: read them back
         if (cudaMemcpyAsync(c.h_osz, dc.d_osz, (size_t) m * sizeof(size_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
             cudaMemcpyAsync(c.h_status, dc.d_status, m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) {
@@ -720,9 +748,10 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         }
     }
 
-    // RAM suffix: the CPU compresses the remaining chunks. for the ring, D2H the
-    // raw chunk to h_raw first (the CPU LZ4 reads host memory)
-    for (int i = n_vram; i < n_full; ++i) {
+    // RAM suffix: the CPU compresses the remaining chunks (n_cpu0 = n_vram, or the
+    // batch where the GPU compression failed). for the ring, D2H the raw chunk to
+    // h_raw first (the CPU LZ4 reads host memory)
+    for (int i = n_cpu0; i < n_full; ++i) {
         const char * lsrc = src + (size_t) i * chunk_raw;
         if (is_ring) {
             const int p0 = n_comp0 + i * cblk;
@@ -770,13 +799,13 @@ bool kv_stream_manager::comp_compress_new(cache_entry & c, int dev, const char *
     c.cs_k[idx].n_seen = n_kv_new;
     c.cs_v[idx].n_seen = n_kv_new;
 
-    if (!comp_stream_compress(c, dc, k_s, c.cs_k[idx], c.cblk_k, c.bpt_k,
+    if (!comp_stream_compress(c, dc, dev, k_s, c.cs_k[idx], c.cblk_k, c.bpt_k,
                               c.chunk_raw_k, c.chunk_bound_k,
                               dc.pool_k[idx], c.ram_k[idx],
                               n_kv_new, stream)) {
         return false;
     }
-    return comp_stream_compress(c, dc, v_s, c.cs_v[idx], c.cblk_v, c.bpt_v,
+    return comp_stream_compress(c, dc, dev, v_s, c.cs_v[idx], c.cblk_v, c.bpt_v,
                                 c.chunk_raw_v, c.chunk_bound_v,
                                 dc.pool_v[idx], c.ram_v[idx],
                                 n_kv_new, stream);
@@ -868,9 +897,21 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
                 fprintf(stderr, "[KVEX] H2D of the nvCOMP arrays failed\n");
                 return false;
             }
-            KVEX_NV_CHECK(nvcompBatchedLZ4DecompressAsync(dc.d_cptrs, dc.d_csz, dc.d_osz, dc.d_asz, n_ch,
-                                                          dc.temp, dc.temp_bytes, dc.d_optrs, opts,
-                                                          (nvcompStatus_t *) dc.d_status, s), false);
+            nvcompStatus_t dstat = nvcompBatchedLZ4DecompressAsync(dc.d_cptrs, dc.d_csz, dc.d_osz, dc.d_asz, n_ch,
+                                                                   dc.temp, dc.temp_bytes, dc.d_optrs, opts,
+                                                                   (nvcompStatus_t *) dc.d_status, s);
+            if (dstat != nvcompSuccess) {
+                // a sticky CUDA error (e.g. left by a failed GPU compression) can
+                // poison the decompression: clear it and retry once
+                (void) cudaGetLastError();
+                dstat = nvcompBatchedLZ4DecompressAsync(dc.d_cptrs, dc.d_csz, dc.d_osz, dc.d_asz, n_ch,
+                                                        dc.temp, dc.temp_bytes, dc.d_optrs, opts,
+                                                        (nvcompStatus_t *) dc.d_status, s);
+            }
+            if (dstat != nvcompSuccess) {
+                fprintf(stderr, "[KVEX] nvCOMP decompress error %d at %s:%d\n", (int) dstat, __FILE__, __LINE__);
+                return false;
+            }
         }
 
         const int n_tail = n_act - n_full_in;

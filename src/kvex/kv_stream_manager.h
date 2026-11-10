@@ -232,7 +232,7 @@ private:
     // stays CUDA-free); return false on error
     void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
-    bool comp_stream_compress(cache_entry & c, device_comp & dc, const char * h_base, comp_stream & cs,
+    bool comp_stream_compress(cache_entry & c, device_comp & dc, int dev, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                               vram_pool & pool_vram, ram_pool & pool_ram,
                               int n_kv_new, void * stream);
@@ -242,6 +242,13 @@ private:
                          const char * k_s, const char * v_s, int lidx, int s_abs,
                          int b_idx, int n_kv_s, int slot, void * stream);
 
+    // per device: whether the GPU (nvCOMP) compression is still usable. an nvCOMP
+    // failure (device OOM, sticky CUDA error) disables it for the device: the
+    // chunks are then compressed on the CPU, and the error is cleared so the
+    // decompression path keeps working
+    bool gpu_comp_enabled(int dev) const;
+    void gpu_comp_disable(int dev);
+
     kv_host_params params;
     bool initialized = false;
     // dev-only: when the KVEX_DUMP_KV env var is set, the host store of every
@@ -250,6 +257,7 @@ private:
     bool dump_pending = false;
     std::vector<cache_entry> caches;
     std::vector<layer_entry> layers;
+    std::unordered_map<int, bool> gpu_comp_ok; // per device, absent = enabled
 };
 
 } // namespace kvex

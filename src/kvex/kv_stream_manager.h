@@ -135,13 +135,24 @@ private:
         size_t temp_bytes = 0;
         void * ram_scratch = nullptr;     // device scratch for the H2D of the RAM-tier
         size_t ram_scratch_bytes = 0;     // chunks of one FA block
-        // nvCOMP per-call arrays, preallocated to max_chunks
-        void ** d_cptrs = nullptr;        // device pointers to the compressed chunks
+        // nvCOMP per-call arrays, preallocated to max_chunks (shared by the
+        // compress and the decompress paths, which run at different times)
+        void ** d_cptrs = nullptr;        // device pointers to the input chunks
         void ** d_optrs = nullptr;        // device pointers to the output buffers
-        size_t * d_csz = nullptr;         // compressed sizes
-        size_t * d_osz = nullptr;         // output buffer sizes
+        size_t * d_csz = nullptr;         // input (compressed) sizes
+        size_t * d_osz = nullptr;         // output (compressed) sizes
         size_t * d_asz = nullptr;         // actual decompressed sizes
         void * d_status = nullptr;        // nvcompStatus_t array
+        // nvCOMP compress workspace for the VRAM-tier chunks of one FA block:
+        // the raw chunks are H2D'd to d_comp_in, compressed on the GPU into the
+        // d_comp_out scratch slots, and the actual sizes are appended to the pool
+        void * d_comp_in = nullptr;       // H2D destination of the raw chunks
+        size_t comp_in_bytes = 0;
+        void * d_comp_out = nullptr;      // scratch for the GPU-compressed chunks
+        size_t comp_out_bytes = 0;
+        size_t comp_max_out = 0;          // max compressed size of the largest chunk (slot stride)
+        void * comp_temp = nullptr;       // nvCOMP compress temp
+        size_t comp_temp_bytes = 0;
     };
 
     struct cache_entry {
@@ -187,6 +198,7 @@ private:
         void ** h_optrs = nullptr;
         size_t * h_csz = nullptr;
         size_t * h_osz = nullptr;
+        uint32_t * h_status = nullptr;    // nvCOMP status of one compress sub-batch
     };
 
     struct layer_entry {
@@ -208,7 +220,7 @@ private:
     // stays CUDA-free); return false on error
     void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
-    bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
+    bool comp_stream_compress(cache_entry & c, device_comp & dc, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                               vram_pool & pool_vram, ram_pool & pool_ram,
                               int n_kv_new, void * stream);

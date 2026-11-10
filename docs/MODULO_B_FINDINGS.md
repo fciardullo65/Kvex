@@ -999,7 +999,7 @@ Decisioni (confermate dall'utente):
 Fasi (ordine confermato: 1 -> 2 -> 3 -> 4):
 1. pool a runtime malloc, nessun cap pre-calcolato. [codice fatto, test GPU pendenti]
 2. compressione abbinata al device (nvCOMP GPU per i chunk VRAM, LZ4 CPU
-   per i chunk RAM).
+   per i chunk RAM). [codice fatto, test GPU pendenti]
 3. via lo store host: il cache tensor k/v da [n_ctx] a ring
    [n_ubatch+32] (opt-in solo se kv_host_attn), il pool diventa lo
    storage persistente, shift/rewind su pool + ring.
@@ -1019,3 +1019,33 @@ Fase 1 (questo commit):
 - build green; test unit/e2e e server 27B da fare quando le GPU sono
   libere (il pin view_src va verificato sul piazzamento reale: atteso
   mix device 0/1 sulle righe "first attn").
+
+Fase 2 (questo commit): compressione abbinata al device.
+
+Il tier (VRAM/RAM) si decide PRIMA di comprimere, perché determina il
+device che comprime. Il pool VRAM viene "probatto" con la dimensione
+peggior-case del chunk (`nvcompBatchedLZ4CompressGetMaxOutputChunkSize`),
+con un cursore virtuale che non commette nulla: lo split e' un prefixo
+VRAM (i chunk che stanno nel pool) e un suffisso RAM. Il pool e'
+append-only e il flag `full` e' sticky, quindi lo split e' stabile:
+una volta passato a RAM, i chunk successivi restano in RAM.
+
+- Prefixo VRAM: H2D dei raw chunk (contigui nello store), compressione
+  batch nvCOMP sulla GPU (un lancio per sub-batch di max_chunks) in uno
+  scratch device, D2H delle sole size+status (1 sync per sub-batch), poi
+  `pool_append` alla dimensione REALE (senza gap: prenotare lo slot al
+  bound sprecherebbe ~(rapporto di compressione) x raw, cancellando il
+  risparmio) + D2D scratch->pool.
+- Suffisso RAM: LZ4 CPU dallo store, `pool_append_ram` + memcpy host
+  (path precedente, invariato).
+- Se un `cudaMalloc` fallisce al momento dell'append reale (WDDM), il
+  chunk gia' compresso sulla GPU degrada in RAM (D2H del compresso +
+  append RAM): la correttezza non dipende dal successo del malloc.
+- Scratch per device: d_comp_in (max_chunks x chunk_raw) + d_comp_out
+  (max_chunks x max_out, slot allineati a 16 B) + temp compressione
+  (query GetTempSize, 0 per LZ4). ~4 MiB per device per il 27B.
+- I formati restano compatibili: nvCOMP-compress e CPU-LZ4-compress
+  producono entrambi LZ4 block, e il path di decompressione (nvCOMP) li
+  legge indistintamente.
+- Build green; test unit/e2e e server 27B da fare quando le GPU sono
+  libere (atteso: output byte-identico, mix VRAM/RAM visibile dai pool).

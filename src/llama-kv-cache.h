@@ -118,7 +118,8 @@ public:
                          bool           kv_host_attn = false,
                       int32_t        kv_host_block_size = 0,
                          bool           kvex_comp_kv = false,
-                      double       kvex_comp_vram_mib = 0);
+                      double       kvex_comp_vram_mib = 0,
+                      uint32_t     kvex_n_ubatch = 0);
 
     ~llama_kv_cache() = default;
 
@@ -295,6 +296,10 @@ private:
 
     // Kvex Module B: id of this cache in the host-KV stream manager (-1 if not registered)
     int32_t kvex_cache_id = -1;
+
+    // Kvex Module B: physical token count of the k/v tensors when the compressed
+    // KV ring is active (0 = full host store)
+    uint32_t kvex_ring_size = 0;
 
     // pre-computed hadamard martrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;

@@ -87,7 +87,8 @@ llama_kv_cache::llama_kv_cache(
                bool         kv_host_attn,
                int32_t      kv_host_block_size,
                bool         kvex_comp_kv,
-               double       kvex_comp_vram_mib) :
+               double       kvex_comp_vram_mib,
+               uint32_t     kvex_n_ubatch) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -236,6 +237,35 @@ llama_kv_cache::llama_kv_cache(
                 type_k = GGML_TYPE_F16;
                 type_v = GGML_TYPE_F16;
             }
+
+            // Kvex ring: with compressed KV the full context lives in the
+            // compressed pools, so the k/v tensors shrink to a device ring
+            // sized for one ubatch plus the uncompressed queue (one chunk)
+            if (kvex_comp_kv) {
+                if (!kvex_kv_host_attn_ring_supported()) {
+                    LLAMA_LOG_WARN("%s: the stream manager does not support the KV ring - keeping the full host store\n", __func__);
+                } else if (kvex_n_ubatch == 0) {
+                    LLAMA_LOG_WARN("%s: the ubatch size is unknown - keeping the full host store\n", __func__);
+                } else {
+                    // mirror the manager's chunk selection: the largest divisor
+                    // of the block size that keeps one chunk at or below 64 KiB
+                    const int block = kv_host_block_size > 0 ? kv_host_block_size : 1024;
+                    auto pick_cblk = [&](ggml_type t) {
+                        const size_t elems = (size_t) kvex_n_head_kv * (size_t) kvex_head_dim;
+                        const size_t bpt = t == GGML_TYPE_Q8_0 ? elems / 32 * 34 : elems * 2;
+                        const int limit = (int) (65536 / bpt);
+                        for (int d = block; d >= 1; --d) {
+                            if (block % d == 0 && d <= limit) {
+                                return d;
+                            }
+                        }
+                        return 1;
+                    };
+                    kvex_ring_size = kvex_n_ubatch + (uint32_t) std::max(pick_cblk(type_k), pick_cblk(type_v));
+                    LLAMA_LOG_INFO("%s: kvex ring = %u tokens per stream (%u ubatch + chunk queue)\n",
+                            __func__, kvex_ring_size, kvex_n_ubatch);
+                }
+            }
         }
     }
 #endif
@@ -294,7 +324,12 @@ llama_kv_cache::llama_kv_cache(
         if (offload) {
             auto * dev = model.dev_layer(il);
 
-            if (kv_host_attn) {
+            if (kvex_ring_size > 0) {
+                // Kvex Module B: the compressed KV ring lives on the layer
+                // device, next to the hook op; the full context is in the pools
+                buft     = ggml_backend_dev_buffer_type(dev);
+                dev_name = ggml_backend_dev_name(dev);
+            } else if (kv_host_attn) {
                 // Kvex Module B: keep the KV cache in pinned host RAM (streamed to the GPU).
                 // falls back to a plain CPU buffer if the device has no pinned host buft
                 ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -316,8 +351,11 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        // Kvex ring: the physical token count is the ring size, not the context size
+        const uint32_t kv_tokens = kvex_ring_size > 0 ? kvex_ring_size : kv_size;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_tokens, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_tokens, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -326,8 +364,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_tokens, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_tokens, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -372,7 +410,8 @@ llama_kv_cache::llama_kv_cache(
     if (kv_host_attn && !no_alloc && !layers.empty()) {
         const auto & first = layers.front();
         kvex_cache_id = kvex_kv_host_attn_register_cache((int) n_stream, (int) layers.size(), (int64_t) first.k->nb[2], (int64_t) first.v->nb[2],
-                kvex_n_head, kvex_n_head_kv, kvex_head_dim, type_k == GGML_TYPE_Q8_0, type_v == GGML_TYPE_Q8_0);
+                kvex_n_head, kvex_n_head_kv, kvex_head_dim, type_k == GGML_TYPE_Q8_0, type_v == GGML_TYPE_Q8_0,
+                kvex_ring_size, (uint32_t) kv_size);
         if (kvex_cache_id < 0) {
             LLAMA_LOG_ERROR("%s: failed to register the Kvex KV cache - disabling kv_host_attn\n", __func__);
             kv_host_attn = false;
@@ -382,9 +421,10 @@ llama_kv_cache::llama_kv_cache(
                     kvex_kv_host_attn_register_layer(layer.k->data, layer.v->data, kvex_cache_id);
                 }
             }
-            LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d, K %s / V %s)\n",
+            LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d, K %s / V %s, store %s %u tokens)\n",
                     __func__, kvex_cache_id, layers.size(), kv_host_block_size > 0 ? kv_host_block_size : 1024,
-                    ggml_type_name(type_k), ggml_type_name(type_v));
+                    ggml_type_name(type_k), ggml_type_name(type_v),
+                    kvex_ring_size > 0 ? "ring" : "host", kvex_ring_size > 0 ? kvex_ring_size : kv_size);
         }
     }
 #endif
@@ -1468,7 +1508,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
+    // physical token count of the tensor: the Kvex ring is smaller than the context
+    const uint64_t kv_size      = k->ne[1];
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1488,7 +1529,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * v = layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
+    // physical token count of the tensor: the Kvex ring is smaller than the context
+    const uint64_t kv_size      = v->ne[1];
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -1537,10 +1579,10 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1) {
-        const int64_t kv_size = get_size();
+        // physical token count of the tensor: the Kvex ring is smaller than the context
+        const int64_t kv_size = k->ne[1];
 
         assert(n_embd_gqa == k->ne[0]);
-        assert(kv_size    == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
         k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
@@ -1657,11 +1699,18 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    // Kvex ring: the idxs are positions modulo the ring size
+    const uint32_t kv_size = kvex_ring_size > 0 ? kvex_ring_size : get_size();
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const int64_t offs = sinfo.strm[s]*kv_size;
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            int64_t idx = sinfo.idxs[s][i];
+            if (kvex_ring_size > 0) {
+                idx %= kvex_ring_size;
+            }
+            data[s*sinfo.size() + i] = offs + idx;
         }
     }
 }
@@ -1673,26 +1722,35 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    // Kvex ring: the idxs are positions modulo the ring size
+    const uint32_t kv_size = kvex_ring_size > 0 ? kvex_ring_size : get_size();
+
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = sinfo.strm[s]*kv_size;
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                int64_t idx = sinfo.idxs[s][i];
+                if (kvex_ring_size > 0) {
+                    idx %= kvex_ring_size;
+                }
+                data[s*sinfo.size() + i] = offs + idx;
             }
         }
     } else {
         // note: the V cache is transposed when not using flash attention
-        const int64_t kv_size = get_size();
-
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const int64_t offs = sinfo.strm[s]*kv_size*n_embd_v_gqa;
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
+                int64_t idx = sinfo.idxs[s][i];
+                if (kvex_ring_size > 0) {
+                    idx %= kvex_ring_size;
+                }
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
+                    data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + idx;
                 }
             }
         }
@@ -2216,6 +2274,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: the k/v tensors hold only the recent tokens, the full cache
+    // lives in the compressed pools - the state cannot be reconstructed
+    if (kvex_ring_size > 0) {
+        throw std::runtime_error("kv_host_attn ring: cache state save is not supported");
+    }
+#endif
+
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2292,6 +2358,14 @@ const slot_info_vec_t *   sinfos_in) {
     if (other) {
         return;
     }
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: the k/v tensors hold only the recent tokens, the full cache
+    // lives in the compressed pools - the state cannot be restored
+    if (kvex_ring_size > 0) {
+        throw std::runtime_error("kv_host_attn ring: cache state restore is not supported");
+    }
+#endif
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;

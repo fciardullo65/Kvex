@@ -130,7 +130,8 @@ int main() {
     }
 
     const int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream, 1, kv_stride * sizeof(half), kv_stride * sizeof(half),
-                                                              n_head, n_head_kv, head_dim, false, false);
+                                                              n_head, n_head_kv, head_dim, false, false,
+                                                              0, (uint32_t) n_kv);
     const int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
     if (cache_id < 0 || handle < 0) {
         fprintf(stderr, "SMOKE FAIL: cache/layer registration failed\n");

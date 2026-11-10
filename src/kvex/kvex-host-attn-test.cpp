@@ -226,7 +226,8 @@ int main(int argc, char ** argv) {
 
         const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
         int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, 1, k_stream_stride_bytes, k_stream_stride_bytes,
-                                                            n_head, n_head_kv, head_dim, q8, q8);
+                                                            n_head, n_head_kv, head_dim, q8, q8,
+                                                            0, (uint32_t) n_kv_max);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
         bool pass = false;
@@ -363,7 +364,8 @@ int main(int argc, char ** argv) {
 
         const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
         int32_t cache_id = kvex_kv_host_attn_register_cache(1, 1, k_stream_stride_bytes, k_stream_stride_bytes,
-                                                            n_head, n_head_kv, head_dim, q8, q8);
+                                                            n_head, n_head_kv, head_dim, q8, q8,
+                                                            0, (uint32_t) n_kv_max);
         int32_t handle   = kvex_kv_host_attn_register_layer(K, V, cache_id);
 
         const int64_t q_nb1 = (int64_t) head_dim * n_head * sizeof(float);
@@ -510,7 +512,8 @@ int main(int argc, char ** argv) {
 
         const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
         int32_t cache_id = kvex_kv_host_attn_register_cache(1, n_layers, k_stream_stride_bytes, k_stream_stride_bytes,
-                                                            n_head, n_head_kv, head_dim, q8, q8);
+                                                            n_head, n_head_kv, head_dim, q8, q8,
+                                                            0, (uint32_t) n_kv);
         std::vector<int32_t> handle(n_layers, -1);
         for (int l = 0; l < n_layers; ++l) {
             handle[l] = kvex_kv_host_attn_register_layer(K[l], V[l], cache_id);

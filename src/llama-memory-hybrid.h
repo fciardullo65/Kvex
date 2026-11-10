@@ -44,7 +44,8 @@ public:
                      bool   kv_host_attn = false,
                   int32_t   kv_host_block_size = 0,
                      bool   kvex_comp_kv = false,
-                  double    kvex_comp_vram_mib = 0);
+                  double    kvex_comp_vram_mib = 0,
+                 uint32_t   kvex_n_ubatch = 0);
 
     ~llama_memory_hybrid() = default;
 

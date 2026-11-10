@@ -52,17 +52,24 @@ public:
 
     bool is_initialized() const;
 
-    // the host KV store is owned by the llama KV cache; the manager only
+    // the K/V store is owned by the llama KV cache; the manager only
     // tracks base pointers, per-stream strides and valid KV counts
     // n_layer: number of attention layers of the cache; the compressed state
     // is per (layer, stream, tensor), since every layer has its own store
-    // k_q8/v_q8: whether the host K/V store is q8_0 (else F16); only these two
+    // k_q8/v_q8: whether the K/V store is q8_0 (else F16); only these two
     // types are supported by the streaming kernel
+    // ring_size: physical token count of the store per stream when the store
+    // is the device ring (0 = full host store: the pointers are pinned host
+    // RAM and the store holds the whole context)
+    // ctx_size: logical token count of the context (worst-case pool sizing)
     int32_t register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                            int n_head, int n_head_kv, int head_dim,
-                           bool k_q8, bool v_q8);
+                           bool k_q8, bool v_q8,
+                           uint32_t ring_size, uint32_t ctx_size);
     int32_t register_layer(const void * k, const void * v, int32_t cache_id);
     int32_t handle_for(const void * k) const;
+    // true when the cache of this layer uses the device ring store
+    bool    is_ring(int32_t handle) const;
     // s0: first stream of the ubatch; the graph K/V view covers streams s0..s0+n_stream-1
     void    update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream);
 
@@ -165,8 +172,12 @@ private:
         int n_head;
         int n_head_kv;
         int head_dim;
-        bool k_q8;                // host K store is q8_0 (else F16)
-        bool v_q8;                // host V store is q8_0 (else F16)
+        bool k_q8;                // K store is q8_0 (else F16)
+        bool v_q8;                // V store is q8_0 (else F16)
+        uint32_t ring_size = 0;   // store tokens per stream (0 = full host store,
+                                  // > 0 = device ring: the store pointers are device
+                                  // memory and hold only the recent tokens)
+        uint32_t ctx_size = 0;    // logical token count of the context
         int s0;                   // stream range of the current ubatch
         int ns;
         std::vector<int> n_kv;    // valid KV count per cache stream

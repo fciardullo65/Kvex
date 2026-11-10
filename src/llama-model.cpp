@@ -3545,7 +3545,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* kv_host_attn       */ cparams.kv_host_attn,
                             /* kv_host_block_size */ cparams.kv_host_block_size,
                             /* kvex_comp_kv       */ cparams.kvex_comp_kv,
-                            /* kvex_comp_vram_mib */ cparams.kvex_comp_vram_mib);
+                            /* kvex_comp_vram_mib */ cparams.kvex_comp_vram_mib,
+                            /* kvex_n_ubatch      */ cparams.n_ubatch);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3652,7 +3653,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 cparams.kv_host_attn,
                                 cparams.kv_host_block_size,
                                 cparams.kvex_comp_kv,
-                                cparams.kvex_comp_vram_mib);
+                                cparams.kvex_comp_vram_mib,
+                                cparams.n_ubatch);
                     }
                 }
             }

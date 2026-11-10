@@ -25,11 +25,17 @@ bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib) {
     return manager().init(p);
 }
 
+bool kvex_kv_host_attn_ring_supported(void) {
+    // the manager reads the K/V store from the device ring (see kv_stream_manager)
+    return false;
+}
+
 int32_t kvex_kv_host_attn_register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                                          int n_head, int n_head_kv, int head_dim,
-                                          bool k_q8, bool v_q8) {
+                                          bool k_q8, bool v_q8,
+                                           uint32_t ring_size, uint32_t ctx_size) {
     return manager().register_cache(n_stream, n_layer, k_stream_stride, v_stream_stride, n_head, n_head_kv, head_dim,
-                                    k_q8, v_q8);
+                                    k_q8, v_q8, ring_size, ctx_size);
 }
 
 int32_t kvex_kv_host_attn_register_layer(const void * k, const void * v, int32_t cache_id) {
@@ -42,6 +48,10 @@ void kvex_kv_host_attn_reset(int32_t cache_id) {
 
 int32_t kvex_kv_host_attn_handle(const void * k) {
     return manager().handle_for(k);
+}
+
+bool kvex_kv_host_attn_is_ring(int32_t handle) {
+    return manager().is_ring(handle);
 }
 
 void kvex_kv_host_attn_update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream) {

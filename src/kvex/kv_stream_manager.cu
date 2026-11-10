@@ -221,7 +221,8 @@ bool kv_stream_manager::is_initialized() const {
 
 int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,
                                           int n_head, int n_head_kv, int head_dim,
-                                          bool k_q8, bool v_q8) {
+                                          bool k_q8, bool v_q8,
+                                          uint32_t ring_size, uint32_t ctx_size) {
     if (!initialized || n_stream <= 0 || n_layer <= 0 || k_stream_stride <= 0 || v_stream_stride <= 0) {
         return -1;
     }
@@ -249,6 +250,8 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
     c.head_dim        = head_dim;
     c.k_q8            = k_q8;
     c.v_q8            = v_q8;
+    c.ring_size       = ring_size;
+    c.ctx_size        = ctx_size;
     c.s0              = 0;
     c.ns              = 0;
     c.n_kv.resize(n_stream, 0);
@@ -256,6 +259,14 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
     const size_t elems = (size_t) n_head_kv * (size_t) head_dim;
     c.bpt_k = k_q8 ? elems / 32 * 34 : elems * 2;
     c.bpt_v = v_q8 ? elems / 32 * 34 : elems * 2;
+
+    if (ring_size > 0) {
+        // the ring stride must be exactly the ring tokens
+        if ((uint32_t)(k_stream_stride / c.bpt_k) != ring_size || (uint32_t)(v_stream_stride / c.bpt_v) != ring_size) {
+            fprintf(stderr, "[KVEX] ring_size %u does not match the store stride\n", ring_size);
+            return -1;
+        }
+    }
 
     if (params.comp) {
         // chunk size: the largest divisor of the FA block size that keeps one
@@ -282,7 +293,9 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
 
         // worst case per (layer, stream, tensor) over the full ctx:
         // incompressible chunks + the 16-byte alignment padding between chunks
-        const size_t n_max = (size_t) k_stream_stride / c.bpt_k;
+        // the ring store stride holds only the ring tokens, so the worst case
+        // comes from the context size
+        const size_t n_max = c.ring_size > 0 ? (size_t) c.ctx_size : (size_t) k_stream_stride / c.bpt_k;
         c.worst_k = n_max * ((c.chunk_bound_k + c.cblk_k + 15) / c.cblk_k);
         c.worst_v = n_max * ((c.chunk_bound_v + c.cblk_v + 15) / c.cblk_v);
         // VRAM budget: > 0 caps the per-entry VRAM pool to the budget split
@@ -344,6 +357,17 @@ int32_t kv_stream_manager::handle_for(const void * k) const {
         }
     }
     return -1;
+}
+
+bool kv_stream_manager::is_ring(int32_t handle) const {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    const layer_entry & le = layers[handle];
+    if ((size_t) le.cache_id >= caches.size()) {
+        return false;
+    }
+    return caches[le.cache_id].ring_size > 0;
 }
 
 void kv_stream_manager::update_state(int32_t cache_id, int s0, const int * n_kv_per_stream, int n_stream) {

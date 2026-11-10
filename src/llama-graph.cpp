@@ -3015,15 +3015,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // alibi, softcap, top-k or MLA. multiple streams of a ubatch are supported:
     // the stream range is passed to the manager before the compute
     // the handle lookup fails for caches that are not registered (feature disabled)
-    if (cparams.kv_host_attn && kq_b == nullptr && sinks == nullptr && v_mla == nullptr &&
-        n_kv_max == 0 && hparams.f_max_alibi_bias <= 0 && !hparams.attn_soft_cap &&
-        cparams.causal_attn) {
+    if (cparams.kv_host_attn) {
         const ggml_tensor * k_base = k;
         while (k_base->view_src) {
             k_base = k_base->view_src;
         }
         const int32_t handle = kvex_kv_host_attn_handle(k_base->data);
-        if (handle >= 0) {
+        const bool kvex_plain_fa = kq_b == nullptr && sinks == nullptr && v_mla == nullptr &&
+            n_kv_max == 0 && hparams.f_max_alibi_bias <= 0 && !hparams.attn_soft_cap &&
+            cparams.causal_attn;
+        if (handle >= 0 && !kvex_plain_fa && kvex_kv_host_attn_is_ring(handle)) {
+            // the ring store holds only the recent tokens: the FA fallback
+            // cannot read the full context from it, so fail loudly
+            GGML_ABORT("kv_host_attn ring: the plain causal FA configuration is required (no KQ bias, sinks, alibi, softcap, non-causal attention)");
+        }
+        if (handle >= 0 && kvex_plain_fa) {
             static bool kvex_host_attn_logged = false;
             if (!kvex_host_attn_logged) {
                 kvex_host_attn_logged = true;

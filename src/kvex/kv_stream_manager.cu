@@ -581,7 +581,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
     }
 
     cudaStream_t s = (cudaStream_t) stream;
-    // wait for the GPU set_rows writes of these tokens to land in the host store
+    // wait for the GPU set_rows writes of these tokens to land in the store
     KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
 
     const char * src = h_base + (size_t) cs.n_compressed * bpt;
@@ -1029,7 +1029,7 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     };
 
     // compressed path: the complete chunks live in the pools (LZ4), the
-    // partial tail streams raw from the host like the plain path
+    // partial tail streams raw from the store (host, or the device ring)
     if (params.comp) {
         for (int st = 0; st < c.ns; ++st) {
             const int s_abs  = c.s0 + st;

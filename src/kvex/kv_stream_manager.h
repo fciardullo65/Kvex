@@ -101,42 +101,54 @@ private:
     };
 
     // compressed KV: LZ4 chunk metadata of one (layer, stream) of one tensor
-    // (K or V). the chunks are routed to the VRAM pool first, then to the
-    // pinned RAM pool when the VRAM pool is full (vram + ram covers the worst
-    // case, so a chunk always fits somewhere: no eviction, no token drop). the
-    // per-tier byte usage is tracked in the pools themselves
+    // (K or V). the chunks are routed to the per-device CUDA memory pool first,
+    // then to the pinned RAM pool when the VRAM is exhausted (vram + ram covers
+    // the worst case, so a chunk always fits somewhere: no eviction, no token
+    // drop). off holds the device pointer (tier 0) or the RAM pool offset
+    // (tier 1); the per-tier byte usage is tracked in the pools themselves
     struct comp_stream {
-        std::vector<uint64_t> off;      // offset of each chunk in its tier pool
+        std::vector<uint64_t> off;      // tier 0: device pointer (CUDA pool); tier 1: RAM pool offset
         std::vector<uint32_t> n_comp;   // compressed size of each chunk
-        std::vector<uint8_t> tier;      // 0 = VRAM pool, 1 = pinned RAM pool
+        std::vector<uint8_t> tier;      // 0 = VRAM (CUDA pool), 1 = pinned RAM pool
         int n_compressed = 0;           // tokens in complete chunks
         int n_seen = -1;                // last observed n_kv (reset detection)
     };
 
-    // on-demand growable pool of fixed-size slabs: nothing is allocated until
-    // the first chunk, the slabs grow as chunks arrive, up to cap. chunk i
-    // lives at slabs[off/slab_size] + off%slab_size (all slabs are the same
-    // size). used is recomputed on rewind/reset from the kept chunks
-    struct vram_pool {
-        std::vector<void *> slabs;
-        size_t slab_size = 0;
+    // per (layer, stream, tensor) VRAM usage: the chunks live in the per-device
+    // CUDA memory pool, this tracks the byte usage for the cap and the free on
+    // rewind/reset
+    struct entry_vram {
         uint64_t used = 0;
-        size_t cap = 0;
-        bool full = false;               // cap reached or a slab alloc failed: route to RAM
+        size_t   cap  = 0;   // SIZE_MAX = no cap
     };
 
-    // pinned host pool, same layout as vram_pool (the RAM tier)
+    // pinned host pool (the RAM tier): on-demand growable slabs of shrinking
+    // size, nothing is allocated until the first chunk, a slab alloc failure
+    // shrinks the slab size (halved down to a floor) instead of giving up, up
+    // to cap. each slab records its own base/size/offset (the sizes are not
+    // uniform: they shrink on alloc failure). used is recomputed on
+    // rewind/reset from the kept chunks
+    struct ram_slab {
+        char *   base;
+        size_t   size;
+        uint64_t off0;   // pool offset of base
+    };
     struct ram_pool {
-        std::vector<char *> slabs;
-        size_t slab_size = 0;
+        std::vector<ram_slab> slabs;
+        size_t slab_size = 0;   // size to try for the next slab (shrinks on alloc failure)
         uint64_t used = 0;
         size_t cap = 0;
     };
 
     // per (cache, device) workspace for the compressed KV
     struct device_comp {
-        std::vector<vram_pool> pool_k;   // one growable VRAM pool per (layer, stream, tensor) K
-        std::vector<vram_pool> pool_v;
+        // one CUDA memory pool per device (void so the header stays CUDA-free,
+        // it is a cudaMemPool_t): the VRAM-tier chunks of all the entries are
+        // allocated from it, the per-entry usage and cap are in vram_k/vram_v
+        void * mem_pool = nullptr;
+        bool   pool_exhausted = false;   // a pool alloc failed (device OOM): route to RAM until a free/reset
+        std::vector<entry_vram> vram_k;  // per (layer, stream, tensor) K
+        std::vector<entry_vram> vram_v;
         int max_chunks = 0;              // max chunks of one FA block
         void * temp = nullptr;            // nvCOMP temp buffer
         size_t temp_bytes = 0;
@@ -196,7 +208,7 @@ private:
         int    max_chunks = 0;         // max chunks of one FA block (K or V)
         size_t worst_k = 0;            // worst case bytes per (layer, stream, tensor) over the full ctx
         size_t worst_v = 0;
-        size_t vram_k = 0;             // per-entry VRAM pool cap (SIZE_MAX = no cap, runtime malloc)
+        size_t vram_k = 0;             // per-entry VRAM cap (SIZE_MAX = no cap, the CUDA pool grows)
         size_t vram_v = 0;
         std::vector<ram_pool> ram_k;   // growable pinned RAM pool per (layer, stream, tensor) K (shared by all devices)
         std::vector<ram_pool> ram_v;
@@ -221,20 +233,22 @@ private:
         int seen_dev_mask = 0;  // devices this layer has been seen on (debug log)
     };
 
-    // pool helpers (defined in the .cu): append a chunk growing slabs on
-    // demand, resolve a pool offset to a byte pointer
-    static int64_t pool_append(vram_pool & p, size_t nb);
+    // pool helpers (defined in the .cu): allocate/free a VRAM chunk from the
+    // per-device CUDA pool (cap-checked), append a RAM chunk growing the pinned
+    // slabs on demand, resolve a RAM pool offset to a byte pointer
+    static bool   vram_alloc(device_comp & dc, entry_vram & ev, size_t nb, void * stream, void ** out);
+    static void   vram_free(device_comp & dc, entry_vram & ev, void * ptr, size_t nb, void * stream);
     static int64_t pool_append_ram(ram_pool & p, size_t nb);
-    static char *  pool_at(const vram_pool & p, uint64_t off);
     static char *  pool_at_ram(const ram_pool & p, uint64_t off);
+    static uint64_t ram_slab_end(const ram_pool & p, uint64_t off);
 
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
-    void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new);
+    void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new, void * stream);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, device_comp & dc, int dev, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
-                              vram_pool & pool_vram, ram_pool & pool_ram,
+                              entry_vram & ev, ram_pool & pool_ram,
                               int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int lidx, int s_abs, int n_kv_new, void * stream);

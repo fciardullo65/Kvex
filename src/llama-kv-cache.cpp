@@ -1615,10 +1615,10 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
 
         if (n_stream > 1) {
-            const int64_t kv_size = get_size();
+            // physical token count of the tensor: the Kvex ring is smaller than the context
+            const int64_t kv_size = v->ne[1];
 
             assert(n_embd_gqa == v->ne[0]);
-            assert(kv_size    == v->ne[1]);
 
             // merge the buffer across all streams because the idxs are global
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);

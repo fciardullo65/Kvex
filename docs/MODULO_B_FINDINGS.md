@@ -1099,3 +1099,63 @@ tiene lo store host completo (comportamento invariato).
   false) e il manager che legge dal ring (flip di ring_supported a
   true). Build green; test unit/e2e e server 27B (174K/256K) da fare
   quando le GPU sono libere.
+
+### 11.7 OOM nvCOMP (hang MTP) e tier VRAM su CUDA memory pool
+
+**Hang al 23% con MTP (risolto).** MTP crea una seconda cache KV
+(draft/nextn): due pool per device. Con poca VRAM libera nvCOMP
+fallisce (status 1000, errore CUDA sticky) e il manager tornava
+`false` PRIMA di pool_append: il pool non diventava mai full e il loop
+di compressione ritentava lo stesso chunk all'infinito (il hook e'
+void, ignora il ritorno). Fix: al fallimento si disabilita la
+compressione GPU del device (flag per-device, condiviso tra le cache
+del processo), si pulisce l'errore sticky e si fa stream sync, e la
+batch corrente + il resto si comprimono con LZ4 CPU (tier RAM). La
+decompressione pulisce lo sticky e ritenta una volta. Dopo la prima
+riga di fallback il loop `nvCOMP error 1000` sparisce.
+
+**Tier VRAM su CUDA memory pool (decisa dall'utente).** Le slab
+`cudaMalloc` da 256 MiB fallivano subito sul device 1 (VRAM libera <
+256 MiB dopo il load dei weights) -> device 1 tutto in RAM-tier, H2D
+lineare per step. Nuovo design (2 pool, uno per device):
+
+- `cudaMemPoolCreate` per device (`allocType=Pinned`,
+  `location={Device, dev}`); un chunk = un
+  `cudaMallocFromPoolAsync` a dimensione esatta (niente granularita' di
+  slab), `cudaFreeAsync` al free (non `cudaFree`: bug di tracking
+  noto sul pool).
+- Release threshold = UINT64_MAX (il default 0 rilascia la memoria
+  all'OS alla sync): i chunk liberati al rewind restano nel pool e
+  sono riusati dal prossimo chunk.
+- Cap per entry sull'host (contatore `used`, inc al alloc, dec al
+  free); auto (cap = SIZE_MAX) cresce fino a OOM del device, poi flag
+  `pool_exhausted` -> i chunk vanno in RAM-tier, nessun retry
+  fallente fino a un free o un reset.
+- Chunk demossa VRAM->RAM: e' gia' compressa in GPU, si fa solo il D2H
+  dei byte compressi.
+- `comp_rewind` (backtracking MTP) e `reset` liberano i chunk STALE
+  (mai i live) con `cudaFreeAsync` stream-ordered (il free atterra
+  dopo l'ultimo kernel che li ha letti); `off` del chunk tiene il
+  puntatore device (tier 0) o l'offset RAM (tier 1).
+- Il probe della VRAM prefix e' la somma peggior-case dei chunk (il
+  pool alloca l'esatto, niente allineamento a slab); il cap e
+  l'exhaustion si applicano esattamente all'alloc.
+
+**Tier RAM: slab adattive.** `cudaHostAlloc(S)` fallita -> riprova S/2
+fino al pavimento max(nb, 1 MiB); le slab non sono uniformi
+(ognuna tiene base/size/off0), il resolve e' a ricerca binaria,
+l'H2D del range RAM in load_block_comp si spezza ai confini reali
+delle slab.
+
+**Scartate** (discusse con l'utente): alloc per-elemento esatta (no
+realloc in-place su GPU -> copie O(n^2); cudaMalloc per chunk lenti e
+frammentanti su WDDM), kernel atomic-append (il produttore e' l'host
+seriale con le dimensioni note: l'atomico richiederebbe readback D2H +
+sync), demotion di chunk live (nell'attention full ogni chunk e' letta
+ad ogni step: il costo H2D dipende da quanti chunk sono in RAM, non
+da quali).
+
+In due commit: il fix OOM nvCOMP (gia' testato, hang risolto) e il
+pool CUDA. Build green. Test da fare: unit/e2e comp, server 27B 256K
+con e senza MTP. Attesa: i due device usano la VRAM residua invece di
+andare tutti in RAM-tier.

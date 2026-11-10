@@ -210,6 +210,7 @@ private:
         size_t * h_csz = nullptr;
         size_t * h_osz = nullptr;
         uint32_t * h_status = nullptr;    // nvCOMP status of one compress sub-batch
+        char * h_raw = nullptr;           // ring: host scratch for the D2H of a RAM-tier chunk before the CPU LZ4
     };
 
     struct layer_entry {

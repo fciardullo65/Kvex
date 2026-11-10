@@ -207,6 +207,7 @@ void kv_stream_manager::shutdown() {
         free(c.h_csz);
         free(c.h_osz);
         free(c.h_status);
+        free(c.h_raw);
     }
     caches.clear();
     layers.clear();
@@ -317,7 +318,8 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
         c.h_csz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
         c.h_osz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
         c.h_status = (uint32_t *) malloc(c.max_chunks * sizeof(uint32_t));
-        if (!c.h_comp || !c.h_cptrs || !c.h_optrs || !c.h_csz || !c.h_osz || !c.h_status) {
+        c.h_raw    = (char *)    malloc(std::max(c.chunk_raw_k, c.chunk_raw_v));
+        if (!c.h_comp || !c.h_cptrs || !c.h_optrs || !c.h_csz || !c.h_osz || !c.h_status || !c.h_raw) {
             fprintf(stderr, "[KVEX] comp scratch alloc failed\n");
             free(c.h_comp);
             free(c.h_cptrs);
@@ -325,6 +327,7 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
             free(c.h_csz);
             free(c.h_osz);
             free(c.h_status);
+            free(c.h_raw);
             return -1;
         }
     }
@@ -583,6 +586,27 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
 
     const char * src = h_base + (size_t) cs.n_compressed * bpt;
 
+    // ring: the store is the device ring (circular). copy n_tok tokens starting
+    // at logical position p0 to a destination, handling the ring wrap (up to 2
+    // segments); used for the D2D to the compress scratch and the D2H to h_raw
+    const bool   is_ring = c.ring_size > 0;
+    const int    ring_sz = c.ring_size;
+    const int    n_comp0 = cs.n_compressed;
+    auto ring_copy = [&](const char * ring, void * dst, int p0, int n_tok, cudaMemcpyKind kind) -> bool {
+        const int phys0 = p0 % ring_sz;
+        const int first = std::min(n_tok, ring_sz - phys0);
+        if (cudaMemcpyAsync(dst, ring + (size_t) phys0 * bpt, (size_t) first * bpt, kind, s) != cudaSuccess) {
+            return false;
+        }
+        if (first < n_tok) {
+            const int second = n_tok - first;
+            if (cudaMemcpyAsync((char *) dst + (size_t) first * bpt, ring, (size_t) second * bpt, kind, s) != cudaSuccess) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     // device-matched compression: the chunks that fit the VRAM pool are
     // compressed on the GPU (nvCOMP), the rest on the CPU (LZ4). the tier is
     // decided before compressing, probing the pool with the worst-case chunk
@@ -609,15 +633,27 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         ++n_vram;
     }
 
-    // VRAM prefix: H2D the contiguous raw chunks, batch-compress them on the GPU
-    // into the scratch, then append the actual sizes to the pool (no gap)
+    // VRAM prefix: get the raw chunks into d_comp_in (H2D from the host store, or
+    // D2D from the device ring), batch-compress them on the GPU into the scratch,
+    // then append the actual sizes to the pool (no gap)
     for (int base = 0; base < n_vram; base += dc.max_chunks) {
         const int m = std::min(dc.max_chunks, n_vram - base);
-        const char * raw = src + (size_t) base * chunk_raw;
-        if (cudaMemcpyAsync(dc.d_comp_in, raw, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] H2D of the raw chunks failed (nb %zu, err %s)\n",
-                    (size_t) m * chunk_raw, cudaGetErrorString(cudaGetLastError()));
-            return false;
+        if (is_ring) {
+            // the ring is circular: copy each chunk, handling the wrap
+            for (int j = 0; j < m; ++j) {
+                const int p0 = n_comp0 + (base + j) * cblk;
+                if (!ring_copy(h_base, (char *) dc.d_comp_in + (size_t) j * chunk_raw, p0, cblk, cudaMemcpyDeviceToDevice)) {
+                    fprintf(stderr, "[KVEX] D2D of the ring chunk failed (chunk %d)\n", base + j);
+                    return false;
+                }
+            }
+        } else {
+            const char * raw = src + (size_t) base * chunk_raw;
+            if (cudaMemcpyAsync(dc.d_comp_in, raw, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] H2D of the raw chunks failed (nb %zu, err %s)\n",
+                        (size_t) m * chunk_raw, cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
         }
         for (int j = 0; j < m; ++j) {
             c.h_cptrs[j] = (char *) dc.d_comp_in + (size_t) j * chunk_raw;
@@ -684,9 +720,20 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         }
     }
 
-    // RAM suffix: the CPU compresses the remaining chunks
+    // RAM suffix: the CPU compresses the remaining chunks. for the ring, D2H the
+    // raw chunk to h_raw first (the CPU LZ4 reads host memory)
     for (int i = n_vram; i < n_full; ++i) {
-        const int nb = LZ4_compress_default(src + (size_t) i * chunk_raw, c.h_comp, (int) chunk_raw, (int) chunk_bound);
+        const char * lsrc = src + (size_t) i * chunk_raw;
+        if (is_ring) {
+            const int p0 = n_comp0 + i * cblk;
+            if (!ring_copy(h_base, c.h_raw, p0, cblk, cudaMemcpyDeviceToHost)) {
+                fprintf(stderr, "[KVEX] D2H of the ring chunk failed (chunk %d)\n", i);
+                return false;
+            }
+            KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+            lsrc = c.h_raw;
+        }
+        const int nb = LZ4_compress_default(lsrc, c.h_comp, (int) chunk_raw, (int) chunk_bound);
         if (nb <= 0) {
             fprintf(stderr, "[KVEX] LZ4 compression failed (chunk of %zu bytes)\n", chunk_raw);
             return false;
@@ -750,11 +797,14 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
     }
     device_comp & dc = dc_it->second;
 
+    const bool is_ring = c.ring_size > 0;
+    const int  ring_sz = c.ring_size;
+
     const int idx = lidx * c.n_stream + s_abs;
 
     // fill one tensor slot: the complete chunks decompressed from the pools
     // (VRAM pool, or RAM pool via the device scratch), then the partial
-    // tail copied raw from the host store
+    // tail copied raw from the store (host, or the device ring)
     const auto fill = [&](bool is_k) -> bool {
         comp_stream & cs = is_k ? c.cs_k[idx] : c.cs_v[idx];
         const char * h      = is_k ? k_s : v_s;
@@ -825,12 +875,26 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
 
         const int n_tail = n_act - n_full_in;
         if (n_tail > 0) {
-            const size_t off = (size_t) (tok0 + n_full_in) * bpt;
-            const size_t nb  = (size_t) n_tail * bpt;
-            if (cudaMemcpyAsync((char *) out + (size_t) n_full_in * bpt, h + off, nb,
-                                cudaMemcpyHostToDevice, s) != cudaSuccess) {
-                fprintf(stderr, "[KVEX] H2D of the KV tail failed (block %d)\n", b_idx);
-                return false;
+            if (is_ring) {
+                // the tail is the most recent tokens, held in the device ring
+                const int phys0 = (tok0 + n_full_in) % ring_sz;
+                const int first = std::min(n_tail, ring_sz - phys0);
+                if (cudaMemcpyAsync((char *) out + (size_t) n_full_in * bpt, h + (size_t) phys0 * bpt,
+                                    (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                    (first < n_tail &&
+                     cudaMemcpyAsync((char *) out + (size_t) (n_full_in + first) * bpt, h,
+                                     (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess)) {
+                    fprintf(stderr, "[KVEX] D2D of the ring tail failed (block %d)\n", b_idx);
+                    return false;
+                }
+            } else {
+                const size_t off = (size_t) (tok0 + n_full_in) * bpt;
+                const size_t nb  = (size_t) n_tail * bpt;
+                if (cudaMemcpyAsync((char *) out + (size_t) n_full_in * bpt, h + off, nb,
+                                    cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    fprintf(stderr, "[KVEX] H2D of the KV tail failed (block %d)\n", b_idx);
+                    return false;
+                }
             }
         }
 
@@ -1083,6 +1147,11 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
             const cache_entry & ce = caches[le.cache_id];
             const int n_kv_s = ce.n_kv[ce.s0];
             if (n_kv_s <= 0) {
+                continue;
+            }
+            if (ce.ring_size > 0) {
+                // the ring holds only the recent tokens; the full context is in
+                // the compressed pools, so there is nothing whole to dump
                 continue;
             }
             const size_t elems = (size_t) ce.n_head_kv * (size_t) ce.head_dim;

@@ -27,7 +27,7 @@ bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib) {
 
 bool kvex_kv_host_attn_ring_supported(void) {
     // the manager reads the K/V store from the device ring (see kv_stream_manager)
-    return false;
+    return true;
 }
 
 int32_t kvex_kv_host_attn_register_cache(int n_stream, int n_layer, int64_t k_stream_stride, int64_t v_stream_stride,

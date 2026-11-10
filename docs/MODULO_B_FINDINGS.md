@@ -951,6 +951,13 @@ Debug: riga `[KVEX] cache %d layer %d: first attn on device %d` per
 (layer, device) nel manager (mask `seen_dev_mask`), per verificare il
 piazzamento reale sul 27B.
 
+Correzione (10-11): il trace seguiva solo i `src[]` dei nodi. In questo
+modello il `q` al hook e' `permute(view_4d(rope(norm)))`, e view/permute/
+reshape memorizzano la base in `view_src` con `src[]` vuoto (ggml.c,
+`ggml_view_tensor`): il trace si fermava al primo view e non trovava mai il
+weight (nessun pin, tutti gli hook su dev 0). Il trace ora segue `view_src`
+quando non c'e' alcun src non-view. Verificato per lettura di ggml.c.
+
 ### 11.4 Verifica (locale, pre-server)
 
 - Unit test: 10 run x 11/11 casi (matrice fissa + 2 run auto con i cap
@@ -964,3 +971,51 @@ piazzamento reale sul 27B.
   stream), decompressione LZ4 in-kernel via nvCOMP, meta zero-copy
   pinned, split-KV/flash-decoding, riattivazione CUDA graph (~16 lanci
   per step invece di ~1000).
+
+### 11.5 Pivot di design (confermato dall'utente, 10-11) e Fase 1: malloc a runtime, nessun cap
+
+Obiettivo riformulato e confermato: long context (256K) su hardware
+consumer (28 GB VRAM) senza offload su CPU. I layer restano sempre su
+GPU; la KV e' compressa e dinamica; solo la parte che non sta in VRAM va
+in RAM. Contesto = massimo del modello, non un valore pre-allocato.
+
+Decisioni (confermate dall'utente):
+- scartare lo store host da 6 GB (KV sempre in RAM): nuovo design = KV
+  compressa in VRAM, overflow in RAM; la KV grezza non e' persistita in
+  RAM (resto solo il ring transiente + il pool compresso).
+- scelta VRAM/RAM per chunk: puro `cudaMalloc` a runtime, al fallimento
+  il chunk va nella RAM pinned; nessun calcolo dello spazio disponibile,
+  nessuna riserva.
+- compressione abbinata al device dello storage: chunk in VRAM ->
+  compressione GPU (nvCOMP); chunk in RAM -> compressione CPU (LZ4).
+  Restano entrambe le dipendenze.
+- scrittura KV a chunk append-only (32 token): un chunk compresso non si
+  muove e non si ricomprime mai (niente free+remalloc del blocco intero
+  a ogni token).
+- la compressione risparmia VRAM, non compute: il costo per token e'
+  ~vanilla + decompressione; la velocita' (15-20 t/s) viene dallo Step 2
+  (CUDA graph), ortogonale allo storage.
+
+Fasi (ordine confermato: 1 -> 2 -> 3 -> 4):
+1. pool a runtime malloc, nessun cap pre-calcolato. [codice fatto, test GPU pendenti]
+2. compressione abbinata al device (nvCOMP GPU per i chunk VRAM, LZ4 CPU
+   per i chunk RAM).
+3. via lo store host: il cache tensor k/v da [n_ctx] a ring
+   [n_ubatch+32] (opt-in solo se kv_host_attn), il pool diventa lo
+   storage persistente, shift/rewind su pool + ring.
+4. Step 2: kernel persistente + CUDA graph.
+
+Fase 1 (questo commit):
+- rimosso `comp_caps_resolve` (misura della VRAM libera al primo
+  compress), la riserva per device (1 GiB, KVEX_RESERVE_MIB) e il dev
+  hook KVEX_AUTO_FREE_MIB.
+- `--kvex-comp-vram`: > 0 continua a capare i pool per entry (budget
+  diviso sugli entry); 0 (default) e `auto` = no cap: i pool crescono a
+  runtime con cudaMalloc e al fallimento di una slab il chunk va nella
+  RAM pinned (flag `full` sticky: append-only, una volta piena la VRAM
+  resta piena).
+- pool RAM senza cap (SIZE_MAX): assorbe l'overflow, slabs da 512 MiB.
+- `worst_k/v` restano solo per la modalita' a cap esplicito.
+- build green; test unit/e2e e server 27B da fare quando le GPU sono
+  libere (il pin view_src va verificato sul piazzamento reale: atteso
+  mix device 0/1 sulle righe "first attn").

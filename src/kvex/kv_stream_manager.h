@@ -27,12 +27,12 @@ struct kv_host_params {
     // LZ4 compressed KV in VRAM: the CPU compresses complete chunks at write
     // time, the GPU decompresses them at attention time. off by default
     bool    comp          = false;
-    // VRAM budget per cache in MiB (fractional allowed), 0 = worst case for the
-    // full ctx, negative = auto: the per-entry VRAM pool cap of each device is
-    // set to the free VRAM of its own device minus a reserve (default 1 GiB,
-    // KVEX_RESERVE_MIB) at the first compress. nothing is allocated up front:
-    // the pools grow on demand with the actual compressed chunks, VRAM first,
-    // then the pinned RAM pool (no eviction, vram + ram covers the worst case)
+    // VRAM budget per cache in MiB: > 0 caps the per-entry VRAM pool to the
+    // budget split evenly over the entries. 0 (default) = no cap: the pool
+    // grows on demand via cudaMalloc and routes a chunk to the pinned RAM pool
+    // when a cudaMalloc fails (no free-VRAM query, no reserve). nothing is
+    // allocated up front: the pools grow with the actual compressed chunks,
+    // VRAM first then RAM (no eviction, no token drop)
     double  comp_vram_mib = 0;
 };
 
@@ -174,17 +174,13 @@ private:
         int    max_chunks = 0;         // max chunks of one FA block (K or V)
         size_t worst_k = 0;            // worst case bytes per (layer, stream, tensor) over the full ctx
         size_t worst_v = 0;
-        size_t vram_k = 0;             // per-entry VRAM pool cap (explicit/worst mode; auto mode uses cap_k)
+        size_t vram_k = 0;             // per-entry VRAM pool cap (SIZE_MAX = no cap, runtime malloc)
         size_t vram_v = 0;
         std::vector<ram_pool> ram_k;   // growable pinned RAM pool per (layer, stream, tensor) K (shared by all devices)
         std::vector<ram_pool> ram_v;
         std::vector<comp_stream> cs_k;  // compressed state per (layer, stream), K
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
-        bool auto_vram = false;                // comp_vram_mib < 0: caps from the free VRAM per device
-        bool caps_resolved = false;            // the free VRAM of every device was measured
-        std::unordered_map<int, size_t> cap_k;  // per device per-entry VRAM pool cap (auto mode)
-        std::unordered_map<int, size_t> cap_v;
         // host scratch for compression and the nvCOMP calls
         char * h_comp = nullptr;        // LZ4 output buffer (largest chunk bound)
         void ** h_cptrs = nullptr;
@@ -211,7 +207,6 @@ private:
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
     void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new);
-    bool comp_caps_resolve(cache_entry & c);
     bool comp_dev_ensure(cache_entry & c, int dev, void * stream);
     bool comp_stream_compress(cache_entry & c, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,

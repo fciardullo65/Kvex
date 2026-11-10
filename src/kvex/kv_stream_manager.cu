@@ -8,6 +8,7 @@
 #include <nvcomp/lz4.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -35,21 +36,6 @@ namespace {
             return ret; \
         } \
     } while (0)
-
-// headroom left free on each device in auto mode: transient allocations after
-// model load (activations, draft eval); the CUDA graph memory is already
-// reserved by the time the first compress runs. override with KVEX_RESERVE_MIB
-constexpr size_t KVEX_VRAM_RESERVE = 1024u << 20;
-
-size_t vram_reserve() {
-    if (const char * env = getenv("KVEX_RESERVE_MIB")) {
-        const double mib = atof(env);
-        if (mib >= 0.0) {
-            return (size_t) (mib * 1048576.0);
-        }
-    }
-    return KVEX_VRAM_RESERVE;
-}
 
 } // namespace
 
@@ -295,21 +281,17 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
         const size_t n_max = (size_t) k_stream_stride / c.bpt_k;
         c.worst_k = n_max * ((c.chunk_bound_k + c.cblk_k + 15) / c.cblk_k);
         c.worst_v = n_max * ((c.chunk_bound_v + c.cblk_v + 15) / c.cblk_v);
-        // VRAM budget: the explicit MiB split evenly, the worst case, or auto
-        // (each device capped to its own free VRAM at the first compress). The
-        // pinned RAM pool takes the rest, so a chunk always fits somewhere
-        // (no eviction, no token drop). nothing is allocated here: vram_k/v are
-        // only the per-entry pool caps, the pools grow on demand
-        if (params.comp_vram_mib < 0.0) {
-            c.auto_vram = true;
-        } else {
-            // the explicit MiB budget is split evenly over all (layer, stream,
-            // tensor) entries of the cache
-            size_t share = params.comp_vram_mib > 0.0 ?
-                (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_layer * (size_t) n_stream) :
-                std::max(c.worst_k, c.worst_v);
+        // VRAM budget: > 0 caps the per-entry VRAM pool to the budget split
+        // evenly over the entries; 0 (default) = no cap, the pool grows on
+        // demand via cudaMalloc and routes a chunk to the pinned RAM pool when
+        // a cudaMalloc fails (no free-VRAM query, no reserve)
+        if (params.comp_vram_mib > 0.0) {
+            size_t share = (size_t) (params.comp_vram_mib * 1048576.0) / (2 * (size_t) n_layer * (size_t) n_stream);
             c.vram_k = std::min(c.worst_k, share);
             c.vram_v = std::min(c.worst_v, share);
+        } else {
+            c.vram_k = SIZE_MAX;
+            c.vram_v = SIZE_MAX;
         }
 
         c.h_comp  = (char *)  malloc(std::max(c.chunk_bound_k, c.chunk_bound_v));
@@ -451,88 +433,24 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_ab
     }
 }
 
-bool kv_stream_manager::comp_caps_resolve(cache_entry & c) {
-    // size the per-entry VRAM pool cap of each device to the free VRAM of that
-    // device minus a reserve. free VRAM can only be queried for the current
-    // device, so the current device is switched per device and restored
-    // afterwards. this runs once at the first compress, after the model is
-    // fully loaded and the graph buffers reserved. nothing is allocated here:
-    // the pools grow on demand up to the caps, the rest overflows into the
-    // pinned RAM pools
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
-        fprintf(stderr, "[KVEX] cudaGetDeviceCount failed\n");
-        return false;
-    }
-    int orig = 0;
-    const bool has_orig = cudaGetDevice(&orig) == cudaSuccess;
-    const size_t reserve = vram_reserve();
-    size_t free_override = 0;
-    const char * env = getenv("KVEX_AUTO_FREE_MIB");
-    if (env) {
-        // dev hook: fake the measured free VRAM in MiB
-        free_override = (size_t) (atof(env) * 1048576.0);
-    }
-    const size_t n_entry = (size_t) c.n_layer * (size_t) c.n_stream;
-    const size_t denom = 2 * n_entry;
-    for (int d = 0; d < n_dev; ++d) {
-        size_t free = 0;
-        size_t total = 0;
-        if (free_override > 0) {
-            free = free_override;
-        } else if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] free VRAM query failed for device %d, capping its pools to 0\n", d);
-            free = 0;
-        }
-        const size_t avail = free > reserve ? free - reserve : 0;
-        const size_t ak = std::min(c.worst_k, avail / denom);
-        const size_t av = std::min(c.worst_v, avail / denom);
-        c.cap_k[d] = ak;
-        c.cap_v[d] = av;
-        fprintf(stderr, "[KVEX] auto caps: device %d free %zu MiB, cap %zu/%zu B per (layer, stream, tensor) K/V (reserve %zu MiB)\n",
-                d, free >> 20, ak, av, reserve >> 20);
-    }
-    if (has_orig && cudaSetDevice(orig) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] device restore failed\n");
-        return false;
-    }
-    c.caps_resolved = true;
-    return true;
-}
-
 bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream) {
     if (c.comp_dev.find(dev) != c.comp_dev.end()) {
         return true;
-    }
-    if (c.auto_vram && !c.caps_resolved) {
-        if (!comp_caps_resolve(c)) {
-            return false;
-        }
     }
     cudaStream_t s = (cudaStream_t) stream;
 
     const int n_entry = c.n_layer * c.n_stream;
 
-    // per-entry VRAM pool caps on this device: the explicit/worst budget, or
-    // the caps resolved from the device free VRAM
-    auto it_k = c.cap_k.find(dev);
-    auto it_v = c.cap_v.find(dev);
-    const size_t cap_k = c.auto_vram ? (it_k == c.cap_k.end() ? 0 : it_k->second) : c.vram_k;
-    const size_t cap_v = c.auto_vram ? (it_v == c.cap_v.end() ? 0 : it_v->second) : c.vram_v;
-
     // the RAM pools are pinned host memory shared by all devices: create them
-    // once per cache (empty, grown on demand). the cap is the worst case plus
-    // the slab-boundary waste (a bumped chunk wastes the slab remainder, at
-    // most one chunk per crossing), so together with the VRAM pools a chunk
-    // always fits somewhere
-    const size_t waste_k = (c.worst_k / 0x10000000 + c.worst_k / 0x20000000 + 2) * (c.chunk_bound_k + 16);
-    const size_t waste_v = (c.worst_v / 0x10000000 + c.worst_v / 0x20000000 + 2) * (c.chunk_bound_v + 16);
+    // once per cache (empty, grown on demand, no cap: the VRAM pools grow via
+    // cudaMalloc and route a chunk here when it fails, so together they hold
+    // the whole KV without a token drop)
     if (c.ram_k.empty()) {
         c.ram_k.resize(n_entry);
         c.ram_v.resize(n_entry);
         for (int i = 0; i < n_entry; ++i) {
-            c.ram_k[i].cap = c.worst_k + waste_k;
-            c.ram_v[i].cap = c.worst_v + waste_v;
+            c.ram_k[i].cap = SIZE_MAX;
+            c.ram_v[i].cap = SIZE_MAX;
         }
     }
 
@@ -541,8 +459,8 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     dc.pool_k.resize(n_entry);
     dc.pool_v.resize(n_entry);
     for (int i = 0; i < n_entry; ++i) {
-        dc.pool_k[i].cap = cap_k;
-        dc.pool_v[i].cap = cap_v;
+        dc.pool_k[i].cap = c.vram_k;
+        dc.pool_v[i].cap = c.vram_v;
     }
 
     // device scratch for the H2D of the RAM-tier chunks of one FA block: the
@@ -577,8 +495,13 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
 
     c.comp_dev.emplace(dev, std::move(dc));
-    fprintf(stderr, "[KVEX] compressed KV on device %d: caps %zu/%zu B (VRAM), %zu/%zu B (RAM) per (layer, stream, tensor) K/V, chunk %d/%d tokens (allocated on demand)\n",
-            dev, cap_k, cap_v, c.worst_k, c.worst_v, c.cblk_k, c.cblk_v);
+    if (c.vram_k == SIZE_MAX) {
+        fprintf(stderr, "[KVEX] compressed KV on device %d: no VRAM cap (cudaMalloc, RAM on overflow) per (layer, stream, tensor) K/V, chunk %d/%d tokens (allocated on demand)\n",
+                dev, c.cblk_k, c.cblk_v);
+    } else {
+        fprintf(stderr, "[KVEX] compressed KV on device %d: VRAM cap %zu/%zu B per (layer, stream, tensor) K/V, RAM on overflow, chunk %d/%d tokens (allocated on demand)\n",
+                dev, c.vram_k, c.vram_v, c.cblk_k, c.cblk_v);
+    }
     return true;
 }
 
@@ -609,7 +532,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, const char * h_bas
         if (off < 0) {
             off = pool_append_ram(pool_ram, (size_t) nb);
             if (off < 0) {
-                fprintf(stderr, "[KVEX] compressed KV pools full (%llu B VRAM, %llu B RAM) - raise --kvex-comp-vram or lower KVEX_RESERVE_MIB\n",
+                fprintf(stderr, "[KVEX] compressed KV pools full (%llu B VRAM, %llu B RAM) - free VRAM/RAM or lower -c\n",
                         (unsigned long long) pool_vram.used, (unsigned long long) pool_ram.used);
                 return false;
             }

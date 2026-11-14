@@ -609,7 +609,6 @@ struct common_params {
     int32_t kvex_mat_streams    = 0;   // streams of the materialized KV buffer for the native FA path (requires kvex_comp_kv, 0 = off)
     int32_t kvex_mat_init       = 0;   // initial token count of the materialized KV buffer (0 = full ctx, the buffer grows on demand)
     bool    kvex_gather_fa      = false; // native FA over the dense raw pool (requires kvex_mat_streams, no compression)
-    bool    kvex_balance_vram   = false; // balance the layer split across devices so that the final free VRAM is equalized (Kvex-aware: weights + KV pools + MTP draft)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

@@ -39,7 +39,16 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* Kvex Module B */
+                     bool   kv_host_attn = false,
+                  int32_t   kv_host_block_size = 0,
+                     bool   kvex_comp_kv = false,
+                   double    kvex_comp_vram_mib = 0,
+                  int32_t    kvex_mat_streams = 0,
+                  int32_t    kvex_mat_init = 0,
+                  bool       kvex_gather_fa = false,
+                  uint32_t   kvex_n_ubatch = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

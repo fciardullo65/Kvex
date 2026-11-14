@@ -8,6 +8,7 @@
 #include <nvcomp/lz4.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
@@ -17,6 +18,9 @@
 namespace kvex {
 
 namespace {
+
+// chunks staged per H2D batch for the RAM-tier fill (see mat_fill_tensor)
+static const int MAT_RAM_BATCH = 128;
 
 // log a CUDA error and return the given value; the manager must not abort the host app
 #define KVEX_CUDA_CHECK(expr, ret) \
@@ -37,6 +41,24 @@ namespace {
         } \
     } while (0)
 
+// raw pool fill: one block per chunk, copy the chunk from its pool slot to the
+// contiguous buffer slice. the raw equivalent of the batched nvCOMP decompress
+// (one launch, scattered inputs, contiguous outputs): srcs[i] is the source of
+// chunk i, out is the start of the batch slice (chunk i lands at
+// out + i*chunk_raw)
+__global__ void kvex_raw_gather_kernel(const void * const * __restrict__ srcs,
+                                       char * __restrict__ out, size_t chunk_raw) {
+    const char * __restrict__ src = (const char *) srcs[blockIdx.x];
+    char * __restrict__ dst = out + (size_t) blockIdx.x * chunk_raw;
+    const size_t n16 = (chunk_raw / 16) * 16;
+    for (size_t i = threadIdx.x; i * 16 < n16; i += blockDim.x) {
+        ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+    }
+    for (size_t t = n16 + threadIdx.x; t < chunk_raw; t += blockDim.x) {
+        dst[t] = src[t];
+    }
+}
+
 } // namespace
 
 // allocate a chunk of nb bytes from the per-device CUDA pool, cap-checked. on
@@ -49,6 +71,11 @@ bool kv_stream_manager::vram_alloc(device_comp & dc, entry_vram & ev, size_t nb,
     }
     if (cudaMallocFromPoolAsync(out, nb, (cudaMemPool_t) dc.mem_pool, (cudaStream_t) stream) != cudaSuccess) {
         dc.pool_exhausted = true;
+        if (!dc.pool_exhausted_logged) {
+            dc.pool_exhausted_logged = true;
+            fprintf(stderr, "[KVEX] device %d: VRAM pool alloc failed (%zu bytes, %s): chunks route to the RAM tier until a free\n",
+                    dc.dev, nb, cudaGetErrorString(cudaGetLastError()));
+        }
         (void) cudaGetLastError();
         return false;
     }
@@ -64,6 +91,7 @@ void kv_stream_manager::vram_free(device_comp & dc, entry_vram & ev, void * ptr,
     cudaFreeAsync(ptr, (cudaStream_t) stream);
     ev.used -= nb;
     dc.pool_exhausted = false; // a free made room: the pool may allocate again
+    dc.pool_exhausted_logged = false;
 }
 
 // append a chunk of nb bytes at the next 16-byte-aligned pool offset, growing
@@ -181,8 +209,13 @@ bool kv_stream_manager::init(const kv_host_params & p) {
         fprintf(stderr, "[KVEX] KVEX_DUMP_KV set: the host store will be dumped to %s\n", dump_dir);
     }
 
-    fprintf(stderr, "[KVEX] Manager initialized (block %d%s)\n", p.block_size,
-            p.comp ? ", LZ4 compressed KV" : "");
+    if (p.comp) {
+        fprintf(stderr, "[KVEX] Manager initialized (block %d, LZ4 compressed KV)\n", p.block_size);
+    } else if (p.mat_streams > 0) {
+        fprintf(stderr, "[KVEX] Manager initialized (block %d, raw KV pool)\n", p.block_size);
+    } else {
+        fprintf(stderr, "[KVEX] Manager initialized (block %d)\n", p.block_size);
+    }
     return true;
 }
 
@@ -244,6 +277,7 @@ void kv_stream_manager::shutdown() {
             if (entry.second.d_comp_in) { cudaFree(entry.second.d_comp_in); }
             if (entry.second.d_comp_out) { cudaFree(entry.second.d_comp_out); }
             if (entry.second.comp_temp) { cudaFree(entry.second.comp_temp); }
+            mat_free(entry.second);
         }
         for (ram_pool & p : c.ram_k) {
             for (ram_slab & slab : p.slabs) {
@@ -263,6 +297,11 @@ void kv_stream_manager::shutdown() {
         free(c.h_status);
         free(c.h_raw);
     }
+    for (const auto & e : anchor_events) {
+        cudaEventDestroy((cudaEvent_t) e.first);
+        cudaEventDestroy((cudaEvent_t) e.second);
+    }
+    anchor_events.clear();
     caches.clear();
     layers.clear();
     initialized = false;
@@ -323,7 +362,7 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
         }
     }
 
-    if (params.comp) {
+    if (pool_mode()) {
         // chunk size: the largest divisor of the FA block size that keeps one
         // chunk at or below 64 KiB, so the chunk boundaries stay aligned with
         // the FA block boundaries
@@ -340,8 +379,9 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
         c.cblk_v = pick_cblk(c.bpt_v);
         c.chunk_raw_k   = (size_t) c.cblk_k * c.bpt_k;
         c.chunk_raw_v   = (size_t) c.cblk_v * c.bpt_v;
-        c.chunk_bound_k = (size_t) LZ4_compressBound((int) c.chunk_raw_k);
-        c.chunk_bound_v = (size_t) LZ4_compressBound((int) c.chunk_raw_v);
+        // raw mode: the chunk is the raw store bytes, no compression bound
+        c.chunk_bound_k = params.comp ? (size_t) LZ4_compressBound((int) c.chunk_raw_k) : c.chunk_raw_k;
+        c.chunk_bound_v = params.comp ? (size_t) LZ4_compressBound((int) c.chunk_raw_v) : c.chunk_raw_v;
         c.max_chunks    = std::max(params.block_size / c.cblk_k, params.block_size / c.cblk_v);
         c.cs_k.resize((size_t) n_layer * n_stream);
         c.cs_v.resize((size_t) n_layer * n_stream);
@@ -366,14 +406,21 @@ int32_t kv_stream_manager::register_cache(int n_stream, int n_layer, int64_t k_s
             c.vram_v = SIZE_MAX;
         }
 
+        // h_comp: the D2H destination of a chunk degraded to the RAM tier
+        // (compressed bytes when comp, the raw chunk otherwise); h_raw: the D2H
+        // of a ring chunk for the RAM-tier path. the nvCOMP host arrays are only
+        // for the compressed mode
         c.h_comp   = (char *)    malloc(std::max(c.chunk_bound_k, c.chunk_bound_v));
-        c.h_cptrs  = (void **)   malloc(c.max_chunks * sizeof(void *));
-        c.h_optrs  = (void **)   malloc(c.max_chunks * sizeof(void *));
-        c.h_csz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
-        c.h_osz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
-        c.h_status = (uint32_t *) malloc(c.max_chunks * sizeof(uint32_t));
         c.h_raw    = (char *)    malloc(std::max(c.chunk_raw_k, c.chunk_raw_v));
-        if (!c.h_comp || !c.h_cptrs || !c.h_optrs || !c.h_csz || !c.h_osz || !c.h_status || !c.h_raw) {
+        if (params.comp) {
+            c.h_cptrs  = (void **)   malloc(c.max_chunks * sizeof(void *));
+            c.h_optrs  = (void **)   malloc(c.max_chunks * sizeof(void *));
+            c.h_csz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
+            c.h_osz    = (size_t *)  malloc(c.max_chunks * sizeof(size_t));
+            c.h_status = (uint32_t *) malloc(c.max_chunks * sizeof(uint32_t));
+        }
+        if (!c.h_comp || !c.h_raw ||
+            (params.comp && (!c.h_cptrs || !c.h_optrs || !c.h_csz || !c.h_osz || !c.h_status))) {
             fprintf(stderr, "[KVEX] comp scratch alloc failed\n");
             free(c.h_comp);
             free(c.h_cptrs);
@@ -404,6 +451,13 @@ int32_t kv_stream_manager::register_layer(const void * k, const void * v, int32_
         }
     }
     layers.push_back(layer_entry{k, v, cache_id, lidx});
+    // keep the reverse map: the rewind resolves the dense pool of a (cache,
+    // layer) to skip the per-chunk free of the pool-resident chunks
+    auto & ch = caches[cache_id].layer_handles;
+    if ((size_t) lidx >= ch.size()) {
+        ch.resize(lidx + 1, -1);
+    }
+    ch[lidx] = (int32_t) layers.size() - 1;
     return (int32_t) layers.size() - 1;
 }
 
@@ -474,6 +528,7 @@ void kv_stream_manager::reset(int32_t cache_id) {
             }
         }
         e.second.pool_exhausted = false;
+        e.second.pool_exhausted_logged = false;
     }
     if (cur_dev >= 0) {
         cudaSetDevice(cur_dev);
@@ -486,6 +541,7 @@ void kv_stream_manager::reset(int32_t cache_id) {
             cs.tier.clear();
             cs.n_compressed = 0;
             cs.n_seen = -1;
+            cs.mat_dirty = true;
         }
     }
     // the RAM slabs stay allocated, reused from offset 0
@@ -498,6 +554,12 @@ void kv_stream_manager::reset(int32_t cache_id) {
 void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new, void * stream) {
     const int idx = lidx * c.n_stream + s_abs;
     auto dc_it = c.comp_dev.find(dev);
+    // dense pool (gather-FA): the chunks are at their fixed offsets in the
+    // pool, no per-chunk free
+    const bool dense_k = lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
+        (size_t) c.layer_handles[lidx] < layers.size() && layers[c.layer_handles[lidx]].k_gather_base;
+    const bool dense_v = lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
+        (size_t) c.layer_handles[lidx] < layers.size() && layers[c.layer_handles[lidx]].v_gather_base;
     for (int i = 0; i < 2; ++i) {
         comp_stream & cs = i == 0 ? c.cs_k[idx] : c.cs_v[idx];
         const int cblk = i == 0 ? c.cblk_k : c.cblk_v;
@@ -513,7 +575,7 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_ab
             if (dc_it != c.comp_dev.end()) {
                 ev = i == 0 ? &dc_it->second.vram_k[idx] : &dc_it->second.vram_v[idx];
             }
-            if (ev) {
+            if (ev && (i == 0 ? !dense_k : !dense_v)) {
                 for (size_t j = n_keep_ch; j < cs.off.size(); ++j) {
                     if (cs.tier[j] == 0) {
                         vram_free(dc_it->second, *ev, (void *) cs.off[j], cs.n_comp[j], stream);
@@ -539,6 +601,7 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_ab
         }
         cs.n_compressed = n_keep;
         cs.n_seen = n_kv_new;
+        cs.mat_dirty = true;
     }
 }
 
@@ -564,6 +627,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
 
     device_comp dc;
+    dc.dev        = dev;
     dc.max_chunks = c.max_chunks;
     dc.vram_k.resize(n_entry);
     dc.vram_v.resize(n_entry);
@@ -573,6 +637,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
     }
 
     auto dc_fail = [&]() {
+        mat_free(dc);
         if (dc.mem_pool) {
             cudaMemPoolDestroy((cudaMemPool_t) dc.mem_pool);
             dc.mem_pool = nullptr;
@@ -611,62 +676,85 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
         (void) cudaMemPoolSetAttribute((cudaMemPool_t) dc.mem_pool, cudaMemPoolAttrReleaseThreshold, &thresh);
     }
 
-    // device scratch for the H2D of the RAM-tier chunks of one FA block: the
-    // worst case is a full block of incompressible chunks (+16 per chunk for the
-    // 16-byte alignment padding between chunks in the RAM pool)
-    dc.ram_scratch_bytes = (size_t) dc.max_chunks * (std::max(c.chunk_bound_k, c.chunk_bound_v) + 16);
-    if (cudaMalloc(&dc.ram_scratch, dc.ram_scratch_bytes) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] RAM-tier scratch alloc failed (%zu bytes)\n", dc.ram_scratch_bytes);
-        return dc_fail();
-    }
-
-    // nvCOMP decompress workspace for the max chunks of one FA block
-    const nvcompBatchedLZ4DecompressOpts_t opts = nvcompBatchedLZ4DecompressDefaultOpts;
-    const nvcompBatchedLZ4CompressOpts_t copts = nvcompBatchedLZ4CompressDefaultOpts;
     const size_t max_chunk_raw = std::max(c.chunk_raw_k, c.chunk_raw_v);
-    KVEX_NV_CHECK(nvcompBatchedLZ4DecompressGetTempSize(dc.max_chunks, max_chunk_raw, opts,
-                                                        &dc.temp_bytes, dc.max_chunks * max_chunk_raw, s), dc_fail());
-    if (dc.temp_bytes > 0 && cudaMalloc(&dc.temp, dc.temp_bytes) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] nvCOMP temp alloc failed\n");
-        return dc_fail();
-    }
-    if (cudaMalloc(&dc.d_cptrs,  dc.max_chunks * sizeof(void *))  != cudaSuccess ||
-        cudaMalloc(&dc.d_optrs,  dc.max_chunks * sizeof(void *))  != cudaSuccess ||
-        cudaMalloc(&dc.d_csz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
-        cudaMalloc(&dc.d_osz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
-        cudaMalloc(&dc.d_asz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
-        cudaMalloc(&dc.d_status, dc.max_chunks * sizeof(nvcompStatus_t)) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] nvCOMP scratch alloc failed\n");
-        return dc_fail();
+
+    // the nvCOMP workspaces are only for the compressed mode. the custom
+    // streaming path scratch (ram_scratch) is included: raw mode has no custom
+    // path
+    if (params.comp) {
+        // device scratch for the H2D of the RAM-tier chunks of one FA block:
+        // the worst case is a full block of incompressible chunks (+16 per
+        // chunk for the 16-byte alignment padding between chunks in the RAM
+        // pool)
+        dc.ram_scratch_bytes = (size_t) dc.max_chunks * (std::max(c.chunk_bound_k, c.chunk_bound_v) + 16);
+        if (cudaMalloc(&dc.ram_scratch, dc.ram_scratch_bytes) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] RAM-tier scratch alloc failed (%zu bytes)\n", dc.ram_scratch_bytes);
+            return dc_fail();
+        }
+
+        // nvCOMP decompress workspace for the max chunks of one FA block
+        const nvcompBatchedLZ4DecompressOpts_t opts = nvcompBatchedLZ4DecompressDefaultOpts;
+        KVEX_NV_CHECK(nvcompBatchedLZ4DecompressGetTempSize(dc.max_chunks, max_chunk_raw, opts,
+                                                            &dc.temp_bytes, dc.max_chunks * max_chunk_raw, s), dc_fail());
+        if (dc.temp_bytes > 0 && cudaMalloc(&dc.temp, dc.temp_bytes) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] nvCOMP temp alloc failed\n");
+            return dc_fail();
+        }
+        if (cudaMalloc(&dc.d_cptrs,  dc.max_chunks * sizeof(void *))  != cudaSuccess ||
+            cudaMalloc(&dc.d_optrs,  dc.max_chunks * sizeof(void *))  != cudaSuccess ||
+            cudaMalloc(&dc.d_csz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
+            cudaMalloc(&dc.d_osz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
+            cudaMalloc(&dc.d_asz,    dc.max_chunks * sizeof(size_t))  != cudaSuccess ||
+            cudaMalloc(&dc.d_status, dc.max_chunks * sizeof(nvcompStatus_t)) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] nvCOMP scratch alloc failed\n");
+            return dc_fail();
+        }
     }
 
-    // nvCOMP compress workspace for the VRAM-tier chunks of one FA block: the
-    // raw chunks are H2D'd to d_comp_in, compressed on the GPU into the
-    // d_comp_out scratch, and the actual sizes are appended to the pool (the
-    // RAM-tier chunks are compressed on the CPU instead)
-    KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetMaxOutputChunkSize(max_chunk_raw, copts, &dc.comp_max_out), dc_fail());
-    dc.comp_max_out  = (dc.comp_max_out + 15) & ~(size_t) 15; // 16-byte aligned scratch slots
-    dc.comp_in_bytes  = (size_t) dc.max_chunks * max_chunk_raw;
-    dc.comp_out_bytes = (size_t) dc.max_chunks * dc.comp_max_out;
-    if (cudaMalloc(&dc.d_comp_in, dc.comp_in_bytes) != cudaSuccess ||
-        cudaMalloc(&dc.d_comp_out, dc.comp_out_bytes) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] compress scratch alloc failed (%zu + %zu bytes)\n", dc.comp_in_bytes, dc.comp_out_bytes);
+    // staging of the raw chunks of one FA block: the compress input when
+    // compressed, the raw chunk staging in raw mode
+    dc.comp_in_bytes = (size_t) dc.max_chunks * max_chunk_raw;
+    if (cudaMalloc(&dc.d_comp_in, dc.comp_in_bytes) != cudaSuccess) {
+        fprintf(stderr, "[KVEX] chunk staging alloc failed (%zu bytes)\n", dc.comp_in_bytes);
         return dc_fail();
     }
-    KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetTempSize(dc.max_chunks, max_chunk_raw, copts,
-                                                      &dc.comp_temp_bytes, dc.max_chunks * max_chunk_raw, s), dc_fail());
-    if (dc.comp_temp_bytes > 0 && cudaMalloc(&dc.comp_temp, dc.comp_temp_bytes) != cudaSuccess) {
-        fprintf(stderr, "[KVEX] nvCOMP compress temp alloc failed\n");
-        return dc_fail();
+    if (params.comp) {
+        // nvCOMP compress workspace for the VRAM-tier chunks of one FA block:
+        // the raw chunks are H2D'd to d_comp_in, compressed on the GPU into
+        // the d_comp_out scratch, and the actual sizes are appended to the
+        // pool (the RAM-tier chunks are compressed on the CPU instead)
+        const nvcompBatchedLZ4CompressOpts_t copts = nvcompBatchedLZ4CompressDefaultOpts;
+        KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetMaxOutputChunkSize(max_chunk_raw, copts, &dc.comp_max_out), dc_fail());
+        dc.comp_max_out  = (dc.comp_max_out + 15) & ~(size_t) 15; // 16-byte aligned scratch slots
+        dc.comp_out_bytes = (size_t) dc.max_chunks * dc.comp_max_out;
+        if (cudaMalloc(&dc.d_comp_out, dc.comp_out_bytes) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] compress scratch alloc failed (%zu bytes)\n", dc.comp_out_bytes);
+            return dc_fail();
+        }
+        KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetTempSize(dc.max_chunks, max_chunk_raw, copts,
+                                                          &dc.comp_temp_bytes, dc.max_chunks * max_chunk_raw, s), dc_fail());
+        if (dc.comp_temp_bytes > 0 && cudaMalloc(&dc.comp_temp, dc.comp_temp_bytes) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] nvCOMP compress temp alloc failed\n");
+            return dc_fail();
+        }
     }
 
     c.comp_dev.emplace(dev, std::move(dc));
     if (c.vram_k == SIZE_MAX) {
-        fprintf(stderr, "[KVEX] compressed KV on device %d: no VRAM cap (CUDA pool, RAM on overflow) per (layer, stream, tensor) K/V, chunk %d/%d tokens (allocated on demand)\n",
-                dev, c.cblk_k, c.cblk_v);
+        fprintf(stderr, "[KVEX] %s KV pool on device %d: no VRAM cap (CUDA pool, RAM on overflow) per (layer, stream, tensor) K/V, chunk %d/%d tokens (allocated on demand)\n",
+                params.comp ? "compressed" : "raw", dev, c.cblk_k, c.cblk_v);
     } else {
-        fprintf(stderr, "[KVEX] compressed KV on device %d: VRAM cap %zu/%zu B per (layer, stream, tensor) K/V, RAM on overflow, chunk %d/%d tokens (allocated on demand)\n",
-                dev, c.vram_k, c.vram_v, c.cblk_k, c.cblk_v);
+        fprintf(stderr, "[KVEX] %s KV pool on device %d: VRAM cap %zu/%zu B per (layer, stream, tensor) K/V, RAM on overflow, chunk %d/%d tokens (allocated on demand)\n",
+                params.comp ? "compressed" : "raw", dev, c.vram_k, c.vram_v, c.cblk_k, c.cblk_v);
+    }
+    {
+        // the headroom left for the on-demand pool growth (the weights and the
+        // per-stream stores are already allocated here)
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            fprintf(stderr, "[KVEX] device %d: %zu MiB free of %zu MiB total (n_stream=%d, ring_size=%u)\n",
+                    dev, free_bytes / 1048576, total_bytes / 1048576, c.n_stream, c.ring_size);
+        }
     }
     return true;
 }
@@ -674,6 +762,7 @@ bool kv_stream_manager::comp_dev_ensure(cache_entry & c, int dev, void * stream)
 bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, int dev, const char * h_base, comp_stream & cs,
                                              int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                                              entry_vram & ev, ram_pool & pool_ram,
+                                             const char * dense_base, uint32_t pool_ctx, int s_abs,
                                              int n_kv_new, void * stream) {
     const int n_full = n_kv_new > cs.n_compressed ? (n_kv_new - cs.n_compressed) / cblk : 0;
     if (n_full <= 0) {
@@ -707,13 +796,43 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         return true;
     };
 
+    // dense pool (gather-FA): the chunks land at their fixed offsets in the
+    // pool (token t of stream s at (s*pool_ctx + t)*bpt), no staging, no
+    // tiering: the pool holds the full ctx
+    if (dense_base) {
+        const int c0 = n_comp0 / cblk;
+        for (int j = 0; j < n_full; ++j) {
+            const char * dst = dense_base + (size_t) ((size_t) s_abs * (size_t) pool_ctx + (size_t) (c0 + j) * (size_t) cblk) * bpt;
+            bool ok;
+            if (is_ring) {
+                ok = ring_copy(h_base, (void *) dst, (c0 + j) * cblk, cblk, cudaMemcpyDeviceToDevice);
+            } else {
+                ok = cudaMemcpyAsync((void *) dst, src + (size_t) j * chunk_raw, chunk_raw, cudaMemcpyHostToDevice, s) == cudaSuccess;
+            }
+            if (!ok) {
+                fprintf(stderr, "[KVEX] dense pool write failed (chunk %d)\n", c0 + j);
+                return false;
+            }
+            cs.off.push_back((uint64_t) (uintptr_t) dst);
+            cs.n_comp.push_back((uint32_t) chunk_raw);
+            cs.tier.push_back(0);
+        }
+        cs.n_compressed += n_full * cblk;
+        cs.mat_dirty = true;
+        return true;
+    }
+
     // device-matched compression: the chunks that fit the VRAM pool are
     // compressed on the GPU (nvCOMP), the rest on the CPU (LZ4). the tier is
     // decided before compressing, probing the pool with the worst-case chunk
-    // size, so it is a VRAM prefix and a RAM suffix
-    const nvcompBatchedLZ4CompressOpts_t opts = nvcompBatchedLZ4CompressDefaultOpts;
-    size_t max_out = 0;
-    KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetMaxOutputChunkSize(chunk_raw, opts, &max_out), false);
+    // size, so it is a VRAM prefix and a RAM suffix. raw mode (the mat pool
+    // without compression) stores the raw chunks, same probe and tiering
+    const bool raw = !params.comp;
+    size_t max_out = raw ? chunk_raw : 0;
+    if (!raw) {
+        const nvcompBatchedLZ4CompressOpts_t opts = nvcompBatchedLZ4CompressDefaultOpts;
+        KVEX_NV_CHECK(nvcompBatchedLZ4CompressGetMaxOutputChunkSize(chunk_raw, opts, &max_out), false);
+    }
 
     // probe with the worst-case chunk size: the pool allocates each chunk
     // exactly (no slab granularity), so the probe is just the worst-case byte
@@ -727,13 +846,14 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
     }
     // the GPU compression of this device is disabled (an nvCOMP call failed):
     // compress everything on the CPU
-    if (!gpu_comp_enabled(dev)) {
+    if (!raw && !gpu_comp_enabled(dev)) {
         n_vram = 0;
     }
 
-    // VRAM prefix: get the raw chunks into d_comp_in (H2D from the host store, or
-    // D2D from the device ring), batch-compress them on the GPU into the scratch,
-    // then append the actual sizes to the pool (no gap)
+    // VRAM prefix: get the raw chunks into d_comp_in (H2D from the host store,
+    // or D2D from the device ring). compressed mode batch-compresses them on
+    // the GPU into the scratch, then appends the actual sizes to the pool (no
+    // gap); raw mode appends the staged chunks as is
     int n_cpu0 = n_vram;
     for (int base = 0; base < n_vram; base += dc.max_chunks) {
         const int m = std::min(dc.max_chunks, n_vram - base);
@@ -747,79 +867,85 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
                 }
             }
         } else {
-            const char * raw = src + (size_t) base * chunk_raw;
-            if (cudaMemcpyAsync(dc.d_comp_in, raw, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            const char * rawp = src + (size_t) base * chunk_raw;
+            if (cudaMemcpyAsync(dc.d_comp_in, rawp, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 fprintf(stderr, "[KVEX] H2D of the raw chunks failed (nb %zu, err %s)\n",
                         (size_t) m * chunk_raw, cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
         }
-        for (int j = 0; j < m; ++j) {
-            c.h_cptrs[j] = (char *) dc.d_comp_in + (size_t) j * chunk_raw;
-            c.h_csz[j]   = chunk_raw;
-            c.h_optrs[j] = (char *) dc.d_comp_out + (size_t) j * dc.comp_max_out;
-        }
-        if (cudaMemcpyAsync(dc.d_cptrs, c.h_cptrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-            cudaMemcpyAsync(dc.d_csz,   c.h_csz,   (size_t) m * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-            cudaMemcpyAsync(dc.d_optrs, c.h_optrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] H2D of the compress arrays failed\n");
-            return false;
-        }
-        const nvcompStatus_t st = nvcompBatchedLZ4CompressAsync(dc.d_cptrs, dc.d_csz, chunk_raw, (size_t) m,
-                                                                dc.comp_temp, dc.comp_temp_bytes,
-                                                                dc.d_optrs, dc.d_osz, opts,
-                                                                (nvcompStatus_t *) dc.d_status, s);
-        if (st != nvcompSuccess) {
-            // nvCOMP failed: the device is in OOM or left a sticky CUDA error.
-            // disable the GPU compression of the device (the chunks are then done
-            // on the CPU), clear the sticky error so the decompression path keeps
-            // working, and compress this batch and the rest on the CPU
-            gpu_comp_disable(dev);
-            (void) cudaGetLastError();
-            KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
-            fprintf(stderr, "[KVEX] GPU LZ4 compress failed (nvCOMP status %d) on device %d: falling back to the CPU\n",
-                    (int) st, dev);
-            n_cpu0 = base;
-            break;
-        }
-        // the sizes and the statuses land on the device: read them back
-        if (cudaMemcpyAsync(c.h_osz, dc.d_osz, (size_t) m * sizeof(size_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-            cudaMemcpyAsync(c.h_status, dc.d_status, m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) {
-            fprintf(stderr, "[KVEX] D2H of the compress results failed\n");
-            return false;
-        }
-        KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
-        for (int j = 0; j < m; ++j) {
-            if (c.h_status[j] != (uint32_t) nvcompSuccess) {
-                fprintf(stderr, "[KVEX] GPU LZ4 compression failed (chunk %d, status %d)\n", base + j, (int) c.h_status[j]);
+        if (!raw) {
+            const nvcompBatchedLZ4CompressOpts_t opts = nvcompBatchedLZ4CompressDefaultOpts;
+            for (int j = 0; j < m; ++j) {
+                c.h_cptrs[j] = (char *) dc.d_comp_in + (size_t) j * chunk_raw;
+                c.h_csz[j]   = chunk_raw;
+                c.h_optrs[j] = (char *) dc.d_comp_out + (size_t) j * dc.comp_max_out;
+            }
+            if (cudaMemcpyAsync(dc.d_cptrs, c.h_cptrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(dc.d_csz,   c.h_csz,   (size_t) m * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(dc.d_optrs, c.h_optrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] H2D of the compress arrays failed\n");
                 return false;
+            }
+            const nvcompStatus_t st = nvcompBatchedLZ4CompressAsync(dc.d_cptrs, dc.d_csz, chunk_raw, (size_t) m,
+                                                                    dc.comp_temp, dc.comp_temp_bytes,
+                                                                    dc.d_optrs, dc.d_osz, opts,
+                                                                    (nvcompStatus_t *) dc.d_status, s);
+            if (st != nvcompSuccess) {
+                // nvCOMP failed: the device is in OOM or left a sticky CUDA error.
+                // disable the GPU compression of the device (the chunks are then
+                // done on the CPU), clear the sticky error so the decompression
+                // path keeps working, and compress this batch and the rest on
+                // the CPU
+                gpu_comp_disable(dev);
+                (void) cudaGetLastError();
+                KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+                fprintf(stderr, "[KVEX] GPU LZ4 compress failed (nvCOMP status %d) on device %d: falling back to the CPU\n",
+                        (int) st, dev);
+                n_cpu0 = base;
+                break;
+            }
+            // the sizes and the statuses land on the device: read them back
+            if (cudaMemcpyAsync(c.h_osz, dc.d_osz, (size_t) m * sizeof(size_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaMemcpyAsync(c.h_status, dc.d_status, m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] D2H of the compress results failed\n");
+                return false;
+            }
+            KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+            for (int j = 0; j < m; ++j) {
+                if (c.h_status[j] != (uint32_t) nvcompSuccess) {
+                    fprintf(stderr, "[KVEX] GPU LZ4 compression failed (chunk %d, status %d)\n", base + j, (int) c.h_status[j]);
+                    return false;
+                }
             }
         }
         for (int j = 0; j < m; ++j) {
-            const size_t nb = c.h_osz[j];
-            const char * comp = (char *) dc.d_comp_out + (size_t) j * dc.comp_max_out;
+            // raw: the staged chunk as is; compressed: the GPU output size
+            const size_t nb   = raw ? chunk_raw : c.h_osz[j];
+            const char * csrc = raw ? (char *) dc.d_comp_in + (size_t) j * chunk_raw
+                                    : (char *) dc.d_comp_out + (size_t) j * dc.comp_max_out;
             void * ptr = nullptr;
             uint64_t off = 0;
             uint8_t tier = 0;
             if (vram_alloc(dc, ev, nb, stream, &ptr)) {
                 off = (uint64_t) (uintptr_t) ptr;
-                if (cudaMemcpyAsync(ptr, comp, nb, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
-                    fprintf(stderr, "[KVEX] D2D of the compressed chunk failed (nb %zu, err %s)\n",
+                if (cudaMemcpyAsync(ptr, csrc, nb, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    fprintf(stderr, "[KVEX] D2D of the pool chunk failed (nb %zu, err %s)\n",
                             nb, cudaGetErrorString(cudaGetLastError()));
                     vram_free(dc, ev, ptr, nb, stream);
                     return false;
                 }
             } else {
                 // the pool is full or OOM: degrade the chunk to the RAM tier
-                // (copy the compressed bytes back to the host)
-                if (cudaMemcpyAsync(c.h_comp, comp, nb, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
-                    fprintf(stderr, "[KVEX] D2H of the compressed chunk failed\n");
+                // (copy the chunk bytes back to the host)
+                if (cudaMemcpyAsync(c.h_comp, csrc, nb, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                    fprintf(stderr, "[KVEX] D2H of the pool chunk failed\n");
                     return false;
                 }
                 KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
                 const int64_t o = pool_append_ram(pool_ram, nb);
                 if (o < 0) {
-                    fprintf(stderr, "[KVEX] compressed KV pools full (%llu B VRAM, %llu B RAM) - free VRAM/RAM or lower -c\n",
+                    fprintf(stderr, "[KVEX] KV pools full (%llu B VRAM, %llu B RAM) - free VRAM/RAM or lower -c\n",
                             (unsigned long long) ev.used, (unsigned long long) pool_ram.used);
                     return false;
                 }
@@ -834,9 +960,10 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         }
     }
 
-    // RAM suffix: the CPU compresses the remaining chunks (n_cpu0 = n_vram, or the
-    // batch where the GPU compression failed). for the ring, D2H the raw chunk to
-    // h_raw first (the CPU LZ4 reads host memory)
+    // RAM suffix: compressed mode compresses the remaining chunks on the CPU
+    // (n_cpu0 = n_vram, or the batch where the GPU compression failed); raw mode
+    // copies the raw chunks. for the ring, D2H the raw chunk to h_raw first
+    // (the CPU reads host memory)
     for (int i = n_cpu0; i < n_full; ++i) {
         const char * lsrc = src + (size_t) i * chunk_raw;
         if (is_ring) {
@@ -848,23 +975,30 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
             lsrc = c.h_raw;
         }
-        const int nb = LZ4_compress_default(lsrc, c.h_comp, (int) chunk_raw, (int) chunk_bound);
-        if (nb <= 0) {
-            fprintf(stderr, "[KVEX] LZ4 compression failed (chunk of %zu bytes)\n", chunk_raw);
-            return false;
+        size_t nb;
+        if (raw) {
+            nb = chunk_raw;
+        } else {
+            const int n = LZ4_compress_default(lsrc, c.h_comp, (int) chunk_raw, (int) chunk_bound);
+            if (n <= 0) {
+                fprintf(stderr, "[KVEX] LZ4 compression failed (chunk of %zu bytes)\n", chunk_raw);
+                return false;
+            }
+            nb = (size_t) n;
         }
-        int64_t off = pool_append_ram(pool_ram, (size_t) nb);
+        int64_t off = pool_append_ram(pool_ram, nb);
         if (off < 0) {
-            fprintf(stderr, "[KVEX] compressed KV pools full (%llu B VRAM, %llu B RAM) - free VRAM/RAM or lower -c\n",
+            fprintf(stderr, "[KVEX] KV pools full (%llu B VRAM, %llu B RAM) - free VRAM/RAM or lower -c\n",
                     (unsigned long long) ev.used, (unsigned long long) pool_ram.used);
             return false;
         }
-        memcpy(pool_at_ram(pool_ram, (uint64_t) off), c.h_comp, (size_t) nb);
+        memcpy(pool_at_ram(pool_ram, (uint64_t) off), raw ? lsrc : c.h_comp, nb);
         cs.off.push_back((uint64_t) off);
         cs.n_comp.push_back((uint32_t) nb);
         cs.tier.push_back(1);
         cs.n_compressed += cblk;
     }
+    cs.mat_dirty = true;
     return true;
 }
 
@@ -885,15 +1019,31 @@ bool kv_stream_manager::comp_compress_new(cache_entry & c, int dev, const char *
     c.cs_k[idx].n_seen = n_kv_new;
     c.cs_v[idx].n_seen = n_kv_new;
 
+    // dense pool (gather-FA): the chunks of this layer land at their fixed
+    // offsets in the pool (null when the pool is not allocated)
+    const char * dk = nullptr;
+    const char * dv = nullptr;
+    uint32_t pc_k = 0, pc_v = 0;
+    if (lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
+        (size_t) c.layer_handles[lidx] < layers.size()) {
+        const layer_entry & le = layers[c.layer_handles[lidx]];
+        dk   = (const char *) le.k_gather_base;
+        dv   = (const char *) le.v_gather_base;
+        pc_k = le.pool_ctx_k;
+        pc_v = le.pool_ctx_v;
+    }
+
     if (!comp_stream_compress(c, dc, dev, k_s, c.cs_k[idx], c.cblk_k, c.bpt_k,
                               c.chunk_raw_k, c.chunk_bound_k,
                               dc.vram_k[idx], c.ram_k[idx],
+                              dk, pc_k, s_abs,
                               n_kv_new, stream)) {
         return false;
     }
     return comp_stream_compress(c, dc, dev, v_s, c.cs_v[idx], c.cblk_v, c.bpt_v,
                                 c.chunk_raw_v, c.chunk_bound_v,
                                 dc.vram_v[idx], c.ram_v[idx],
+                                dv, pc_v, s_abs,
                                 n_kv_new, stream);
 }
 
@@ -1038,6 +1188,660 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
     return fill(false);
 }
 
+// release the materialized KV buffer and the fill scratch of one device
+void kv_stream_manager::mat_free(device_comp & dc) {
+    if (dc.mat_k) { cudaFree(dc.mat_k); dc.mat_k = nullptr; }
+    if (dc.mat_v) { cudaFree(dc.mat_v); dc.mat_v = nullptr; }
+    dc.mat_k_stream_bytes = 0;
+    dc.mat_v_stream_bytes = 0;
+    if (dc.mat_ram_scratch) { cudaFree(dc.mat_ram_scratch); dc.mat_ram_scratch = nullptr; }
+    dc.mat_ram_scratch_bytes = 0;
+    if (dc.fill_temp)     { cudaFree(dc.fill_temp); dc.fill_temp = nullptr; }
+    if (dc.d_fill_cptrs)  { cudaFree(dc.d_fill_cptrs); dc.d_fill_cptrs = nullptr; }
+    if (dc.d_fill_csz)    { cudaFree(dc.d_fill_csz); dc.d_fill_csz = nullptr; }
+    if (dc.d_fill_optrs)  { cudaFree(dc.d_fill_optrs); dc.d_fill_optrs = nullptr; }
+    if (dc.d_fill_osz)    { cudaFree(dc.d_fill_osz); dc.d_fill_osz = nullptr; }
+    if (dc.d_fill_asz)    { cudaFree(dc.d_fill_asz); dc.d_fill_asz = nullptr; }
+    if (dc.d_fill_status) { cudaFree(dc.d_fill_status); dc.d_fill_status = nullptr; }
+    if (dc.h_fill_cptrs)  { free(dc.h_fill_cptrs); dc.h_fill_cptrs = nullptr; }
+    if (dc.h_fill_csz)    { free(dc.h_fill_csz); dc.h_fill_csz = nullptr; }
+    if (dc.h_fill_optrs)  { free(dc.h_fill_optrs); dc.h_fill_optrs = nullptr; }
+    if (dc.h_fill_osz)    { free(dc.h_fill_osz); dc.h_fill_osz = nullptr; }
+    if (dc.h_fill_status) { free(dc.h_fill_status); dc.h_fill_status = nullptr; }
+    dc.fill_n_max = 0;
+    dc.fill_temp_bytes = 0;
+    dc.fill_last = nullptr;
+}
+
+// allocate the fill scratch (the nvCOMP arrays + temp) of one (cache, device).
+// independent of the mat_k/mat_v buffers: the ptrs fill (native FA path) needs
+// this without the manager-owned buffer. idempotent
+bool kv_stream_manager::fill_scratch_ensure(cache_entry & c, device_comp & dc, int dev, void * stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+
+    if (dc.fill_ready) {
+        return true;
+    }
+
+    dc.mat_k_stream_bytes = (size_t) c.ctx_size * c.bpt_k;
+    dc.mat_v_stream_bytes = (size_t) c.ctx_size * c.bpt_v;
+
+    // nvCOMP arrays for a batch of the full-context chunk count of one stream.
+    // the arrays are plain host memory, not pinned: the host rewrites them for
+    // the next tensor of the fill while the previous async H2D can still be
+    // reading them (the steady-state fills skip the status sync), and a pinned
+    // source is read by the DMA at copy time. with a pageable source the
+    // driver stages the bytes synchronously in the call, so the rewrite is
+    // safe by construction. the size/status arrays are compressed mode only:
+    // the raw fill needs just the source pointers
+    dc.fill_n_max = std::max((c.ctx_size + c.cblk_k - 1) / c.cblk_k, (c.ctx_size + c.cblk_v - 1) / c.cblk_v);
+    dc.h_fill_cptrs   = (void **)   malloc((size_t) dc.fill_n_max * sizeof(void *));
+    if (params.comp) {
+        dc.h_fill_csz     = (size_t *)  malloc((size_t) dc.fill_n_max * sizeof(size_t));
+        dc.h_fill_optrs   = (void **)   malloc((size_t) dc.fill_n_max * sizeof(void *));
+        dc.h_fill_osz     = (size_t *)  malloc((size_t) dc.fill_n_max * sizeof(size_t));
+        dc.h_fill_status  = (uint32_t *)malloc((size_t) dc.fill_n_max * sizeof(uint32_t));
+    }
+    if (!dc.h_fill_cptrs ||
+        (params.comp && (!dc.h_fill_csz || !dc.h_fill_optrs || !dc.h_fill_osz || !dc.h_fill_status))) {
+        fprintf(stderr, "[KVEX] fill host scratch alloc failed\n");
+        mat_free(dc);
+        return false;
+    }
+    if (cudaMalloc(&dc.d_fill_cptrs, (size_t) dc.fill_n_max * sizeof(void *)) != cudaSuccess ||
+        (params.comp && (cudaMalloc(&dc.d_fill_csz,     (size_t) dc.fill_n_max * sizeof(size_t))  != cudaSuccess ||
+                         cudaMalloc(&dc.d_fill_optrs,   (size_t) dc.fill_n_max * sizeof(void *))  != cudaSuccess ||
+                         cudaMalloc(&dc.d_fill_osz,     (size_t) dc.fill_n_max * sizeof(size_t))  != cudaSuccess ||
+                         cudaMalloc(&dc.d_fill_asz,     (size_t) dc.fill_n_max * sizeof(size_t))  != cudaSuccess ||
+                         cudaMalloc(&dc.d_fill_status,  (size_t) dc.fill_n_max * sizeof(nvcompStatus_t)) != cudaSuccess))) {
+        fprintf(stderr, "[KVEX] fill device scratch alloc failed\n");
+        mat_free(dc);
+        return false;
+    }
+    if (params.comp) {
+        const nvcompBatchedLZ4DecompressOpts_t opts = nvcompBatchedLZ4DecompressDefaultOpts;
+        const size_t max_chunk_raw = std::max(c.chunk_raw_k, c.chunk_raw_v);
+        if (nvcompBatchedLZ4DecompressGetTempSize(dc.fill_n_max, max_chunk_raw, opts,
+                                                  &dc.fill_temp_bytes, dc.fill_n_max * max_chunk_raw, s) != nvcompSuccess) {
+            fprintf(stderr, "[KVEX] nvCOMP temp size query failed\n");
+            mat_free(dc);
+            return false;
+        }
+        if (dc.fill_temp_bytes > 0 && cudaMalloc(&dc.fill_temp, dc.fill_temp_bytes) != cudaSuccess) {
+            fprintf(stderr, "[KVEX] nvCOMP fill temp alloc failed\n");
+            mat_free(dc);
+            return false;
+        }
+    }
+    // device scratch for the H2D of the RAM-tier chunks: the RAM range grows
+    // with the ctx and is staged in fixed batches, so the scratch is fixed
+    // size. allocated here, on the first fill, while the device still has
+    // free VRAM (a grow-only realloc would OOM once the pool exhausts it)
+    dc.mat_ram_scratch_bytes = (size_t) MAT_RAM_BATCH * (std::max(c.chunk_bound_k, c.chunk_bound_v) + 16);
+    if (cudaMalloc(&dc.mat_ram_scratch, dc.mat_ram_scratch_bytes) != cudaSuccess) {
+        fprintf(stderr, "[KVEX] RAM-tier scratch alloc failed (%zu bytes)\n", dc.mat_ram_scratch_bytes);
+        mat_free(dc);
+        return false;
+    }
+    dc.fill_last = nullptr;
+    dc.fill_ready = true;
+    return true;
+}
+
+// allocate the materialized buffer (mat_k/mat_v) and the fill scratch of one
+// (cache, device)
+bool kv_stream_manager::mat_ensure(cache_entry & c, device_comp & dc, int dev, void * stream) {
+    const size_t mat_k_bytes = (size_t) params.mat_streams * (size_t) c.ctx_size * c.bpt_k;
+    const size_t mat_v_bytes = (size_t) params.mat_streams * (size_t) c.ctx_size * c.bpt_v;
+    if (cudaMalloc(&dc.mat_k, mat_k_bytes) != cudaSuccess || cudaMalloc(&dc.mat_v, mat_v_bytes) != cudaSuccess) {
+        fprintf(stderr, "[KVEX] materialized KV buffer alloc failed on device %d (%zu + %zu bytes)\n",
+                dev, mat_k_bytes, mat_v_bytes);
+        mat_free(dc);
+        return false;
+    }
+    fprintf(stderr, "[KVEX] device %d: materialized KV buffer %zu + %zu bytes (%d streams x %u ctx)\n",
+            dev, mat_k_bytes, mat_v_bytes, params.mat_streams, c.ctx_size);
+
+    if (!fill_scratch_ensure(c, dc, dev, stream)) {
+        mat_free(dc);
+        return false;
+    }
+    return true;
+}
+
+// write the complete chunks of one (layer, stream, tensor) into a slice of the
+// materialized buffer (one batched nvCOMP decompress when compressed, one
+// gather kernel in raw mode), then copy the partial tail raw from the store.
+// the buffer holds the raw store type (q8_0 or F16), no dequant here. the
+// metadata arrays are H2D'd only when the chunk metadata of the comp_stream
+// changed since the last fill (append-only, so steady-state decode needs no
+// copy at all)
+bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char * out,
+                                        comp_stream & cs, ram_pool & pool_ram,
+                                        int cblk, size_t bpt, size_t chunk_raw,
+                                        int n_kv, const char * store, void * stream,
+                                        bool dense) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const bool   is_ring = c.ring_size > 0;
+    const int    ring_sz = c.ring_size;
+    const bool   raw = !params.comp;
+
+    const int n_full = cs.n_compressed;
+    const int n_ch   = n_full / cblk;
+
+    // dense pool (gather-FA): the complete chunks are already at their fixed
+    // offsets in the pool (written at the append time), only the partial tail
+    // is copied here
+    if (!dense && n_ch > 0) {
+        const bool meta_dirty = dc.fill_last != &cs || cs.mat_dirty;
+
+        // the RAM-tier chunks are contiguous in the RAM pool (appended in
+        // chunk order, the pool is private to this tensor): stage them into
+        // the device scratch in batches and decompress batch by batch. the
+        // nvCOMP arrays keep the global chunk index, so a steady-state fill
+        // (metadata unchanged) re-runs the same batched pointers
+        for (int i0 = 0; i0 < n_ch; i0 += MAT_RAM_BATCH) {
+            const int i1  = std::min(n_ch, i0 + MAT_RAM_BATCH);
+            const int n_b = i1 - i0;
+
+            int i_ram0 = -1, i_ram1 = -1;
+            for (int i = i0; i < i1; ++i) {
+                if (cs.tier[i] == 1) {
+                    if (i_ram0 < 0) {
+                        i_ram0 = i;
+                    }
+                    i_ram1 = i;
+                }
+            }
+
+            if (i_ram0 >= 0 && meta_dirty) {
+                // the batch RAM range is contiguous in the pool: H2D it into
+                // the scratch, split only at the slab boundaries
+                const uint64_t a = cs.off[i_ram0];
+                const uint64_t b = cs.off[i_ram1] + cs.n_comp[i_ram1];
+                uint64_t pos = a;
+                while (pos < b) {
+                    const uint64_t s_end = ram_slab_end(pool_ram, pos);
+                    const uint64_t n = std::min(b, s_end) - pos;
+                    if (cudaMemcpyAsync((char *) dc.mat_ram_scratch + (pos - a), pool_at_ram(pool_ram, pos), n,
+                                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                        fprintf(stderr, "[KVEX] H2D of the RAM-tier chunks failed\n");
+                        return false;
+                    }
+                    pos += n;
+                }
+            }
+
+            if (meta_dirty) {
+                for (int i = i0; i < i1; ++i) {
+                    // tier 0: the chunk is a device pointer in the CUDA pool;
+                    // tier 1: an offset from the start of the batch RAM range
+                    // in the scratch
+                    dc.h_fill_cptrs[i] = cs.tier[i] == 0 ?
+                        (void *) cs.off[i] :
+                        (void *) ((char *) dc.mat_ram_scratch + (cs.off[i] - cs.off[i_ram0]));
+                    // the raw fill needs just the source pointers: the output
+                    // is the contiguous slice, the sizes are chunk_raw
+                    if (!raw) {
+                        dc.h_fill_csz[i]   = cs.n_comp[i];
+                        dc.h_fill_osz[i]   = chunk_raw;
+                        dc.h_fill_optrs[i] = out + (size_t) i * chunk_raw;
+                    }
+                }
+                if (cudaMemcpyAsync((char *) dc.d_fill_cptrs + (size_t) i0 * sizeof(void *), dc.h_fill_cptrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                    (!raw && (cudaMemcpyAsync((char *) dc.d_fill_optrs + (size_t) i0 * sizeof(void *), dc.h_fill_optrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                             cudaMemcpyAsync((char *) dc.d_fill_csz + (size_t) i0 * sizeof(size_t), dc.h_fill_csz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                             cudaMemcpyAsync((char *) dc.d_fill_osz + (size_t) i0 * sizeof(size_t), dc.h_fill_osz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess))) {
+                    fprintf(stderr, "[KVEX] H2D of the nvCOMP arrays failed\n");
+                    return false;
+                }
+            }
+
+            if (raw) {
+                // raw pool: one gather kernel per batch, the raw equivalent of
+                // the batched decompress (the output is implicit: chunk i lands
+                // at out + i*chunk_raw)
+                kvex_raw_gather_kernel<<<n_b, 256, 0, s>>>((const void * const *) (dc.d_fill_cptrs + i0),
+                                                           out + (size_t) i0 * chunk_raw, chunk_raw);
+                if (cudaGetLastError() != cudaSuccess) {
+                    fprintf(stderr, "[KVEX] raw gather launch failed (err %s)\n", cudaGetErrorString(cudaGetLastError()));
+                    return false;
+                }
+            } else {
+                const nvcompBatchedLZ4DecompressOpts_t opts = nvcompBatchedLZ4DecompressDefaultOpts;
+                nvcompStatus_t dstat = nvcompBatchedLZ4DecompressAsync(dc.d_fill_cptrs + i0, dc.d_fill_csz + i0, dc.d_fill_osz + i0,
+                                                                       dc.d_fill_asz + i0, n_b,
+                                                                       dc.fill_temp, dc.fill_temp_bytes, dc.d_fill_optrs + i0, opts,
+                                                                       (nvcompStatus_t *) ((nvcompStatus_t *) dc.d_fill_status + i0), s);
+                if (dstat != nvcompSuccess) {
+                    // a sticky CUDA error (e.g. left by a failed GPU compression)
+                    // can poison the decompression: clear it and retry once
+                    (void) cudaGetLastError();
+                    dstat = nvcompBatchedLZ4DecompressAsync(dc.d_fill_cptrs + i0, dc.d_fill_csz + i0, dc.d_fill_osz + i0,
+                                                            dc.d_fill_asz + i0, n_b,
+                                                            dc.fill_temp, dc.fill_temp_bytes, dc.d_fill_optrs + i0, opts,
+                                                            (nvcompStatus_t *) ((nvcompStatus_t *) dc.d_fill_status + i0), s);
+                }
+                if (dstat != nvcompSuccess) {
+                    fprintf(stderr, "[KVEX] nvCOMP decompress error %d at %s:%d\n", (int) dstat, __FILE__, __LINE__);
+                    return false;
+                }
+            }
+        }
+
+        // the launch status only reports the launch: when the chunk metadata
+        // changed since the last fill, read the per-chunk statuses and fail if
+        // a chunk did not decompress (its output would keep stale bytes).
+        // steady-state fills (metadata unchanged) skip the sync; the rebuild
+        // flag above stays wider (the K and V fills alternate on the shared
+        // d_fill_* arrays, so a rebuild happens every fill). the raw gather has
+        // no per-chunk status (the copies are enqueued on the stream)
+        if (cs.mat_dirty && !raw) {
+            if (cudaMemcpyAsync(dc.h_fill_status, dc.d_fill_status, (size_t) n_ch * sizeof(uint32_t),
+                                cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] D2H of the fill status failed\n");
+                return false;
+            }
+            KVEX_CUDA_CHECK(cudaStreamSynchronize(s), false);
+            for (int i = 0; i < n_ch; ++i) {
+                if (dc.h_fill_status[i] != (uint32_t) nvcompSuccess) {
+                    fprintf(stderr, "[KVEX] fill decompress chunk %d failed (status %u, n_ch=%d, temp=%zu bytes)\n",
+                            i, dc.h_fill_status[i], n_ch, dc.fill_temp_bytes);
+                    return false;
+                }
+            }
+        }
+
+        dc.fill_last = &cs;
+        cs.mat_dirty = false;
+    }
+
+    // the partial tail: the most recent tokens, raw from the store
+    const int n_tail = n_kv - n_full;
+    if (n_tail > 0) {
+        if (is_ring) {
+            // the tail is the most recent tokens, held in the device ring
+            const int phys0 = n_full % ring_sz;
+            const int first = std::min(n_tail, ring_sz - phys0);
+            if (cudaMemcpyAsync(out + (size_t) n_full * bpt, store + (size_t) phys0 * bpt,
+                                (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                (first < n_tail &&
+                 cudaMemcpyAsync(out + (size_t) (n_full + first) * bpt, store,
+                                 (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess)) {
+                fprintf(stderr, "[KVEX] D2D of the ring tail failed\n");
+                return false;
+            }
+        } else {
+            if (cudaMemcpyAsync(out + (size_t) n_full * bpt, store + (size_t) n_full * bpt, (size_t) n_tail * bpt,
+                                cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] H2D of the KV tail failed\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// decompress the ubatch streams of one layer into the k/v buffers. the
+// per-stream slice stride comes from the buffer size (dc.mat_*_stream_bytes),
+// or from the dense pool token capacity when dense
+bool kv_stream_manager::fill_core(cache_entry & c, device_comp & dc, int32_t handle, int dev,
+                                  void * k_out, void * v_out, bool dense, void * stream) {
+    layer_entry & l = layers[handle];
+
+    const size_t stride_k = dense ? (size_t) l.pool_ctx_k * c.bpt_k : dc.mat_k_stream_bytes;
+    const size_t stride_v = dense ? (size_t) l.pool_ctx_v * c.bpt_v : dc.mat_v_stream_bytes;
+
+    for (int st = 0; st < c.ns; ++st) {
+        const int s_abs  = c.s0 + st;
+        const int n_kv_s = c.n_kv[s_abs];
+
+        const char * k_s = (const char *) l.k + (size_t) s_abs * c.k_stream_stride;
+        const char * v_s = (const char *) l.v + (size_t) s_abs * c.v_stream_stride;
+
+        if (n_kv_s <= 0) {
+            // no valid KV: the compressed state is rewound, the buffer slice of
+            // this stream is left as is (the FA op of the stream is skipped)
+            comp_rewind(c, dev, l.lidx, s_abs, 0, stream);
+            continue;
+        }
+
+        if (!comp_compress_new(c, dev, k_s, v_s, l.lidx, s_abs, n_kv_s, stream)) {
+            return false;
+        }
+
+        const int idx = l.lidx * c.n_stream + s_abs;
+        // the mat buffer holds the ubatch streams at slices 0..ns-1; the dense
+        // pool is indexed by the absolute stream
+        const size_t off_k = dense ? (size_t) s_abs * stride_k : (size_t) st * stride_k;
+        const size_t off_v = dense ? (size_t) s_abs * stride_v : (size_t) st * stride_v;
+        if (!mat_fill_tensor(c, dc, (char *) k_out + off_k,
+                             c.cs_k[idx], c.ram_k[idx], c.cblk_k, c.bpt_k, c.chunk_raw_k,
+                             n_kv_s, k_s, stream, dense)) {
+            return false;
+        }
+        if (!mat_fill_tensor(c, dc, (char *) v_out + off_v,
+                             c.cs_v[idx], c.ram_v[idx], c.cblk_v, c.bpt_v, c.chunk_raw_v,
+                             n_kv_s, v_s, stream, dense)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void kv_stream_manager::anchor_drain() {
+    for (size_t i = 0; i < anchor_events.size();) {
+        if (cudaEventQuery((cudaEvent_t) anchor_events[i].second) == cudaSuccess) {
+            float ms = 0;
+            cudaEventElapsedTime(&ms, (cudaEvent_t) anchor_events[i].first, (cudaEvent_t) anchor_events[i].second);
+            anchor_t_gpu += ms;
+            cudaEventDestroy((cudaEvent_t) anchor_events[i].first);
+            cudaEventDestroy((cudaEvent_t) anchor_events[i].second);
+            anchor_events.erase(anchor_events.begin() + i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void kv_stream_manager::anchor_print(int dev, const cache_entry & c, const layer_entry & l) {
+    int n_attn = 0, n_vram = 0, n_ram = 0;
+    for (const layer_entry & le : layers) {
+        if (le.cache_id != l.cache_id) {
+            continue;
+        }
+        ++n_attn;
+        for (int st2 = 0; st2 < c.ns; ++st2) {
+            const int idx = le.lidx * c.n_stream + c.s0 + st2;
+            // n_compressed is in tokens: the chunk count is n_compressed / cblk
+            for (int j = 0; j < c.cs_k[idx].n_compressed / c.cblk_k; ++j) { c.cs_k[idx].tier[j] == 0 ? ++n_vram : ++n_ram; }
+            for (int j = 0; j < c.cs_v[idx].n_compressed / c.cblk_v; ++j) { c.cs_v[idx].tier[j] == 0 ? ++n_vram : ++n_ram; }
+        }
+    }
+    fprintf(stderr, "[KVEX] anchor (last 32 fwd, dev %d): ctx=%d host=%.2fms gpu=%.2fms per layer (x%d layers) vram_chunks=%d ram_chunks=%d\n",
+            dev, c.n_kv[c.s0], anchor_t_host / 32.0, anchor_t_gpu / 32.0, n_attn, n_vram, n_ram);
+    anchor_t_host = 0;
+    anchor_t_gpu  = 0;
+}
+
+bool kv_stream_manager::fill_mat(int32_t handle, void * comp_stream) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    if (params.mat_streams <= 0) {
+        return false;
+    }
+
+    layer_entry & l = layers[handle];
+    cache_entry & c = caches[l.cache_id];
+    if (c.ns <= 0) {
+        return false;
+    }
+    if (c.ns > params.mat_streams) {
+        fprintf(stderr, "[KVEX] ubatch streams %d exceed the materialized buffer (%d): falling back to the streaming path\n",
+                c.ns, params.mat_streams);
+        return false;
+    }
+
+    // the backend sets the current device for this op; the buffer is per device
+    int dev;
+    KVEX_CUDA_CHECK(cudaGetDevice(&dev), false);
+
+    auto dc_it = c.comp_dev.find(dev);
+    if (dc_it == c.comp_dev.end()) {
+        if (!comp_dev_ensure(c, dev, comp_stream)) {
+            return false;
+        }
+        dc_it = c.comp_dev.find(dev);
+    }
+    device_comp & dc = dc_it->second;
+    if (!dc.mat_k) {
+        if (!mat_ensure(c, dc, dev, comp_stream)) {
+            return false;
+        }
+    }
+
+    return fill_core(c, dc, handle, dev, dc.mat_k, dc.mat_v, false, comp_stream);
+}
+
+// the native FA path fill: the k/v buffers are graph tensors owned by the
+// backend, the manager only needs its fill scratch of the current device
+bool kv_stream_manager::fill_mat_ptrs(int32_t handle, void * comp_stream, void * k_out, void * v_out) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    if (params.mat_streams <= 0 || !k_out || !v_out) {
+        return false;
+    }
+
+    layer_entry & l = layers[handle];
+    cache_entry & c = caches[l.cache_id];
+    if (c.ns <= 0) {
+        return false;
+    }
+    if (c.ns > params.mat_streams) {
+        fprintf(stderr, "[KVEX] ubatch streams %d exceed the materialized buffer (%d): falling back to the streaming path\n",
+                c.ns, params.mat_streams);
+        return false;
+    }
+
+    int dev;
+    KVEX_CUDA_CHECK(cudaGetDevice(&dev), false);
+
+    // log the device this layer lands on, per (layer, device)
+    if (!(l.seen_dev_mask & (1 << dev))) {
+        l.seen_dev_mask |= 1 << dev;
+        fprintf(stderr, "[KVEX] cache %d layer %d: first mat fill on device %d\n",
+                l.cache_id, l.lidx, dev);
+    }
+
+    auto dc_it = c.comp_dev.find(dev);
+    if (dc_it == c.comp_dev.end()) {
+        if (!comp_dev_ensure(c, dev, comp_stream)) {
+            return false;
+        }
+        dc_it = c.comp_dev.find(dev);
+    }
+    device_comp & dc = dc_it->second;
+    if (!dc.fill_ready) {
+        if (!fill_scratch_ensure(c, dc, dev, comp_stream)) {
+            return false;
+        }
+    }
+
+    // dev-only: same anchor as the custom path, timing the fill of the first
+    // attn layer (cache 0, lidx 0): the GPU time of the write of the new tokens
+    // and the fill into the materialized buffer (the native FA that follows is
+    // not timed here)
+    bool is_anchor = l.cache_id == 0 && l.lidx == 0;
+    if (is_anchor) {
+        anchor_drain();
+    }
+    cudaStream_t s = (cudaStream_t) comp_stream;
+    cudaEvent_t a_e0 = nullptr, a_e1 = nullptr;
+    std::chrono::steady_clock::time_point a_t0;
+    if (is_anchor) {
+        if (cudaEventCreate(&a_e0) != cudaSuccess || cudaEventCreate(&a_e1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            is_anchor = false;
+        } else {
+            cudaEventRecord(a_e0, s);
+            a_t0 = std::chrono::steady_clock::now();
+        }
+    }
+
+    // dense (gather-FA): the layer has its dense pool registered, the k/v out
+    // pointers are the pool bases (the graph passes the pool tensors)
+    const bool dense = l.k_gather_base && l.v_gather_base;
+    const bool ok = fill_core(c, dc, handle, dev, k_out, v_out, dense, comp_stream);
+
+    if (is_anchor) {
+        cudaEventRecord(a_e1, s);
+        const double t_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a_t0).count();
+        anchor_events.emplace_back((void *) a_e0, (void *) a_e1);
+        anchor_t_host += t_host_ms;
+        if (++anchor_count % 32 == 0) {
+            anchor_print(dev, c, l);
+        }
+    }
+
+    return ok;
+}
+
+bool kv_stream_manager::mat_layout(int32_t handle,
+                                   uint32_t * ctx_size, int * mat_streams,
+                                   int * n_head_kv, int * head_dim,
+                                   bool * k_q8, bool * v_q8) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size() || params.mat_streams <= 0) {
+        return false;
+    }
+    const layer_entry & l = layers[handle];
+    if ((size_t) l.cache_id >= caches.size()) {
+        return false;
+    }
+    const cache_entry & c = caches[l.cache_id];
+    if (ctx_size) {
+        *ctx_size = c.ctx_size;
+    }
+    if (mat_streams) {
+        *mat_streams = params.mat_streams;
+    }
+    if (n_head_kv) {
+        *n_head_kv = c.n_head_kv;
+    }
+    if (head_dim) {
+        *head_dim = c.head_dim;
+    }
+    if (k_q8) {
+        *k_q8 = c.k_q8;
+    }
+    if (v_q8) {
+        *v_q8 = c.v_q8;
+    }
+    return true;
+}
+
+void kv_stream_manager::set_mat_tensors(int32_t handle, const void * k_mat, const void * v_mat) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return;
+    }
+    layers[handle].k_mat = k_mat;
+    layers[handle].v_mat = v_mat;
+}
+
+bool kv_stream_manager::get_mat_tensors(int32_t handle, const void ** k_mat, const void ** v_mat) const {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    const layer_entry & l = layers[handle];
+    if (!l.k_mat || !l.v_mat) {
+        return false;
+    }
+    if (k_mat) {
+        *k_mat = l.k_mat;
+    }
+    if (v_mat) {
+        *v_mat = l.v_mat;
+    }
+    return true;
+}
+
+void kv_stream_manager::set_gather_pool(int32_t handle, const void * k_tensor, const void * k_base,
+                                        const void * v_tensor, const void * v_base,
+                                        uint32_t pool_ctx_k, uint32_t pool_ctx_v) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return;
+    }
+    layer_entry & l = layers[handle];
+    l.k_gather      = k_tensor;
+    l.v_gather      = v_tensor;
+    l.k_gather_base = k_base;
+    l.v_gather_base = v_base;
+    l.pool_ctx_k    = pool_ctx_k;
+    l.pool_ctx_v    = pool_ctx_v;
+}
+
+bool kv_stream_manager::get_gather_pool(int32_t handle, const void ** k_tensor, const void ** v_tensor,
+                                        const void ** k_base, const void ** v_base,
+                                        uint32_t * pool_ctx_k, uint32_t * pool_ctx_v) const {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    const layer_entry & l = layers[handle];
+    if (!l.k_gather_base || !l.v_gather_base) {
+        return false;
+    }
+    if (k_tensor) {
+        *k_tensor = l.k_gather;
+    }
+    if (v_tensor) {
+        *v_tensor = l.v_gather;
+    }
+    if (k_base) {
+        *k_base = l.k_gather_base;
+    }
+    if (v_base) {
+        *v_base = l.v_gather_base;
+    }
+    if (pool_ctx_k) {
+        *pool_ctx_k = l.pool_ctx_k;
+    }
+    if (pool_ctx_v) {
+        *pool_ctx_v = l.pool_ctx_v;
+    }
+    return true;
+}
+
+void kv_stream_manager::set_cache_obj(int32_t cache_id, void * cache_obj) {
+    if (!initialized || cache_id < 0 || (size_t) cache_id >= caches.size()) {
+        return;
+    }
+    caches[cache_id].cache_obj = cache_obj;
+}
+
+void * kv_stream_manager::cache_obj(int32_t handle) const {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return nullptr;
+    }
+    const int32_t cache_id = layers[handle].cache_id;
+    if (cache_id < 0 || (size_t) cache_id >= caches.size()) {
+        return nullptr;
+    }
+    return caches[cache_id].cache_obj;
+}
+
+bool kv_stream_manager::mat_ptr(int32_t handle, int dev, void ** k, void ** v,
+                                size_t * k_stream_bytes, size_t * v_stream_bytes,
+                                size_t * bpt_k, size_t * bpt_v) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size() || params.mat_streams <= 0) {
+        return false;
+    }
+    const layer_entry & l = layers[handle];
+    if ((size_t) l.cache_id >= caches.size()) {
+        return false;
+    }
+    const cache_entry & c = caches[l.cache_id];
+    auto dc_it = c.comp_dev.find(dev);
+    if (dc_it == c.comp_dev.end() || !dc_it->second.mat_k) {
+        return false;
+    }
+    *k = dc_it->second.mat_k;
+    *v = dc_it->second.mat_v;
+    if (k_stream_bytes) {
+        *k_stream_bytes = dc_it->second.mat_k_stream_bytes;
+    }
+    if (v_stream_bytes) {
+        *v_stream_bytes = dc_it->second.mat_v_stream_bytes;
+    }
+    if (bpt_k) {
+        *bpt_k = c.bpt_k;
+    }
+    if (bpt_v) {
+        *bpt_v = c.bpt_v;
+    }
+    return true;
+}
+
 bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
                              const float * q_dev, float * out_dev,
                              int n_q, int n_stream,
@@ -1056,6 +1860,14 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     if (n_stream != c.ns) {
         fprintf(stderr, "[KVEX] n_stream %d != ubatch n_stream %d\n", n_stream, c.ns);
         return false;
+    }
+
+    // dev-only: the first attn layer (cache 0, lidx 0) is the per-forward
+    // anchor: time this call on the host and on the GPU. the event pair is
+    // drained on the next anchor call, by which time it is complete
+    bool is_anchor = params.comp && l.cache_id == 0 && l.lidx == 0;
+    if (is_anchor) {
+        anchor_drain();
     }
 
     // the backend sets the current device for this op; stream to it
@@ -1106,6 +1918,18 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
     const device_staging & stg = it->second;
 
     cudaStream_t s = (cudaStream_t) comp_stream;
+
+    cudaEvent_t a_e0 = nullptr, a_e1 = nullptr;
+    std::chrono::steady_clock::time_point a_t0;
+    if (is_anchor) {
+        if (cudaEventCreate(&a_e0) != cudaSuccess || cudaEventCreate(&a_e1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            is_anchor = false;
+        } else {
+            cudaEventRecord(a_e0, s);
+            a_t0 = std::chrono::steady_clock::now();
+        }
+    }
 
     const int hd        = c.head_dim;
     const int n_head    = c.n_head;
@@ -1204,6 +2028,19 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
             }
 
             kvex_fa_launch_finalize(acc, lst, o_s, n_q, n_head, hd, s);
+
+            if (is_anchor && st == 0) {
+                // one anchor measurement per forward: the host wall time of
+                // this call (the API enqueue of all the blocks) and the GPU
+                // time of the attention (decompress + dequant + FA)
+                cudaEventRecord(a_e1, s);
+                const double t_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a_t0).count();
+                anchor_events.emplace_back((void *) a_e0, (void *) a_e1);
+                anchor_t_host += t_host_ms;
+                if (++anchor_count % 32 == 0) {
+                    anchor_print(dev, c, l);
+                }
+            }
         }
 
         KVEX_CUDA_CHECK(cudaFreeAsync(acc, s), false);

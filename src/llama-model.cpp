@@ -1981,6 +1981,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
+    // MTP models: the draft context runs the MTP block and the output layer, and its KV cache
+    // and Kvex buffers follow their device: put them on the device with the most free VRAM
+    const int n_mtp_first = n_layer_all - (int) hparams.n_layer_nextn;
+    if (hparams.n_layer_nextn > 0 && hparams.router_layer < 0 && n_mtp_first >= i_gpu_start) {
+        ggml_backend_dev_t mtp_dev = nullptr;
+        size_t mtp_dev_free = 0;
+        for (size_t i = 0; i < n_devices(); ++i) {
+            size_t free;
+            size_t total;
+            ggml_backend_dev_memory(devices.at(i).dev, &free, &total);
+            if (free > mtp_dev_free) {
+                mtp_dev_free = free;
+                mtp_dev = devices.at(i).dev;
+            }
+        }
+        if (mtp_dev != nullptr) {
+            for (int il = n_mtp_first; il < n_layer_all; ++il) {
+                pimpl->dev_layer[il] = { mtp_dev, &pimpl->gpu_buft_list.at(mtp_dev) };
+            }
+            pimpl->dev_output = { mtp_dev, &pimpl->gpu_buft_list.at(mtp_dev) };
+            LLAMA_LOG_INFO("%s: MTP block and output layer assigned to device %s (%zu MiB free)\n",
+                __func__, ggml_backend_dev_name(mtp_dev), mtp_dev_free/1024/1024);
+        }
+    }
+
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
     // create tensors for the weights
@@ -3249,7 +3274,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* kv_host_attn      */ cparams.kv_host_attn,
+                    /* kv_host_block_size*/ cparams.kv_host_block_size,
+                    /* kvex_comp_kv      */ cparams.kvex_comp_kv,
+                    /* kvex_comp_vram_mib*/ cparams.kvex_comp_vram_mib,
+                    /* kvex_mat_streams  */ cparams.kvex_mat_streams,
+                    /* kvex_mat_init     */ cparams.kvex_mat_init,
+                    /* kvex_gather_fa    */ cparams.kvex_gather_fa,
+                    /* kvex_n_ubatch     */ cparams.n_ubatch);
             } break;
         case LLM_ARCH_HY_V4:
             {
@@ -3522,7 +3555,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* kv_host_attn      */ cparams.kv_host_attn,
+                            /* kv_host_block_size*/ cparams.kv_host_block_size,
+                            /* kvex_comp_kv      */ cparams.kvex_comp_kv,
+                            /* kvex_comp_vram_mib*/ cparams.kvex_comp_vram_mib,
+                            /* kvex_mat_streams  */ cparams.kvex_mat_streams,
+                            /* kvex_mat_init     */ cparams.kvex_mat_init,
+                            /* kvex_gather_fa    */ cparams.kvex_gather_fa,
+                            /* kvex_n_ubatch     */ cparams.n_ubatch);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model              */ *this,
@@ -3546,6 +3587,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* kv_host_block_size */ cparams.kv_host_block_size,
                             /* kvex_comp_kv       */ cparams.kvex_comp_kv,
                             /* kvex_comp_vram_mib */ cparams.kvex_comp_vram_mib,
+                            /* kvex_mat_streams   */ cparams.kvex_mat_streams,
+                            /* kvex_mat_init      */ cparams.kvex_mat_init,
+                            /* kvex_gather_fa     */ cparams.kvex_gather_fa,
                             /* kvex_n_ubatch      */ cparams.n_ubatch);
                     }
                 } else {
@@ -3654,6 +3698,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 cparams.kv_host_block_size,
                                 cparams.kvex_comp_kv,
                                 cparams.kvex_comp_vram_mib,
+                                cparams.kvex_mat_streams,
+                                cparams.kvex_mat_init,
+                                cparams.kvex_gather_fa,
                                 cparams.n_ubatch);
                     }
                 }

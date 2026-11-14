@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -88,6 +89,9 @@ llama_kv_cache::llama_kv_cache(
                int32_t      kv_host_block_size,
                bool         kvex_comp_kv,
                double       kvex_comp_vram_mib,
+               int32_t      kvex_mat_streams,
+               int32_t      kvex_mat_init,
+               bool         kvex_gather_fa,
                uint32_t     kvex_n_ubatch) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
@@ -183,6 +187,10 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_WARN("%s: kvex_comp_kv requires kv_host_attn - ignoring\n", __func__);
         kvex_comp_kv = false;
     }
+    if (kvex_mat_streams > 0 && !kv_host_attn) {
+        LLAMA_LOG_WARN("%s: kvex_mat_streams requires kv_host_attn - ignoring\n", __func__);
+        kvex_mat_streams = 0;
+    }
     if (kv_host_attn) {
         // the streaming kernel requires a uniform head configuration of 128 or 256
         for (uint32_t il = 0; il < n_layer; il++) {
@@ -223,7 +231,7 @@ llama_kv_cache::llama_kv_cache(
         } else if (hparams.f_max_alibi_bias > 0.0f) {
             LLAMA_LOG_WARN("%s: kv_host_attn does not support alibi - disabling\n", __func__);
             kv_host_attn = false;
-        } else if (!kvex_kv_host_attn_init(kv_host_block_size > 0 ? kv_host_block_size : 1024, kvex_comp_kv, kvex_comp_vram_mib)) {
+        } else if (!kvex_kv_host_attn_init(kv_host_block_size > 0 ? kv_host_block_size : 1024, kvex_comp_kv, kvex_comp_vram_mib, kvex_mat_streams)) {
             LLAMA_LOG_ERROR("%s: failed to initialize the Kvex stream manager - disabling kv_host_attn\n", __func__);
             kv_host_attn = false;
         } else {
@@ -238,10 +246,10 @@ llama_kv_cache::llama_kv_cache(
                 type_v = GGML_TYPE_F16;
             }
 
-            // Kvex ring: with compressed KV the full context lives in the
-            // compressed pools, so the k/v tensors shrink to a device ring
+            // Kvex ring: with the KV pool (compressed or raw) the full context
+            // lives in the pools, so the k/v tensors shrink to a device ring
             // sized for one ubatch plus the uncompressed queue (one chunk)
-            if (kvex_comp_kv) {
+            if (kvex_comp_kv || kvex_mat_streams > 0) {
                 if (!kvex_kv_host_attn_ring_supported()) {
                     LLAMA_LOG_WARN("%s: the stream manager does not support the KV ring - keeping the full host store\n", __func__);
                 } else if (kvex_n_ubatch == 0) {
@@ -421,10 +429,178 @@ llama_kv_cache::llama_kv_cache(
                     kvex_kv_host_attn_register_layer(layer.k->data, layer.v->data, kvex_cache_id);
                 }
             }
+            // the graph resolves this cache from a layer handle; keep the object
+            // for the materialized buffer grow (mctx is not usable there: for a
+            // hybrid memory it is the hybrid context, not this cache)
+            kvex_kv_host_attn_set_cache_obj(kvex_cache_id, this);
             LLAMA_LOG_INFO("%s: Kvex host-KV cache registered (id %d, %zu layers, block %d, K %s / V %s, store %s %u tokens)\n",
                     __func__, kvex_cache_id, layers.size(), kv_host_block_size > 0 ? kv_host_block_size : 1024,
                     ggml_type_name(type_k), ggml_type_name(type_v),
                     kvex_ring_size > 0 ? "ring" : "host", kvex_ring_size > 0 ? kvex_ring_size : kv_size);
+
+            // Kvex Module B: materialized KV buffers of the native FA path.
+            // one pair per (cache, device), shared across the layers: the fill op
+            // of each layer writes the whole context of the ubatch streams into
+            // it (decompressed when compressed, raw copy otherwise), the standard
+            // flash attention reads it, and the fill of the next layer overwrites
+            // it after the attention of this one
+            if (kvex_mat_streams > 0) {
+                std::map<ggml_backend_dev_t, std::vector<uint32_t>> dev_layers;
+                for (auto & layer : layers) {
+                    if (layer.k && layer.v) {
+                        dev_layers[model.dev_layer((int) layer.il)].push_back(layer.il);
+                    }
+                }
+                const size_t elems = (size_t) kvex_n_head_kv * (size_t) kvex_head_dim;
+                const size_t bpt_k = type_k == GGML_TYPE_Q8_0 ? elems / 32 * 34 : elems * 2;
+                const size_t bpt_v = type_v == GGML_TYPE_Q8_0 ? elems / 32 * 34 : elems * 2;
+
+                // Kvex Module B: gather-FA dense raw pool. one per layer (the
+                // layers of the cache span the devices), layout [head_dim,
+                // n_head_kv, pool_ctx, n_stream] store type: the complete chunks
+                // land at their fixed offsets at the append time, the fill
+                // writes only the partial tail, and the native flash attention
+                // reads the pool directly. VRAM-only: allocated up front at the
+                // full ctx, no RAM tier, no grow. on any alloc failure the pools
+                // are released and the materialized buffer path below is used
+                if (kvex_gather_fa && kvex_comp_kv) {
+                    LLAMA_LOG_WARN("%s: kvex_gather_fa requires the raw pool (no compression) - ignoring\n", __func__);
+                    kvex_gather_fa = false;
+                }
+                if (kvex_gather_fa) {
+                    // the pool token capacity is a multiple of the chunk size
+                    // (mirror the manager's chunk selection: the largest divisor
+                    // of the block size that keeps one chunk at or below 64 KiB)
+                    const int block = kv_host_block_size > 0 ? kv_host_block_size : 1024;
+                    auto pool_cblk = [&](size_t bpt) {
+                        const int limit = (int) (65536 / bpt);
+                        for (int d = block; d >= 1; --d) {
+                            if (block % d == 0 && d <= limit) {
+                                return d;
+                            }
+                        }
+                        return 1;
+                    };
+                    const uint32_t cblk_k = (uint32_t) pool_cblk(bpt_k);
+                    const uint32_t cblk_v = (uint32_t) pool_cblk(bpt_v);
+                    const uint32_t pool_ctx_k = (uint32_t) ((kv_size + cblk_k - 1) / cblk_k) * cblk_k;
+                    const uint32_t pool_ctx_v = (uint32_t) ((kv_size + cblk_v - 1) / cblk_v) * cblk_v;
+
+                    bool all_ok = true;
+                    for (auto & [dev, ils] : dev_layers) {
+                        const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+                        for (uint32_t il : ils) {
+                            ggml_init_params p = {
+                                /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                                /*.mem_buffer =*/ NULL,
+                                /*.no_alloc   =*/ true,
+                            };
+                            auto ctx = ggml_init(p);
+                            ggml_backend_buffer_ptr buf_k(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * (size_t) pool_ctx_k * bpt_k));
+                            ggml_backend_buffer_ptr buf_v(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * (size_t) pool_ctx_v * bpt_v));
+                            if (!ctx || !buf_k || !buf_v) {
+                                all_ok = false;
+                                continue;
+                            }
+                            // the contiguous layout of the 4D tensor is the token-major store layout:
+                            // per stream, per token, all the (head, dim) values
+                            const int64_t ne_gk[4] = { (int64_t) kvex_head_dim, (int64_t) kvex_n_head_kv, (int64_t) pool_ctx_k, (int64_t) n_stream };
+                            const int64_t ne_gv[4] = { (int64_t) kvex_head_dim, (int64_t) kvex_n_head_kv, (int64_t) pool_ctx_v, (int64_t) n_stream };
+                            ggml_tensor * k_g = ggml_new_tensor(ctx, type_k, 4, ne_gk);
+                            ggml_tensor * v_g = ggml_new_tensor(ctx, type_v, 4, ne_gv);
+                            k_g->buffer = buf_k.get();
+                            k_g->data   = ggml_backend_buffer_get_base(buf_k.get());
+                            v_g->buffer = buf_v.get();
+                            v_g->data   = ggml_backend_buffer_get_base(buf_v.get());
+                            kvex_gather_layer g;
+                            g.ctx = ggml_context_ptr(ctx);
+                            g.buf_k = std::move(buf_k);
+                            g.buf_v = std::move(buf_v);
+                            g.k = k_g;
+                            g.v = v_g;
+                            g.il = il;
+                            g.pool_ctx_k = pool_ctx_k;
+                            g.pool_ctx_v = pool_ctx_v;
+                            kvex_gather.push_back(std::move(g));
+                        }
+                    }
+                    if (!all_ok) {
+                        LLAMA_LOG_ERROR("%s: failed to allocate the Kvex dense raw pool (gather-FA) - falling back to the materialized buffer path\n", __func__);
+                        kvex_gather.clear();
+                    } else {
+                        size_t total_k = 0, total_v = 0;
+                        for (auto & g : kvex_gather) {
+                            const kv_layer * layer = nullptr;
+                            for (const auto & l : layers) {
+                                if (l.k && l.v && l.il == g.il) {
+                                    layer = &l;
+                                    break;
+                                }
+                            }
+                            if (!layer) {
+                                continue;
+                            }
+                            kvex_kv_host_attn_set_gather_pool(
+                                    kvex_kv_host_attn_handle(layer->k->data),
+                                    g.k, g.k->data, g.v, g.v->data, g.pool_ctx_k, g.pool_ctx_v);
+                            total_k += (size_t) n_stream * (size_t) g.pool_ctx_k * bpt_k;
+                            total_v += (size_t) n_stream * (size_t) g.pool_ctx_v * bpt_v;
+                        }
+                        fprintf(stderr, "[KVEX] %s: dense raw pool for gather-FA: %.2f GiB total (%zu layers, %u streams x %u pool tokens x %zu B K / %zu B V, %s K / %s V)\n",
+                                __func__, (float) (total_k + total_v) / (1024.0f * 1024.0f * 1024.0f),
+                                kvex_gather.size(), (unsigned) n_stream, (unsigned) pool_ctx_k, bpt_k, bpt_v,
+                                ggml_type_name(type_k), ggml_type_name(type_v));
+                    }
+                }
+
+                if (kvex_gather.empty()) {
+                // the buffer can start smaller than the full ctx and grow on demand
+                // (see llama_kv_cache::kvex_mat_grow)
+                const uint32_t mat_ctx = kvex_mat_init > 0 ? std::min((uint32_t) kvex_mat_init, kv_size) : kv_size;
+                for (auto & [dev, ils] : dev_layers) {
+                    const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+                    ggml_init_params p = {
+                        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ NULL,
+                        /*.no_alloc   =*/ true,
+                    };
+                    auto ctx = ggml_init(p);
+                    ggml_backend_buffer_ptr buf_k(ggml_backend_buft_alloc_buffer(buft, (size_t) kvex_mat_streams * (size_t) mat_ctx * bpt_k));
+                    ggml_backend_buffer_ptr buf_v(ggml_backend_buft_alloc_buffer(buft, (size_t) kvex_mat_streams * (size_t) mat_ctx * bpt_v));
+                    if (!ctx || !buf_k || !buf_v) {
+                        LLAMA_LOG_ERROR("%s: failed to allocate the Kvex materialized KV buffer (%d streams x %u ctx) - the native FA path stays disabled\n",
+                                __func__, kvex_mat_streams, mat_ctx);
+                        continue;
+                    }
+                    // the contiguous layout of the 4D tensor is the token-major store layout:
+                    // per stream, per token, all the (head, dim) values
+                    const int64_t ne_mat[4] = { (int64_t) kvex_head_dim, (int64_t) kvex_n_head_kv, (int64_t) mat_ctx, (int64_t) kvex_mat_streams };
+                    ggml_tensor * k_mat = ggml_new_tensor(ctx, type_k, 4, ne_mat);
+                    ggml_tensor * v_mat = ggml_new_tensor(ctx, type_v, 4, ne_mat);
+                    const size_t size_k = ggml_backend_buffer_get_size(buf_k.get());
+                    const size_t size_v = ggml_backend_buffer_get_size(buf_v.get());
+                    k_mat->buffer = buf_k.get();
+                    k_mat->data   = ggml_backend_buffer_get_base(buf_k.get());
+                    v_mat->buffer = buf_v.get();
+                    v_mat->data   = ggml_backend_buffer_get_base(buf_v.get());
+                    kvex_mat[dev].ctx   = ggml_context_ptr(ctx);
+                    kvex_mat[dev].buf_k = std::move(buf_k);
+                    kvex_mat[dev].buf_v = std::move(buf_v);
+                    kvex_mat[dev].k_mat = k_mat;
+                    kvex_mat[dev].v_mat = v_mat;
+                    for (auto & layer : layers) {
+                        if (layer.k && layer.v && model.dev_layer((int) layer.il) == dev) {
+                            kvex_kv_host_attn_set_mat_tensors(kvex_kv_host_attn_handle(layer.k->data), k_mat, v_mat);
+                        }
+                    }
+                    fprintf(stderr, "[KVEX] %s: materialized KV buffer %8.2f MiB + %8.2f MiB (%d streams x %u ctx %s, %s K / %s V, %zu layers)\n",
+                            ggml_backend_dev_name(dev),
+                            (float) size_k / (1024.0f * 1024.0f),
+                            (float) size_v / (1024.0f * 1024.0f),
+                            kvex_mat_streams, mat_ctx, mat_ctx < kv_size ? "(grows on demand)" : "", ggml_type_name(type_k), ggml_type_name(type_v), ils.size());
+                }
+                }
+            }
         }
     }
 #endif
@@ -523,6 +699,68 @@ llama_kv_cache::llama_kv_cache(
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+}
+
+uint32_t llama_kv_cache::kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed, ggml_backend_sched_t sched) {
+    if (kvex_mat_grow_failed) {
+        return 0;
+    }
+    auto it = kvex_mat.find(dev);
+    if (it == kvex_mat.end() || !it->second.k_mat || !it->second.v_mat) {
+        return 0;
+    }
+    kvex_mat_dev & m = it->second;
+    const uint32_t cur = (uint32_t) m.k_mat->ne[2];
+    if (n_needed <= cur) {
+        return cur;
+    }
+
+    // the buffer is scratch: the fill op rewrites it for every ubatch, so the
+    // grow needs no data migration. grow by 2x, capped at the full ctx
+    const uint32_t kv_max = get_size();
+    uint32_t new_size = std::max(2 * cur, n_needed);
+    if (new_size > kv_max) {
+        new_size = kv_max;
+    }
+
+    // the in-flight compute of the previous ubatch may still read the old
+    // buffer (graph_compute is async): synchronize before releasing it
+    if (sched) {
+        ggml_backend_sched_synchronize(sched);
+    }
+
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(m.buf_k.get());
+    const size_t n_stream = (size_t) m.k_mat->ne[3];
+    const size_t bpt_k = (size_t) m.k_mat->nb[2];
+    const size_t bpt_v = (size_t) m.v_mat->nb[2];
+
+    ggml_backend_buffer_ptr buf_k_new(ggml_backend_buft_alloc_buffer(buft, n_stream * (size_t) new_size * bpt_k));
+    ggml_backend_buffer_ptr buf_v_new(ggml_backend_buft_alloc_buffer(buft, n_stream * (size_t) new_size * bpt_v));
+    if (!buf_k_new || !buf_v_new) {
+        kvex_mat_grow_failed = true;
+        LLAMA_LOG_ERROR("%s: failed to grow the Kvex materialized KV buffer to %u tokens - staying on the streaming path\n", __func__, new_size);
+        return 0;
+    }
+
+    // re-point the tensors in place: the views of the current graph build are
+    // created after this, so they pick up the new capacity
+    m.k_mat->ne[2]  = new_size;
+    m.k_mat->nb[3]  = (size_t) new_size * m.k_mat->nb[2];
+    m.k_mat->buffer = buf_k_new.get();
+    m.k_mat->data   = ggml_backend_buffer_get_base(buf_k_new.get());
+    m.v_mat->ne[2]  = new_size;
+    m.v_mat->nb[3]  = (size_t) new_size * m.v_mat->nb[2];
+    m.v_mat->buffer = buf_v_new.get();
+    m.v_mat->data   = ggml_backend_buffer_get_base(buf_v_new.get());
+
+    fprintf(stderr, "[KVEX] %s: materialized KV buffer grew %u -> %u tokens (%8.2f MiB + %8.2f MiB, %zu streams)\n",
+            ggml_backend_dev_name(dev), cur, new_size,
+            (float) (n_stream * (size_t) new_size * bpt_k) / (1024.0f * 1024.0f),
+            (float) (n_stream * (size_t) new_size * bpt_v) / (1024.0f * 1024.0f),
+            n_stream);
+    m.buf_k = std::move(buf_k_new);
+    m.buf_v = std::move(buf_v_new);
+    return new_size;
 }
 
 void llama_kv_cache::init_rotation(const char * name_tag) {

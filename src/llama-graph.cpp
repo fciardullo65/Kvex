@@ -23,6 +23,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -3033,8 +3034,150 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             static bool kvex_host_attn_logged = false;
             if (!kvex_host_attn_logged) {
                 kvex_host_attn_logged = true;
-                LLAMA_LOG_INFO("%s: Kvex Module B: host-resident KV streaming attention is active\n", __func__);
+                fprintf(stderr, "[KVEX] host-resident KV streaming attention is active\n");
             }
+
+            // the gather-FA path: the dense raw pool of the layer is the store
+            // itself - the complete chunks land at their fixed offsets at the
+            // append time, the fill op writes only the partial tail, and the
+            // standard flash attention reads the pool directly. raw pool mode
+            // only (no compression), the pool is allocated by the cache at init
+            bool kvex_gather_ok = false;
+            ggml_tensor * k_g = nullptr;
+            ggml_tensor * v_g = nullptr;
+            if (cparams.kvex_gather_fa && !cparams.kvex_comp_kv && kq_mask != nullptr &&
+                cparams.kvex_mat_streams > 0 && n_stream <= cparams.kvex_mat_streams) {
+                const void * k_pool = nullptr;
+                const void * v_pool = nullptr;
+                if (kvex_kv_host_attn_gather_pool(handle, &k_pool, &v_pool, nullptr, nullptr, nullptr, nullptr)) {
+                    k_g = (ggml_tensor *) k_pool;
+                    v_g = (ggml_tensor *) v_pool;
+                    kvex_gather_ok = k_g && v_g;
+                }
+            }
+            if (kvex_gather_ok) {
+                static bool kvex_gather_path_logged = false;
+                if (!kvex_gather_path_logged) {
+                    kvex_gather_path_logged = true;
+                    fprintf(stderr, "[KVEX] gather-FA path active: native flash attention over the dense raw pool (fill writes the tail only, %d streams, pool %u ctx)\n",
+                            (int) n_stream, (unsigned) k_g->ne[2]);
+                }
+
+                ggml_tensor * fill = ggml_kv_host_attn_fill(ctx0, q, handle, k_g, v_g);
+                kvex_pin_attn_backend(sched, fill, q);
+                ggml_build_forward_expand(gf, fill);
+
+                // the pool is the store layout per stream ([head_dim, n_head_kv,
+                // pool_ctx, streams] base): swap dim 1 and 2 to get the flash
+                // attention layout [head_dim, n_kv, n_head_kv, streams]; n_kv
+                // comes from the mask and fits the pool (the pool holds the full
+                // ctx). the pool slices are indexed by the absolute stream, the
+                // graph K covers the ubatch range s0..s0+ns-1: the cache view
+                // data is offset by s0 stream strides from the store base
+                const int64_t n_kv = kq_mask->ne[0];
+                GGML_ASSERT(n_kv <= k_g->ne[2] && n_kv <= v_g->ne[2]);
+                // walk to the store base: get_k returns a view, its view_src has no further view_src
+                const ggml_tensor * k_base = k;
+                while (k_base->view_src) {
+                    k_base = k_base->view_src;
+                }
+                const int64_t s0 = (int64_t) ((const char *) k->data - (const char *) k_base->data) / k_base->nb[3];
+                const size_t stream_off = (size_t) s0 * (size_t) k_g->nb[3];
+                ggml_tensor * k_fa = ggml_view_4d(ctx0, k_g, k_g->ne[0], n_kv, k_g->ne[1], n_stream,
+                                                   k_g->nb[2], k_g->nb[1], k_g->nb[3], stream_off);
+                ggml_tensor * v_fa = ggml_view_4d(ctx0, v_g, v_g->ne[0], n_kv, v_g->ne[1], n_stream,
+                                                   v_g->nb[2], v_g->nb[1], v_g->nb[3], stream_off);
+
+                cur = ggml_flash_attn_ext(ctx0, q, k_fa, v_fa, kq_mask, kq_scale, 0.0f, 0.0f);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+                ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+                ggml_prec_set_acc(cur, GGML_PREC_F32);
+                kvex_pin_attn_backend(sched, cur, q);
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+                ggml_build_forward_expand(gf, cur);
+                return cur;
+            }
+
+            // the materialized path: the fill op writes the whole context of the
+            // ubatch streams into the shared k/v buffers of this (cache, device),
+            // decompressed when compressed, raw copy otherwise, and the standard
+            // flash attention reads them. the graph order keeps each fill ahead
+            // of the attention of the same layer; the fill of the next layer
+            // overwrites the buffers after the attention of this one
+            bool kvex_mat_ok = cparams.kvex_mat_streams > 0 && kq_mask != nullptr &&
+                n_stream <= cparams.kvex_mat_streams;
+            ggml_tensor * k_b = nullptr;
+            ggml_tensor * v_b = nullptr;
+            if (kvex_mat_ok) {
+                const void * k_mat = nullptr;
+                const void * v_mat = nullptr;
+                if (!kvex_kv_host_attn_mat_tensors(handle, &k_mat, &v_mat)) {
+                    kvex_mat_ok = false;
+                } else {
+                    k_b = (ggml_tensor *) k_mat;
+                    v_b = (ggml_tensor *) v_mat;
+
+                    // the cache that owns the buffer: registered by the cache
+                    // itself at init (mctx is not usable here: for a hybrid
+                    // memory it is the hybrid context, not this cache)
+                    auto * kv = static_cast<llama_kv_cache *>(kvex_kv_host_attn_cache_obj(handle));
+
+                    // the buffer is scratch: if the ubatch KV count exceeds the current
+                    // capacity, grow it before the views are created below (no data
+                    // migration: the fill op rewrites it every ubatch)
+                    const uint32_t n_needed = (uint32_t) kq_mask->ne[0];
+                    if (!kv || kv->kvex_mat_path_disabled() ||
+                        (n_needed > (uint32_t) k_b->ne[2] &&
+                         kv->kvex_mat_grow(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k_b->buffer)), n_needed, sched) < n_needed)) {
+                        kvex_mat_ok = false;
+                    }
+                }
+            }
+            if (kvex_mat_ok) {
+                static bool kvex_mat_path_logged = false;
+                if (!kvex_mat_path_logged) {
+                    kvex_mat_path_logged = true;
+                    fprintf(stderr, "[KVEX] mat path active: native flash attention over the materialized KV buffer (%d streams, %u ctx)\n",
+                            (int) n_stream, (unsigned) k_b->ne[2]);
+                }
+
+                ggml_tensor * fill = ggml_kv_host_attn_fill(ctx0, q, handle, k_b, v_b);
+                kvex_pin_attn_backend(sched, fill, q);
+                ggml_build_forward_expand(gf, fill);
+
+                // the buffer is the store layout per stream ([head_dim, n_head_kv, ctx,
+                // streams] base): swap dim 1 and 2 to get the flash attention layout
+                // [head_dim, n_kv, n_head_kv, streams]; n_kv comes from the mask and
+                // covers the full context of the ubatch (padded to 256)
+                const int64_t n_kv = kq_mask->ne[0];
+                ggml_tensor * k_fa = ggml_view_4d(ctx0, k_b, k_b->ne[0], n_kv, k_b->ne[1], n_stream,
+                                                   k_b->nb[2], k_b->nb[1], k_b->nb[3], 0);
+                ggml_tensor * v_fa = ggml_view_4d(ctx0, v_b, v_b->ne[0], n_kv, v_b->ne[1], n_stream,
+                                                   v_b->nb[2], v_b->nb[1], v_b->nb[3], 0);
+
+                cur = ggml_flash_attn_ext(ctx0, q, k_fa, v_fa, kq_mask, kq_scale, 0.0f, 0.0f);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+                ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+                ggml_prec_set_acc(cur, GGML_PREC_F32);
+                kvex_pin_attn_backend(sched, cur, q);
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+                ggml_build_forward_expand(gf, cur);
+                return cur;
+            }
+
+            if (!kvex_mat_ok && !cparams.kvex_comp_kv && kvex_kv_host_attn_is_ring(handle)) {
+                // the ring store holds only the recent tokens: the raw pool mode
+                // has no streaming fallback for it (the custom path reads the full
+                // host store), so fail loudly
+                GGML_ABORT("kv_host_attn raw pool: the materialized path is required for the ring store");
+            }
+
+            static bool kvex_custom_path_logged = false;
+            if (!kvex_custom_path_logged) {
+                kvex_custom_path_logged = true;
+                fprintf(stderr, "[KVEX] custom streaming attention path (no materialized KV buffer)\n");
+            }
+
             cur = ggml_kv_host_attn(ctx0, q, handle, kq_scale);
             kvex_pin_attn_backend(sched, cur, q);
             cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);

@@ -17,11 +17,12 @@ kvex::kv_stream_manager & manager() {
 
 extern "C" {
 
-bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib) {
+bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib, int mat_streams) {
     kvex::kv_host_params p;
     p.block_size      = block_size;
     p.comp            = comp;
     p.comp_vram_mib   = comp_vram_mib;
+    p.mat_streams     = mat_streams;
     return manager().init(p);
 }
 
@@ -62,6 +63,57 @@ bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,
         const float * q_dev, float * out_dev, int n_q, int n_stream,
         int64_t q_nb1, int64_t q_nb2, int64_t q_nb3, float scale) {
     return manager().attn(handle, comp_stream, q_dev, out_dev, n_q, n_stream, q_nb1, q_nb2, q_nb3, scale);
+}
+
+bool kvex_kv_host_attn_fill(int32_t handle, void * comp_stream) {
+    return manager().fill_mat(handle, comp_stream);
+}
+
+bool kvex_kv_host_attn_mat_ptr(int32_t handle, int dev, void ** k, void ** v,
+        size_t * k_stream_bytes, size_t * v_stream_bytes,
+        size_t * bpt_k, size_t * bpt_v) {
+    return manager().mat_ptr(handle, dev, k, v, k_stream_bytes, v_stream_bytes, bpt_k, bpt_v);
+}
+
+bool kvex_kv_host_attn_fill_ptrs(int32_t handle, void * comp_stream, void * k_out, void * v_out) {
+    return manager().fill_mat_ptrs(handle, comp_stream, k_out, v_out);
+}
+
+bool kvex_kv_host_attn_mat_layout(int32_t handle,
+        uint32_t * ctx_size, int * mat_streams,
+        int * n_head_kv, int * head_dim,
+        bool * k_q8, bool * v_q8) {
+    return manager().mat_layout(handle, ctx_size, mat_streams, n_head_kv, head_dim, k_q8, v_q8);
+}
+
+void kvex_kv_host_attn_set_mat_tensors(int32_t handle, const void * k_mat, const void * v_mat) {
+    manager().set_mat_tensors(handle, k_mat, v_mat);
+}
+
+bool kvex_kv_host_attn_mat_tensors(int32_t handle, const void ** k_mat, const void ** v_mat) {
+    return manager().get_mat_tensors(handle, k_mat, v_mat);
+}
+
+void kvex_kv_host_attn_set_gather_pool(int32_t handle,
+        const void * k_tensor, const void * k_base,
+        const void * v_tensor, const void * v_base,
+        uint32_t pool_ctx_k, uint32_t pool_ctx_v) {
+    manager().set_gather_pool(handle, k_tensor, k_base, v_tensor, v_base, pool_ctx_k, pool_ctx_v);
+}
+
+bool kvex_kv_host_attn_gather_pool(int32_t handle,
+        const void ** k_tensor, const void ** v_tensor,
+        const void ** k_base, const void ** v_base,
+        uint32_t * pool_ctx_k, uint32_t * pool_ctx_v) {
+    return manager().get_gather_pool(handle, k_tensor, v_tensor, k_base, v_base, pool_ctx_k, pool_ctx_v);
+}
+
+void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj) {
+    manager().set_cache_obj(cache_id, cache_obj);
+}
+
+void * kvex_kv_host_attn_cache_obj(int32_t handle) {
+    return manager().cache_obj(handle);
 }
 
 } // extern "C"

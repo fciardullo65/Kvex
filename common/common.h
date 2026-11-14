@@ -349,6 +349,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_set = false; // -ctkd set explicitly, otherwise inherit the target's type
+    bool cache_type_v_set = false; // -ctvd set explicitly, otherwise inherit the target's type
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -604,6 +606,10 @@ struct common_params {
     bool    kv_host_attn       = false; // enable host-resident KV streaming attention
     bool    kvex_comp_kv       = false; // LZ4-compress the host KV cache in VRAM (requires kv_host_attn)
     double kvex_comp_vram_mib    = 0.0; // VRAM budget per cache in MiB for the compressed arena (0 = worst case, negative = auto)
+    int32_t kvex_mat_streams    = 0;   // streams of the materialized KV buffer for the native FA path (requires kvex_comp_kv, 0 = off)
+    int32_t kvex_mat_init       = 0;   // initial token count of the materialized KV buffer (0 = full ctx, the buffer grows on demand)
+    bool    kvex_gather_fa      = false; // native FA over the dense raw pool (requires kvex_mat_streams, no compression)
+    bool    kvex_balance_vram   = false; // balance the layer split across devices so that the final free VRAM is equalized (Kvex-aware: weights + KV pools + MTP draft)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

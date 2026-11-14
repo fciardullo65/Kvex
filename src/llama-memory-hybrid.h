@@ -45,6 +45,9 @@ public:
                   int32_t   kv_host_block_size = 0,
                      bool   kvex_comp_kv = false,
                   double    kvex_comp_vram_mib = 0,
+                 int32_t    kvex_mat_streams = 0,
+                 int32_t    kvex_mat_init = 0,
+                 bool       kvex_gather_fa = false,
                  uint32_t   kvex_n_ubatch = 0);
 
     ~llama_memory_hybrid() = default;

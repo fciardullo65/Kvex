@@ -1708,6 +1708,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KVEX_COMP_VRAM"));
     add_opt(common_arg(
+        {"--kvex-mat-streams"}, "N",
+        string_format("streams of the materialized KV buffer (Kvex, requires --kv-host-attn and --kvex-comp-kv): the whole context of each stream is decompressed into one VRAM buffer per cache and device, and the standard flash attention runs on it instead of the streaming kernel, default: %d)", params.kvex_mat_streams),
+        [](common_params & params, int value) {
+            params.kvex_mat_streams = value;
+        }
+    ).set_env("LLAMA_ARG_KVEX_MAT_STREAMS"));
+    add_opt(common_arg(
+        {"--kvex-mat-init"}, "N",
+        string_format("initial token count of the materialized KV buffer (Kvex, requires --kvex-mat-streams): the buffer starts at this size and grows by 2x as the context grows, 0 = allocate the full ctx up front, default: %d)", params.kvex_mat_init),
+        [](common_params & params, int value) {
+            params.kvex_mat_init = value;
+        }
+    ).set_env("LLAMA_ARG_KVEX_MAT_INIT"));
+    add_opt(common_arg(
+        {"--kvex-gather-fa"},
+        string_format("Kvex: native flash attention over the dense raw pool (requires --kv-host-attn and --kvex-mat-streams, no compression): the raw pool is contiguous, the chunks land at fixed offsets at the append time, the fill writes only the partial tail and the flash attention reads the pool directly. the pool is VRAM-only (no RAM tier) and is allocated up front at the full context size, default: %d", params.kvex_gather_fa),
+        [](common_params & params) {
+            params.kvex_gather_fa = true;
+        }
+    ).set_env("LLAMA_ARG_KVEX_GATHER_FA"));
+    add_opt(common_arg(
+        {"--kvex-balance-vram"},
+        string_format("Kvex: balance the layer split across the devices so that each device is left with roughly the same amount of free VRAM after the model weights, the KV pools (full ctx) and the MTP draft are allocated. only takes over the default split (no --tensor-split, no --fit), default: %d", params.kvex_balance_vram),
+        [](common_params & params) {
+            params.kvex_balance_vram = true;
+        }
+    ).set_env("LLAMA_ARG_KVEX_BALANCE_VRAM"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
@@ -4121,12 +4149,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K for the draft model\n"
             "allowed values: %s\n"
-            "(default: %s)",
-            get_all_kv_cache_types().c_str(),
-            ggml_type_name(params.speculative.draft.cache_type_k)
+            "(default: inherit from -ctk)",
+            get_all_kv_cache_types().c_str()
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_k_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -4134,12 +4162,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for V for the draft model\n"
             "allowed values: %s\n"
-            "(default: %s)",
-            get_all_kv_cache_types().c_str(),
-            ggml_type_name(params.speculative.draft.cache_type_v)
+            "(default: inherit from -ctv)",
+            get_all_kv_cache_types().c_str()
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_v_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(

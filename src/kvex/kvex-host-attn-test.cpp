@@ -128,7 +128,9 @@ int main(int argc, char ** argv) {
     float  tol       = 1e-2f;
     bool   q8        = false;
     bool   comp      = false;
+    bool   raw       = false;
     double comp_vram = 0.0;
+    const int mat_streams = 2; // materialized buffer stream count (fill cases)
 
     for (int i = 1; i < argc; ++i) {
         if      (!strcmp(argv[i], "-d")    && i + 1 < argc) { device     = atoi(argv[++i]); }
@@ -139,7 +141,13 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "-tol")  && i + 1 < argc) { tol        = (float) atof(argv[++i]); }
         else if (!strcmp(argv[i], "--q8"))    { q8        = true; }
         else if (!strcmp(argv[i], "--comp"))  { comp      = true; }
+        else if (!strcmp(argv[i], "--raw"))   { raw       = true; }
         else if (!strcmp(argv[i], "--comp-vram") && i + 1 < argc) { comp_vram = std::string(argv[++i]) == "auto" ? -1.0 : atof(argv[i]); }
+    }
+
+    if (comp && raw) {
+        fprintf(stderr, "TEST FAIL: --comp and --raw are exclusive\n");
+        return 1;
     }
 
     if (head_dim != 128 && head_dim != 256) {
@@ -148,7 +156,7 @@ int main(int argc, char ** argv) {
     }
     const float scale = 1.0f / sqrtf((float) head_dim);
 
-    if (!kvex_kv_host_attn_init(block_size, comp, comp_vram)) {
+    if (!kvex_kv_host_attn_init(block_size, comp, comp_vram, (comp || raw) ? mat_streams : 0)) {
         fprintf(stderr, "TEST FAIL: manager init failed\n");
         return 1;
     }
@@ -294,6 +302,631 @@ int main(int argc, char ** argv) {
     run_case("sd n_kv=4100",       1, 0, 1, { 4096 + 4 },    4, device, q8);
     run_case("multistream",        2, 0, 2, { 4097, 2048 },  1, device, q8);
     run_case("multislot s0=2",     4, 2, 2, { 4097, 2048 },  1, device, q8);
+
+    // materialized fill: the chunks + the partial tail of the ubatch streams
+    // are written into the contiguous buffer (decompressed when compressed,
+    // raw copy in raw pool mode); the buffer bytes must equal the store bytes
+    // (the buffer holds the raw store type). only with the KV pool (comp or
+    // raw). the phases grow n_kv so the chunks are written incrementally, as
+    // in the real forwards
+    if (comp || raw) {
+        auto run_fill_case = [&](const char * name, int n_stream_cache, int s0, int ns,
+                                 const std::vector<std::vector<int>> & phases, int dev, bool q8) {
+            int n_kv_max = 0;
+            for (const auto & ph : phases) {
+                for (int n : ph) {
+                    n_kv_max = std::max(n_kv_max, n);
+                }
+            }
+            const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
+            const size_t  kv_elems  = (size_t) n_stream_cache * kv_stride;
+
+            void * K = nullptr, * V = nullptr;
+            if (q8) {
+                const size_t kv_blocks = kv_elems / 32;
+                q8_0_block * Kq = nullptr, * Vq = nullptr;
+                cudaMallocHost(&Kq, kv_blocks * sizeof(q8_0_block));
+                cudaMallocHost(&Vq, kv_blocks * sizeof(q8_0_block));
+                K = Kq;
+                V = Vq;
+                for (size_t i = 0; i < kv_blocks; ++i) {
+                    float xk[32], xv[32];
+                    for (int j = 0; j < 32; ++j) {
+                        xk[j] = rand_f32();
+                        xv[j] = rand_f32();
+                    }
+                    quantize_q8_0_block(xk, Kq[i]);
+                    quantize_q8_0_block(xv, Vq[i]);
+                }
+            } else {
+                cudaMallocHost(&K, kv_elems * sizeof(half));
+                cudaMallocHost(&V, kv_elems * sizeof(half));
+                for (size_t i = 0; i < kv_elems; ++i) {
+                    ((half *) K)[i] = __float2half(rand_f32());
+                    ((half *) V)[i] = __float2half(rand_f32());
+                }
+            }
+
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+                n_fail++;
+                return;
+            }
+
+            cudaStream_t stream = nullptr;
+            cudaStreamCreate(&stream);
+
+            const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
+            int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, 1, k_stream_stride_bytes, k_stream_stride_bytes,
+                                                                n_head, n_head_kv, head_dim, q8, q8,
+                                                                0, (uint32_t) n_kv_max);
+            int32_t handle = kvex_kv_host_attn_register_layer(K, V, cache_id);
+
+            bool pass = cache_id >= 0 && handle >= 0;
+            size_t n_bad = SIZE_MAX;
+
+            if (pass) {
+                // store bytes per token (the buffer holds the raw store type)
+                const size_t bk = q8 ? (size_t) n_head_kv * head_dim / 32 * sizeof(q8_0_block)
+                                     : (size_t) n_head_kv * head_dim * sizeof(half);
+                std::vector<int> n_kv_now(ns, 0);
+                for (const auto & ph : phases) {
+                    for (int st = 0; st < ns; ++st) {
+                        n_kv_now[st] = ph[st];
+                    }
+                    kvex_kv_host_attn_update_state(cache_id, s0, n_kv_now.data(), ns);
+                    const bool ok = kvex_kv_host_attn_fill(handle, (void *) stream);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                // steady-state refill: no metadata change, the manager skips
+                // the status sync. the buffer must come out identical
+                {
+                    const bool ok = kvex_kv_host_attn_fill(handle, (void *) stream);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                // verify the buffer bytes against the store of the ubatch streams
+                void * mk = nullptr, * mv = nullptr;
+                size_t ksb = 0, vsb = 0, bk2 = 0, bv = 0;
+                if (kvex_kv_host_attn_mat_ptr(handle, dev, &mk, &mv, &ksb, &vsb, &bk2, &bv)) {
+                    const size_t nb = (size_t) mat_streams * ksb; // the buffer holds mat_streams slices
+                    char * hbuf  = (char *) malloc(nb);
+                    char * hbufv = (char *) malloc((size_t) mat_streams * vsb);
+                    cudaMemcpy(hbuf,  mk, nb, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hbufv, mv, (size_t) mat_streams * vsb, cudaMemcpyDeviceToHost);
+                    n_bad = 0;
+                    const char * k_bad_buf = nullptr, * k_bad_store = nullptr;
+                    const char * v_bad_buf = nullptr, * v_bad_store = nullptr;
+                    for (int st = 0; st < ns; ++st) {
+                        const int s_abs  = s0 + st;
+                        const int n_kv_s = n_kv_now[st];
+                        const char * ks  = (const char *) K + (size_t) s_abs * k_stream_stride_bytes;
+                        const char * vs  = (const char *) V + (size_t) s_abs * k_stream_stride_bytes;
+                        for (int t = 0; t < n_kv_s; ++t) {
+                            if (memcmp(hbuf  + ((size_t) st * ksb) + (size_t) t * bk, ks + (size_t) t * bk, bk) != 0) {
+                                n_bad++;
+                                if (!k_bad_buf) {
+                                    k_bad_buf   = hbuf  + ((size_t) st * ksb) + (size_t) t * bk;
+                                    k_bad_store = ks + (size_t) t * bk;
+                                }
+                            }
+                            if (memcmp(hbufv + ((size_t) st * vsb) + (size_t) t * bv, vs + (size_t) t * bv, bv) != 0) {
+                                n_bad++;
+                                if (!v_bad_buf) {
+                                    v_bad_buf   = hbufv + ((size_t) st * vsb) + (size_t) t * bv;
+                                    v_bad_store = vs + (size_t) t * bv;
+                                }
+                            }
+                        }
+                    }
+                    if (n_bad > 0) {
+                        auto hexdump = [](const char * name, const char * buf, const char * store) {
+                            if (!buf) {
+                                return;
+                            }
+                            printf("  %s first bad token: buf  ", name);
+                            for (int j = 0; j < 16; ++j) {
+                                printf("%02x", (unsigned char) buf[j]);
+                            }
+                            printf("\n  %s                   store ", name);
+                            for (int j = 0; j < 16; ++j) {
+                                printf("%02x", (unsigned char) store[j]);
+                            }
+                            printf("\n");
+                        };
+                        hexdump("K", k_bad_buf, k_bad_store);
+                        hexdump("V", v_bad_buf, v_bad_store);
+                    }
+                    free(hbuf);
+                    free(hbufv);
+                } else {
+                    n_bad = 1;
+                }
+                pass = pass && n_bad == 0;
+            }
+
+            printf("%-24s %s  bad_tokens=%zu\n", name, pass ? "PASS" : "FAIL", n_bad);
+            if (pass) {
+                n_pass++;
+            } else {
+                n_fail++;
+            }
+
+            cudaStreamDestroy(stream);
+            cudaFreeHost(K);
+            cudaFreeHost(V);
+        };
+
+        // a few full chunks + a partial tail; cblk of these shapes divides the
+        // block, so the chunks stay aligned with the FA block boundaries
+        run_fill_case("fill n_kv=3099",     1, 0, 1, { { 3099 } },          device, q8);
+        run_fill_case("fill multistream",   2, 0, 2, { { 3099, 2053 } },    device, q8);
+        run_fill_case("fill multislot s0=1", 3, 1, 2, { { 2053, 3099 } },   device, q8);
+
+        // 256 full chunks: the decompress spans two H2D batches (MAT_RAM_BATCH
+        // = 128), so the batched array/status offsets are exercised
+        run_fill_case("fill n_kv=8192",     1, 0, 1, { { 8192 } },          device, q8);
+
+        // the fill on the device ring store: the store holds only the recent
+        // tokens, the chunks are compressed incrementally from the ring. the
+        // phase growth stays under ring_size - cblk so the ring still holds the
+        // tokens of the chunks compressed in the phase; the final tail (n_full
+        // mod 545 = 539) wraps the ring
+        auto run_fill_ring_case = [&](const char * name, int ring_size, const std::vector<int> & phases, int dev, bool q8) {
+            const int n_kv_max = phases.back();
+            const size_t elems = (size_t) n_head_kv * (size_t) head_dim;
+            const size_t bpt   = q8 ? elems / 32 * 34 : elems * 2;
+
+            // the ring store (device) + the full context on the host (reference)
+            char * Kring = nullptr, * Vring = nullptr;
+            char * Kh = nullptr, * Vh = nullptr;
+            cudaMalloc(&Kring, (size_t) ring_size * bpt);
+            cudaMalloc(&Vring, (size_t) ring_size * bpt);
+            Kh = (char *) malloc((size_t) n_kv_max * bpt);
+            Vh = (char *) malloc((size_t) n_kv_max * bpt);
+            for (size_t i = 0; i < (size_t) n_kv_max * bpt; ++i) {
+                Kh[i] = (char) (rand_f32() * 256.0f);
+                Vh[i] = (char) (rand_f32() * 256.0f);
+            }
+
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+                n_fail++;
+                return;
+            }
+
+            cudaStream_t stream = nullptr;
+            cudaStreamCreate(&stream);
+
+            const int64_t stride = (int64_t) ring_size * (int64_t) bpt;
+            int32_t cache_id = kvex_kv_host_attn_register_cache(1, 1, stride, stride,
+                                                                n_head, n_head_kv, head_dim, q8, q8,
+                                                                (uint32_t) ring_size, (uint32_t) n_kv_max);
+            int32_t handle = kvex_kv_host_attn_register_layer(Kring, Vring, cache_id);
+
+            bool pass = cache_id >= 0 && handle >= 0;
+            size_t n_bad = SIZE_MAX;
+
+            if (pass) {
+                int n_prev = 0;
+                for (int n_kv_new : phases) {
+                    // write the new tokens to the ring at their absolute positions
+                    for (int t = n_prev; t < n_kv_new; ++t) {
+                        const int p = t % ring_size;
+                        cudaMemcpy(Kring + (size_t) p * bpt, Kh + (size_t) t * bpt, bpt, cudaMemcpyHostToDevice);
+                        cudaMemcpy(Vring + (size_t) p * bpt, Vh + (size_t) t * bpt, bpt, cudaMemcpyHostToDevice);
+                    }
+                    n_prev = n_kv_new;
+                    kvex_kv_host_attn_update_state(cache_id, 0, &n_kv_new, 1);
+                    const bool ok = kvex_kv_host_attn_fill(handle, (void *) stream);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                // steady-state refill: no metadata change, the manager skips
+                // the status sync. the buffer must come out identical
+                {
+                    const bool ok = kvex_kv_host_attn_fill(handle, (void *) stream);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                void * mk = nullptr, * mv = nullptr;
+                size_t ksb = 0, vsb = 0, bk = 0, bv = 0;
+                if (kvex_kv_host_attn_mat_ptr(handle, dev, &mk, &mv, &ksb, &vsb, &bk, &bv)) {
+                    char * hbuf  = (char *) malloc(ksb);
+                    char * hbufv = (char *) malloc(vsb);
+                    cudaMemcpy(hbuf,  mk, ksb, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hbufv, mv, vsb, cudaMemcpyDeviceToHost);
+                    n_bad = 0;
+                    const char * k_bad_buf = nullptr, * k_bad_store = nullptr;
+                    const char * v_bad_buf = nullptr, * v_bad_store = nullptr;
+                    for (int t = 0; t < n_kv_max; ++t) {
+                        if (memcmp(hbuf  + (size_t) t * bk, Kh + (size_t) t * bk, bk) != 0) {
+                            n_bad++;
+                            if (!k_bad_buf) {
+                                k_bad_buf   = hbuf  + (size_t) t * bk;
+                                k_bad_store = Kh + (size_t) t * bk;
+                            }
+                        }
+                        if (memcmp(hbufv + (size_t) t * bv, Vh + (size_t) t * bv, bv) != 0) {
+                            n_bad++;
+                            if (!v_bad_buf) {
+                                v_bad_buf   = hbufv + (size_t) t * bv;
+                                v_bad_store = Vh + (size_t) t * bv;
+                            }
+                        }
+                    }
+                    if (n_bad > 0) {
+                        auto hexdump = [](const char * name, const char * buf, const char * store) {
+                            if (!buf) {
+                                return;
+                            }
+                            printf("  %s first bad token: buf  ", name);
+                            for (int j = 0; j < 16; ++j) {
+                                printf("%02x", (unsigned char) buf[j]);
+                            }
+                            printf("\n  %s                   store ", name);
+                            for (int j = 0; j < 16; ++j) {
+                                printf("%02x", (unsigned char) store[j]);
+                            }
+                            printf("\n");
+                        };
+                        hexdump("K", k_bad_buf, k_bad_store);
+                        hexdump("V", v_bad_buf, v_bad_store);
+                    }
+                    free(hbuf);
+                    free(hbufv);
+                } else {
+                    n_bad = 1;
+                }
+                pass = pass && n_bad == 0;
+            }
+
+            printf("%-24s %s  bad_tokens=%zu\n", name, pass ? "PASS" : "FAIL", n_bad);
+            if (pass) {
+                n_pass++;
+            } else {
+                n_fail++;
+            }
+
+            cudaStreamDestroy(stream);
+            cudaFree(Kring);
+            cudaFree(Vring);
+            free(Kh);
+            free(Vh);
+        };
+
+        run_fill_ring_case("fill ring", 545, { 512, 1024, 1536, 2048, 2560, 3072, 3272 }, device, q8);
+
+        // long-context fill at server scale: 64k ctx in one fill (2048 chunks,
+        // 16 nvCOMP/H2D batches); ring 545 with 512-token phases, exactly the
+        // prompt chunking, final tail wrapping the ring
+        run_fill_case("fill 64k", 1, 0, 1, { { 65536 } }, device, q8);
+        {
+            std::vector<int> phases;
+            for (int n = 512; n <= 65536; n += 512) {
+                phases.push_back(n);
+            }
+            phases.push_back(65600);
+            run_fill_ring_case("fill ring 64k", 545, phases, device, q8);
+        }
+    }
+
+    // gather-FA fill: the dense raw pool (device buffer allocated by the test,
+    // the same layout the cache allocates: token-major per stream,
+    // [head_dim, n_head_kv, pool_ctx, streams]) receives the complete chunks at
+    // their fixed offsets at the append time and the partial tail from the
+    // fill (fill_ptrs targets the pool base); the pool bytes must equal the
+    // store bytes. raw mode only
+    if (raw) {
+        // the pool chunk size mirrors the manager's selection: the largest
+        // divisor of the block that keeps one chunk at or below 64 KiB
+        auto pool_cblk = [&](size_t bpt) -> int {
+            const int limit = (int) (65536 / bpt);
+            for (int d = block_size; d >= 1; --d) {
+                if (block_size % d == 0 && d <= limit) {
+                    return d;
+                }
+            }
+            return 1;
+        };
+        auto pool_ctx_of = [&](int n_kv_max, int cblk) -> uint32_t {
+            return (uint32_t) (((n_kv_max + cblk - 1) / cblk) * cblk);
+        };
+
+        auto run_gather_case = [&](const char * name, int n_stream_cache, int s0, int ns,
+                                   const std::vector<std::vector<int>> & phases, int dev, bool q8) {
+            int n_kv_max = 0;
+            for (const auto & ph : phases) {
+                for (int n : ph) {
+                    n_kv_max = std::max(n_kv_max, n);
+                }
+            }
+            const size_t elems = (size_t) n_head_kv * (size_t) head_dim;
+            const size_t bpt   = q8 ? elems / 32 * 34 : elems * 2;
+            const int    cblk  = pool_cblk(bpt);
+            const uint32_t pool_ctx = pool_ctx_of(n_kv_max, cblk);
+
+            const int64_t kv_stride = (int64_t) n_kv_max * n_head_kv * head_dim; // elements
+            const size_t  kv_elems  = (size_t) n_stream_cache * kv_stride;
+
+            void * K = nullptr, * V = nullptr;
+            if (q8) {
+                const size_t kv_blocks = kv_elems / 32;
+                q8_0_block * Kq = nullptr, * Vq = nullptr;
+                cudaMallocHost(&Kq, kv_blocks * sizeof(q8_0_block));
+                cudaMallocHost(&Vq, kv_blocks * sizeof(q8_0_block));
+                K = Kq;
+                V = Vq;
+                for (size_t i = 0; i < kv_blocks; ++i) {
+                    float xk[32], xv[32];
+                    for (int j = 0; j < 32; ++j) {
+                        xk[j] = rand_f32();
+                        xv[j] = rand_f32();
+                    }
+                    quantize_q8_0_block(xk, Kq[i]);
+                    quantize_q8_0_block(xv, Vq[i]);
+                }
+            } else {
+                cudaMallocHost(&K, kv_elems * sizeof(half));
+                cudaMallocHost(&V, kv_elems * sizeof(half));
+                for (size_t i = 0; i < kv_elems; ++i) {
+                    ((half *) K)[i] = __float2half(rand_f32());
+                    ((half *) V)[i] = __float2half(rand_f32());
+                }
+            }
+
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+                n_fail++;
+                return;
+            }
+
+            cudaStream_t stream = nullptr;
+            cudaStreamCreate(&stream);
+
+            const size_t pool_bytes = (size_t) n_stream_cache * pool_ctx * bpt;
+            char * pk = nullptr, * pv = nullptr;
+            cudaMalloc(&pk, pool_bytes);
+            cudaMalloc(&pv, pool_bytes);
+            cudaMemset(pk, 0, pool_bytes);
+            cudaMemset(pv, 0, pool_bytes);
+
+            const int64_t k_stream_stride_bytes = q8 ? (kv_stride / 32) * (int64_t) sizeof(q8_0_block) : kv_stride * (int64_t) sizeof(half);
+            int32_t cache_id = kvex_kv_host_attn_register_cache(n_stream_cache, 1, k_stream_stride_bytes, k_stream_stride_bytes,
+                                                                n_head, n_head_kv, head_dim, q8, q8,
+                                                                0, (uint32_t) n_kv_max);
+            int32_t handle = kvex_kv_host_attn_register_layer(K, V, cache_id);
+            kvex_kv_host_attn_set_gather_pool(handle, nullptr, pk, nullptr, pv, pool_ctx, pool_ctx);
+
+            bool pass = cache_id >= 0 && handle >= 0;
+            size_t n_bad = SIZE_MAX;
+
+            if (pass) {
+                std::vector<int> n_kv_now(ns, 0);
+                for (const auto & ph : phases) {
+                    for (int st = 0; st < ns; ++st) {
+                        n_kv_now[st] = ph[st];
+                    }
+                    kvex_kv_host_attn_update_state(cache_id, s0, n_kv_now.data(), ns);
+                    const bool ok = kvex_kv_host_attn_fill_ptrs(handle, (void *) stream, pk, pv);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                // steady-state refill: no metadata change, the pool must come out identical
+                {
+                    const bool ok = kvex_kv_host_attn_fill_ptrs(handle, (void *) stream, pk, pv);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                char * hbuf  = (char *) malloc(pool_bytes);
+                char * hbufv = (char *) malloc(pool_bytes);
+                cudaMemcpy(hbuf,  pk, pool_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hbufv, pv, pool_bytes, cudaMemcpyDeviceToHost);
+                n_bad = 0;
+                const char * k_bad_buf = nullptr, * k_bad_store = nullptr;
+                const char * v_bad_buf = nullptr, * v_bad_store = nullptr;
+                for (int st = 0; st < ns; ++st) {
+                    const int s_abs  = s0 + st;
+                    const int n_kv_s = n_kv_now[st];
+                    const char * ks  = (const char *) K + (size_t) s_abs * k_stream_stride_bytes;
+                    const char * vs  = (const char *) V + (size_t) s_abs * k_stream_stride_bytes;
+                    for (int t = 0; t < n_kv_s; ++t) {
+                        if (memcmp(hbuf  + ((size_t) s_abs * pool_ctx + (size_t) t) * bpt, ks + (size_t) t * bpt, bpt) != 0) {
+                            n_bad++;
+                            if (!k_bad_buf) {
+                                k_bad_buf   = hbuf  + ((size_t) s_abs * pool_ctx + (size_t) t) * bpt;
+                                k_bad_store = ks + (size_t) t * bpt;
+                            }
+                        }
+                        if (memcmp(hbufv + ((size_t) s_abs * pool_ctx + (size_t) t) * bpt, vs + (size_t) t * bpt, bpt) != 0) {
+                            n_bad++;
+                            if (!v_bad_buf) {
+                                v_bad_buf   = hbufv + ((size_t) s_abs * pool_ctx + (size_t) t) * bpt;
+                                v_bad_store = vs + (size_t) t * bpt;
+                            }
+                        }
+                    }
+                }
+                if (n_bad > 0) {
+                    auto hexdump = [](const char * name, const char * buf, const char * store) {
+                        if (!buf) {
+                            return;
+                        }
+                        printf("  %s first bad token: pool ", name);
+                        for (int j = 0; j < 16; ++j) {
+                            printf("%02x", (unsigned char) buf[j]);
+                        }
+                        printf("\n  %s                   store ", name);
+                        for (int j = 0; j < 16; ++j) {
+                            printf("%02x", (unsigned char) store[j]);
+                        }
+                        printf("\n");
+                    };
+                    hexdump("K", k_bad_buf, k_bad_store);
+                    hexdump("V", v_bad_buf, v_bad_store);
+                }
+                free(hbuf);
+                free(hbufv);
+                pass = pass && n_bad == 0;
+            }
+
+            printf("%-24s %s  bad_tokens=%zu\n", name, pass ? "PASS" : "FAIL", n_bad);
+            if (pass) {
+                n_pass++;
+            } else {
+                n_fail++;
+            }
+
+            cudaStreamDestroy(stream);
+            cudaFree(pk);
+            cudaFree(pv);
+            cudaFreeHost(K);
+            cudaFreeHost(V);
+        };
+
+        // a few full chunks + a partial tail
+        run_gather_case("gather n_kv=3099",      1, 0, 1, { { 3099 } },                        device, q8);
+        run_gather_case("gather multistream",    2, 0, 2, { { 3099, 2053 } },                 device, q8);
+        // ubatch on streams 1-2 of a 3-stream cache: the pool slices are
+        // indexed by the absolute stream
+        run_gather_case("gather multislot s0=1", 3, 1, 2, { { 2053, 3099 } },                 device, q8);
+        // the chunks are written incrementally over the phases
+        run_gather_case("gather incremental",    1, 0, 1, { { 1025 }, { 4097 }, { 8193 } },   device, q8);
+
+        // the gather on the device ring store: the chunks and the tail are
+        // copied D2D from the ring at their fixed pool offsets
+        auto run_gather_ring_case = [&](const char * name, int ring_size, const std::vector<int> & phases, int dev, bool q8) {
+            const int n_kv_max = phases.back();
+            const size_t elems = (size_t) n_head_kv * (size_t) head_dim;
+            const size_t bpt   = q8 ? elems / 32 * 34 : elems * 2;
+            const int    cblk  = pool_cblk(bpt);
+            const uint32_t pool_ctx = pool_ctx_of(n_kv_max, cblk);
+
+            // the ring store (device) + the full context on the host (reference)
+            char * Kring = nullptr, * Vring = nullptr;
+            char * Kh = nullptr, * Vh = nullptr;
+            cudaMalloc(&Kring, (size_t) ring_size * bpt);
+            cudaMalloc(&Vring, (size_t) ring_size * bpt);
+            Kh = (char *) malloc((size_t) n_kv_max * bpt);
+            Vh = (char *) malloc((size_t) n_kv_max * bpt);
+            for (size_t i = 0; i < (size_t) n_kv_max * bpt; ++i) {
+                Kh[i] = (char) (rand_f32() * 256.0f);
+                Vh[i] = (char) (rand_f32() * 256.0f);
+            }
+
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                fprintf(stderr, "TEST FAIL: cudaSetDevice(%d) failed for %s\n", dev, name);
+                n_fail++;
+                return;
+            }
+
+            cudaStream_t stream = nullptr;
+            cudaStreamCreate(&stream);
+
+            const size_t pool_bytes = (size_t) pool_ctx * bpt;
+            char * pk = nullptr, * pv = nullptr;
+            cudaMalloc(&pk, pool_bytes);
+            cudaMalloc(&pv, pool_bytes);
+            cudaMemset(pk, 0, pool_bytes);
+            cudaMemset(pv, 0, pool_bytes);
+
+            const int64_t stride = (int64_t) ring_size * (int64_t) bpt;
+            int32_t cache_id = kvex_kv_host_attn_register_cache(1, 1, stride, stride,
+                                                                n_head, n_head_kv, head_dim, q8, q8,
+                                                                (uint32_t) ring_size, (uint32_t) n_kv_max);
+            int32_t handle = kvex_kv_host_attn_register_layer(Kring, Vring, cache_id);
+            kvex_kv_host_attn_set_gather_pool(handle, nullptr, pk, nullptr, pv, pool_ctx, pool_ctx);
+
+            bool pass = cache_id >= 0 && handle >= 0;
+            size_t n_bad = SIZE_MAX;
+
+            if (pass) {
+                int n_prev = 0;
+                for (int n_kv_new : phases) {
+                    // write the new tokens to the ring at their absolute positions
+                    for (int t = n_prev; t < n_kv_new; ++t) {
+                        const int p = t % ring_size;
+                        cudaMemcpy(Kring + (size_t) p * bpt, Kh + (size_t) t * bpt, bpt, cudaMemcpyHostToDevice);
+                        cudaMemcpy(Vring + (size_t) p * bpt, Vh + (size_t) t * bpt, bpt, cudaMemcpyHostToDevice);
+                    }
+                    n_prev = n_kv_new;
+                    kvex_kv_host_attn_update_state(cache_id, 0, &n_kv_new, 1);
+                    const bool ok = kvex_kv_host_attn_fill_ptrs(handle, (void *) stream, pk, pv);
+                    cudaStreamSynchronize(stream);
+                    pass = pass && ok;
+                }
+
+                char * hbuf  = (char *) malloc(pool_bytes);
+                char * hbufv = (char *) malloc(pool_bytes);
+                cudaMemcpy(hbuf,  pk, pool_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hbufv, pv, pool_bytes, cudaMemcpyDeviceToHost);
+                n_bad = 0;
+                const char * k_bad_buf = nullptr, * k_bad_store = nullptr;
+                const char * v_bad_buf = nullptr, * v_bad_store = nullptr;
+                for (int t = 0; t < n_kv_max; ++t) {
+                    if (memcmp(hbuf  + (size_t) t * bpt, Kh + (size_t) t * bpt, bpt) != 0) {
+                        n_bad++;
+                        if (!k_bad_buf) {
+                            k_bad_buf   = hbuf  + (size_t) t * bpt;
+                            k_bad_store = Kh + (size_t) t * bpt;
+                        }
+                    }
+                    if (memcmp(hbufv + (size_t) t * bpt, Vh + (size_t) t * bpt, bpt) != 0) {
+                        n_bad++;
+                        if (!v_bad_buf) {
+                            v_bad_buf   = hbufv + (size_t) t * bpt;
+                            v_bad_store = Vh + (size_t) t * bpt;
+                        }
+                    }
+                }
+                if (n_bad > 0) {
+                    auto hexdump = [](const char * name, const char * buf, const char * store) {
+                        if (!buf) {
+                            return;
+                        }
+                        printf("  %s first bad token: pool ", name);
+                        for (int j = 0; j < 16; ++j) {
+                            printf("%02x", (unsigned char) buf[j]);
+                        }
+                        printf("\n  %s                   store ", name);
+                        for (int j = 0; j < 16; ++j) {
+                            printf("%02x", (unsigned char) store[j]);
+                        }
+                        printf("\n");
+                    };
+                    hexdump("K", k_bad_buf, k_bad_store);
+                    hexdump("V", v_bad_buf, v_bad_store);
+                }
+                free(hbuf);
+                free(hbufv);
+                pass = pass && n_bad == 0;
+            }
+
+            printf("%-24s %s  bad_tokens=%zu\n", name, pass ? "PASS" : "FAIL", n_bad);
+            if (pass) {
+                n_pass++;
+            } else {
+                n_fail++;
+            }
+
+            cudaStreamDestroy(stream);
+            cudaFree(pk);
+            cudaFree(pv);
+            cudaFree(Kring);
+            cudaFree(Vring);
+            free(Kh);
+            free(Vh);
+        };
+
+        run_gather_ring_case("gather ring", 545, { 512, 1024, 1536, 2048, 2560, 3072, 3272 }, device, q8);
+    }
 
     // rewind: a truncation (spec rollback) leaves the store prefix untouched,
     // the manager must keep the prefix chunks; a full reset is notified via

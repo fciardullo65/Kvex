@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace kvex {
@@ -34,6 +35,15 @@ struct kv_host_params {
     // allocated up front: the pools grow with the actual compressed chunks,
     // VRAM first then RAM (no eviction, no token drop)
     double  comp_vram_mib = 0;
+    // materialized KV (the native-FA path): a contiguous raw (store-type)
+    // buffer per (cache, device), sized mat_streams full contexts per tensor,
+    // shared across the layers (each layer overwrites it). the fill writes the
+    // chunks of one (layer, stream, tensor) into it (decompressed with one
+    // nvCOMP call when compressed, raw copy otherwise), so the native flash
+    // attention op can run on it directly. > 0 without compression = raw pool
+    // mode: the pool holds the raw store bytes, same pool/tiering/fill
+    // mechanism. 0 (default) = off
+    int mat_streams = 0;
 };
 
 class kv_stream_manager {
@@ -88,6 +98,61 @@ public:
               int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
               float scale);
 
+    // materialized KV fill for the native FA op: the decompressed raw store of
+    // the ubatch streams of this layer (the state comes from the last
+    // update_state). the buffer is shared across layers, each layer overwrites
+    // it. false when the materialized path is off, the ubatch exceeds the
+    // buffer stream count, or on error
+    bool fill_mat(int32_t handle, void * comp_stream);
+
+    // the materialized buffer of the layer's cache on the given device + the
+    // per-stream slice bytes and the store bytes per token (K and V can
+    // differ). false when the materialized path is off or the buffer is not
+    // allocated yet on that device (the buffer is created by the first fill)
+    bool mat_ptr(int32_t handle, int dev, void ** k, void ** v,
+                 size_t * k_stream_bytes, size_t * v_stream_bytes,
+                 size_t * bpt_k, size_t * bpt_v);
+
+    // materialized KV fill into caller-provided buffers (the native FA path):
+    // the buffers are graph tensors owned by the backend, not the manager. the
+    // manager only needs the nvCOMP scratch of the current device. same
+    // stream/count rules as fill_mat
+    bool fill_mat_ptrs(int32_t handle, void * comp_stream, void * k_out, void * v_out);
+
+    // layout of the materialized buffer of the layer's cache, no allocation
+    // needed (the graph sizes its k/v base tensors from it). false when the
+    // materialized path is off
+    bool mat_layout(int32_t handle,
+                    uint32_t * ctx_size, int * mat_streams,
+                    int * n_head_kv, int * head_dim,
+                    bool * k_q8, bool * v_q8);
+    // the materialized k/v base tensors of the layer (owned by the llama KV
+    // cache, shared across the layers of the same cache and device): the graph
+    // builds the fill op and the flash attention views from them. set at cache
+    // init, after the layer registration
+    void set_mat_tensors(int32_t handle, const void * k_mat, const void * v_mat);
+    bool get_mat_tensors(int32_t handle, const void ** k_mat, const void ** v_mat) const;
+
+    // the gather-FA dense pool of the layer (raw pool mode only): the llama KV
+    // cache allocates one pool per layer, layout [head_dim, n_head_kv,
+    // pool_ctx, n_stream] store type. the manager writes the complete chunks at
+    // their fixed offsets (token t of stream s at (s*pool_ctx + t)*bpt) and the
+    // fill writes only the partial tail. tensor: the ggml tensor of the pool
+    // (graph path), may be null (tests); base: its device pointer. the pool is
+    // VRAM-only: no tiering, no grow
+    void set_gather_pool(int32_t handle, const void * k_tensor, const void * k_base,
+                         const void * v_tensor, const void * v_base,
+                         uint32_t pool_ctx_k, uint32_t pool_ctx_v);
+    bool get_gather_pool(int32_t handle, const void ** k_tensor, const void ** v_tensor,
+                         const void ** k_base, const void ** v_base,
+                         uint32_t * pool_ctx_k, uint32_t * pool_ctx_v) const;
+
+    // the llama_kv_cache object that owns this cache (registered by the cache
+    // itself at init): the graph uses it to grow the materialized buffer on
+    // demand. null in the tests
+    void set_cache_obj(int32_t cache_id, void * cache_obj);
+    void * cache_obj(int32_t handle) const;
+
 private:
     struct device_staging {
         // 2 slots per tensor so the copy of the next block overlaps the kernel
@@ -112,6 +177,7 @@ private:
         std::vector<uint8_t> tier;      // 0 = VRAM (CUDA pool), 1 = pinned RAM pool
         int n_compressed = 0;           // tokens in complete chunks
         int n_seen = -1;                // last observed n_kv (reset detection)
+        bool mat_dirty = true;          // the chunk metadata changed since the last fill
     };
 
     // per (layer, stream, tensor) VRAM usage: the chunks live in the per-device
@@ -147,6 +213,8 @@ private:
         // allocated from it, the per-entry usage and cap are in vram_k/vram_v
         void * mem_pool = nullptr;
         bool   pool_exhausted = false;   // a pool alloc failed (device OOM): route to RAM until a free/reset
+        int    dev = -1;                 // device index (for logging)
+        bool   pool_exhausted_logged = false;
         std::vector<entry_vram> vram_k;  // per (layer, stream, tensor) K
         std::vector<entry_vram> vram_v;
         int max_chunks = 0;              // max chunks of one FA block
@@ -172,6 +240,43 @@ private:
         size_t comp_max_out = 0;          // max compressed size of the largest chunk (slot stride)
         void * comp_temp = nullptr;       // nvCOMP compress temp
         size_t comp_temp_bytes = 0;
+        // materialized KV (params.mat_streams > 0): the fill writes the
+        // decompressed raw store of one (layer, stream, tensor) into a slice of
+        // the buffer (mat_streams full contexts per tensor, raw store type,
+        // shared across the layers). allocated lazily on the first fill
+        void * mat_k = nullptr;
+        void * mat_v = nullptr;
+        size_t mat_k_stream_bytes = 0;    // ctx_size * bpt_k, per stream slice
+        size_t mat_v_stream_bytes = 0;
+        // fill scratch: nvCOMP arrays of a batch of fill_n_max chunks (the
+        // chunks of one stream over the full ctx), rebuilt on the host and H2D'd
+        // when the metadata of the filled comp_stream changed
+        int fill_n_max = 0;
+        void ** h_fill_cptrs = nullptr;   // plain host memory (not pinned, see fill_scratch_ensure)
+        size_t * h_fill_csz = nullptr;
+        void ** h_fill_optrs = nullptr;
+        size_t * h_fill_osz = nullptr;
+        void ** d_fill_cptrs = nullptr;
+        size_t * d_fill_csz = nullptr;
+        void ** d_fill_optrs = nullptr;
+        size_t * d_fill_osz = nullptr;
+        size_t * d_fill_asz = nullptr;
+        void * d_fill_status = nullptr;
+        uint32_t * h_fill_status = nullptr;   // pinned D2H of the per-chunk decompress status
+        void * fill_temp = nullptr;
+        size_t fill_temp_bytes = 0;
+        // device scratch for the H2D of the RAM-tier chunks of one fill:
+        // fixed size (one H2D batch), the RAM range is staged batch by batch.
+        // allocated once in fill_scratch_ensure, while the device still has
+        // free VRAM (a grow-only realloc would OOM once the pool exhausts it)
+        void * mat_ram_scratch = nullptr;
+        size_t mat_ram_scratch_bytes = 0;
+        // the comp_stream whose metadata is in the d_fill_* arrays
+        comp_stream * fill_last = nullptr;
+        // the fill scratch (d_fill_*, fill_temp) is ready; it is independent of
+        // the mat_k/mat_v buffers, so the ptrs fill (native FA path) can use it
+        // without the manager-owned buffer
+        bool fill_ready = false;
     };
 
     struct cache_entry {
@@ -190,6 +295,7 @@ private:
                                   // > 0 = device ring: the store pointers are device
                                   // memory and hold only the recent tokens)
         uint32_t ctx_size = 0;    // logical token count of the context
+        void * cache_obj = nullptr; // owning llama_kv_cache (graph: mat buffer grow)
         int s0;                   // stream range of the current ubatch
         int ns;
         std::vector<int> n_kv;    // valid KV count per cache stream
@@ -215,6 +321,7 @@ private:
         std::vector<comp_stream> cs_k;  // compressed state per (layer, stream), K
         std::vector<comp_stream> cs_v;
         std::unordered_map<int, device_comp> comp_dev;
+        std::vector<int32_t> layer_handles;  // lidx -> layer handle (the dense free-skip of the rewind)
         // host scratch for compression and the nvCOMP calls
         char * h_comp = nullptr;        // LZ4 output buffer (largest chunk bound)
         void ** h_cptrs = nullptr;
@@ -231,6 +338,19 @@ private:
         int32_t cache_id;
         int lidx;               // index of the layer within its cache
         int seen_dev_mask = 0;  // devices this layer has been seen on (debug log)
+        const void * k_mat = nullptr;  // materialized base tensor (graph path), shared per (cache, device)
+        const void * v_mat = nullptr;
+        // gather-FA dense pool (raw pool mode only): the llama KV cache allocates
+        // one pool per layer, layout [head_dim, n_head_kv, pool_ctx, n_stream]
+        // store type. k/v_gather: the ggml tensor (graph path), k/v_gather_base:
+        // the pool device pointer (the write and the fill path). null when the
+        // pool is not allocated (the scattered raw pool is used)
+        const void * k_gather = nullptr;
+        const void * v_gather = nullptr;
+        const void * k_gather_base = nullptr;
+        const void * v_gather_base = nullptr;
+        uint32_t pool_ctx_k = 0;   // pool token capacity (a multiple of the chunk size)
+        uint32_t pool_ctx_v = 0;
     };
 
     // pool helpers (defined in the .cu): allocate/free a VRAM chunk from the
@@ -242,6 +362,12 @@ private:
     static char *  pool_at_ram(const ram_pool & p, uint64_t off);
     static uint64_t ram_slab_end(const ram_pool & p, uint64_t off);
 
+    // the KV pool is active: the full context lives in the per-device pools
+    // (VRAM first, pinned RAM on overflow). compressed mode stores the LZ4
+    // chunks; raw mode (mat_streams > 0 without compression) stores the raw
+    // store bytes, same mechanism
+    bool pool_mode() const { return params.comp || params.mat_streams > 0; }
+
     // compressed KV helpers. stream is the compute stream (void so the header
     // stays CUDA-free); return false on error
     void comp_rewind(cache_entry & c, int dev, int lidx, int s_abs, int n_kv_new, void * stream);
@@ -249,12 +375,37 @@ private:
     bool comp_stream_compress(cache_entry & c, device_comp & dc, int dev, const char * h_base, comp_stream & cs,
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                               entry_vram & ev, ram_pool & pool_ram,
+                              const char * dense_base, uint32_t pool_ctx, int s_abs,
                               int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int lidx, int s_abs, int n_kv_new, void * stream);
     bool load_block_comp(cache_entry & c, int dev, const device_staging & stg,
                          const char * k_s, const char * v_s, int lidx, int s_abs,
                          int b_idx, int n_kv_s, int slot, void * stream);
+
+    // materialized KV helpers
+    bool mat_ensure(cache_entry & c, device_comp & dc, int dev, void * stream);
+    // allocate the fill scratch (the nvCOMP arrays + temp) of one (cache,
+    // device), independent of the mat_k/mat_v buffers; idempotent
+    bool fill_scratch_ensure(cache_entry & c, device_comp & dc, int dev, void * stream);
+    // decompress the ubatch streams of one layer into the k/v buffers (the
+    // per-stream slice stride comes from the buffer size)
+    bool fill_core(cache_entry & c, device_comp & dc, int32_t handle, int dev,
+                   void * k_out, void * v_out, bool dense, void * stream);
+    static void mat_free(device_comp & dc);
+    // decompress the complete chunks of one (layer, stream, tensor) into a slice
+    // of the materialized buffer with one nvCOMP call, then copy the partial
+    // tail raw from the store (host, or the device ring)
+    bool mat_fill_tensor(cache_entry & c, device_comp & dc, char * out,
+                         comp_stream & cs, ram_pool & pool_ram,
+                         int cblk, size_t bpt, size_t chunk_raw,
+                         int n_kv, const char * store, void * stream,
+                         bool dense);
+    // dev-only anchor helpers, shared by the custom attn and the mat fill:
+    // drain the complete event pairs, and print the 32-forward window with the
+    // tier counts (resets the window)
+    void anchor_drain();
+    void anchor_print(int dev, const cache_entry & c, const layer_entry & l);
 
     // per device: whether the GPU (nvCOMP) compression is still usable. an nvCOMP
     // failure (device OOM, sticky CUDA error) disables it for the device: the
@@ -269,6 +420,14 @@ private:
     // layer is dumped to that directory on the first decode step
     char dump_dir[256];
     bool dump_pending = false;
+    // dev-only: per-forward anchor timing at the first attn layer (cache 0,
+    // lidx 0): the host wall time of the anchor attn() call and the GPU time of
+    // the anchor attention (event pairs, drained on the next anchor call),
+    // averaged over 32 forwards into one [KVEX] line with the tier counts
+    int  anchor_count = 0;
+    double anchor_t_host = 0;  // ms, sum over the current window
+    double anchor_t_gpu  = 0;  // ms, sum of the drained event pairs
+    std::vector<std::pair<void *, void *>> anchor_events; // pending (e0, e1) cudaEvent_t
     std::vector<cache_entry> caches;
     std::vector<layer_entry> layers;
     std::unordered_map<int, bool> gpu_comp_ok; // per device, absent = enabled

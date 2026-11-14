@@ -3,6 +3,7 @@
 // Kvex Module B: C API between the llama library and the kv_stream_manager.
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(KVEX_SHARED)
@@ -25,7 +26,10 @@ extern "C" {
 // VRAM pool, 0 = no cap: the pool grows on demand via cudaMalloc and routes a
 // chunk to the pinned RAM pool when a cudaMalloc fails). nothing is allocated
 // up front: vram + ram covers the worst case of the full context
-KVEX_API bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib);
+// mat_streams: stream count of the materialized KV buffer (0 = off): the
+// native-FA path decompresses the whole context of each stream into one
+// contiguous buffer per (cache, device) before the flash attention op
+KVEX_API bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib, int mat_streams);
 
 // register a KV cache (one per llama_kv_cache) and return its id
 // n_layer: number of attention layers of the cache; the compressed state is
@@ -69,6 +73,70 @@ KVEX_API void kvex_kv_host_attn_update_state(int32_t cache_id, int s0, const int
 KVEX_API bool kvex_kv_host_attn_attn(int32_t handle, void * comp_stream,
         const float * q_dev, float * out_dev, int n_q, int n_stream,
         int64_t q_nb1, int64_t q_nb2, int64_t q_nb3, float scale);
+
+// materialized KV fill for the native FA op: the decompressed raw store of the
+// ubatch streams of this layer (the state comes from the last update_state),
+// in the buffer of the current CUDA device. the buffer is shared across layers,
+// each layer overwrites it. false when the materialized path is off, the
+// ubatch exceeds the buffer stream count, or on error
+KVEX_API bool kvex_kv_host_attn_fill(int32_t handle, void * comp_stream);
+
+// the materialized buffer of the layer's cache on the given device + the
+// per-stream slice bytes and the store bytes per token (K and V can differ).
+// false when the materialized path is off or the buffer is not allocated yet
+// on that device (the buffer is created by the first fill)
+KVEX_API bool kvex_kv_host_attn_mat_ptr(int32_t handle, int dev, void ** k, void ** v,
+        size_t * k_stream_bytes, size_t * v_stream_bytes,
+        size_t * bpt_k, size_t * bpt_v);
+
+// materialized KV fill into caller-provided buffers (the native FA path): the
+// buffers are graph tensors owned by the backend, not the manager. the manager
+// only needs the nvCOMP scratch of the current device. same stream/count rules
+// as kvex_kv_host_attn_fill
+KVEX_API bool kvex_kv_host_attn_fill_ptrs(int32_t handle, void * comp_stream, void * k_out, void * v_out);
+
+// layout of the materialized buffer of the layer's cache, no allocation needed.
+// the graph sizes its k/v base tensors from it. false when the materialized
+// path is off
+KVEX_API bool kvex_kv_host_attn_mat_layout(int32_t handle,
+        uint32_t * ctx_size, int * mat_streams,
+        int * n_head_kv, int * head_dim,
+        bool * k_q8, bool * v_q8);
+
+// the materialized k/v base tensors of the layer (owned by the llama KV cache,
+// shared across the layers of the same cache and device): the graph builds the
+// fill op and the flash attention views from them. set at cache init, after the
+// layer registration. null when the materialized path is off for the layer or
+// its buffers could not be allocated
+KVEX_API void kvex_kv_host_attn_set_mat_tensors(int32_t handle, const void * k_mat, const void * v_mat);
+KVEX_API bool kvex_kv_host_attn_mat_tensors(int32_t handle, const void ** k_mat, const void ** v_mat);
+
+// the gather-FA dense pool of the layer (raw pool mode only): the llama KV
+// cache allocates one pool per layer, layout [head_dim, n_head_kv, pool_ctx,
+// n_stream] store type. the manager writes the complete chunks at their fixed
+// offsets (token t of stream s at (s*pool_ctx + t)*bpt) and the fill writes
+// only the partial tail. tensor: the ggml tensor of the pool (graph path), may
+// be null (tests); base: its device pointer. pool_ctx: token capacity of the
+// pool (a multiple of the chunk size). the pool is VRAM-only: no tiering, no
+// grow. set at cache init, after the layer registration
+KVEX_API void kvex_kv_host_attn_set_gather_pool(int32_t handle,
+        const void * k_tensor, const void * k_base,
+        const void * v_tensor, const void * v_base,
+        uint32_t pool_ctx_k, uint32_t pool_ctx_v);
+
+// the gather-FA dense pool of the layer: the ggml tensors (graph path) and the
+// device base pointers. false when the pool is not allocated for the layer
+// (the scattered raw pool is used)
+KVEX_API bool kvex_kv_host_attn_gather_pool(int32_t handle,
+        const void ** k_tensor, const void ** v_tensor,
+        const void ** k_base, const void ** v_base,
+        uint32_t * pool_ctx_k, uint32_t * pool_ctx_v);
+
+// the llama_kv_cache object that owns this cache (registered by the cache
+// itself at init): the graph uses it to grow the materialized buffer on
+// demand. null when the cache did not register one (tests)
+KVEX_API void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj);
+KVEX_API void * kvex_kv_host_attn_cache_obj(int32_t handle);
 
 #ifdef __cplusplus
 }

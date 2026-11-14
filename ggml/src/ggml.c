@@ -1086,6 +1086,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FLASH_ATTN_EXT",
     "FLASH_ATTN_BACK",
     "KV_HOST_ATTN",
+    "KV_HOST_ATTN_FILL",
     "SSM_CONV",
     "SSM_SCAN",
     "WIN_PART",
@@ -1119,7 +1120,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1203,6 +1204,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "flash_attn_ext(x)",
     "flash_attn_back(x)",
     "kv_host_attn(q)",
+    "kv_host_attn_fill(q, k, v)",
     "ssm_conv(x)",
     "ssm_scan(x)",
     "win_part(x)",
@@ -1236,7 +1238,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5677,6 +5679,35 @@ struct ggml_tensor * ggml_kv_host_attn(
 
     result->op     = GGML_OP_KV_HOST_ATTN;
     result->src[0] = q;
+
+    return result;
+}
+
+// ggml_kv_host_attn_fill
+
+// materialized KV fill for the native FA path. the op writes the decompressed
+// KV of the ubatch streams into the k/v buffers (src[1], src[2]); the dst is a
+// placeholder the flash attention op does not read. the k/v buffers are shared
+// across layers: each layer overwrites them, the graph order keeps the fill
+// ahead of the flash attention of the same layer
+struct ggml_tensor * ggml_kv_host_attn_fill(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        int32_t               handle,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v) {
+    GGML_ASSERT(q);
+    GGML_ASSERT(k);
+    GGML_ASSERT(v);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+    ggml_set_op_params_i32(result, 0, handle);
+
+    result->op     = GGML_OP_KV_HOST_ATTN_FILL;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
 
     return result;
 }

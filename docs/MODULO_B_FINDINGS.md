@@ -1159,3 +1159,360 @@ In due commit: il fix OOM nvCOMP (gia' testato, hang risolto) e il
 pool CUDA. Build green. Test da fare: unit/e2e comp, server 27B 256K
 con e senza MTP. Attesa: i due device usano la VRAM residua invece di
 andare tutti in RAM-tier.
+
+---
+
+## 12. Step 2: KV materializzata + flash attention nativa (mat path)
+
+### 12.1 Design
+
+Obiettivo: prefill al costo della KV in VRAM (flash attention nativa
+del backend) invece del custom op di streaming (decompressione +
+dequantizzazione + attention blocco per blocco, che collassa da 282 a
+67 t/s su 20k).
+
+**Stage 1: op GGML_OP_KV_HOST_ATTN_FILL.**
+- src[0] = q (layout FA [head_dim, n_q, n_head, n_stream]),
+  src[1] = k_mat, src[2] = v_mat, op_params[0] = handle del layer
+- i buffer k/v mat sono tensori di grafo sul device, layout k della FA:
+  [head_dim, n_head_kv, kv_size, n_stream]
+- handler: per ogni stream dell'ubatch compressione dei token nuovi nel
+  pool + decompressione dell'intero contesto nel buffer (1 chiamata
+  nvCOMP per i chunk completi + copia grezza della coda parziale); la
+  flash attention nativa che segue nel grafo legge il buffer
+- l'op non ha pesi propri, il scheduler non sa piazzarlo: pinned sul
+  device dei pesi Q (camminata lungo la catena dei producer)
+
+**Stage 2: buffer condivisi per (cache, device).**
+- una coppia K/V per (cache, device), condivisa da tutti i layer attn
+  del device: il fill del layer L scrive nello slice dei suoi stream
+  (offset st*stream_bytes), la FA di L lo legge, il fill di L+1
+  sovrascrive dopo la FA di L (l'ordine del grafo e' l'ordine di
+  esecuzione: fill_{L+1} dipende da q_{L+1}, che dipende dalla FA di L)
+- allocati nel costruttore della cache: context ggml con no_alloc,
+  buffer device allocato a parte; i tensori hanno gia' data/buffer, il
+  graph allocator li salta
+- gating in build_attn_mha: kvex_comp_kv && kvex_mat_streams > 0 &&
+  kq_mask != null && n_stream <= kvex_mat_streams && tensori
+  materializzati disponibili; altrimenti fallback graceful al custom op
+- n_kv del view FA = kq_mask->ne[0] (il padded della mask), NON il
+  view ring-clamped di k/v (che tiene solo i 544 token del ring)
+- CLI --kvex-mat-streams N (default 0 = spento); la cache draft (MTP)
+  ha i suoi buffer propri
+
+### 12.2 Bug: ggml_init_params con mem_size=0 (12-11)
+
+Il blocco del buffer mat in llama-kv-cache.cpp inizializzava il
+context ggml con i parametri sbagliati: la struct e'
+{mem_size, mem_buffer, no_alloc}; con mem_size=0 il pool interno
+era di 16 byte e i metadati del primo tensore (368 B = 352 tensor +
+16 object) non ci stavano -> GGML_ASSERT "needed 368, available 16".
+Build verde (l'errore e' a runtime, nel path mai coperto dai test).
+Fix: mem_size = 2 * ggml_tensor_overhead() (pattern gia' usato nel
+file).
+
+### 12.3 Linee di evidenza nel log
+
+Il log del server e' filtrato (restano solo le righe [KVEX] raw e
+slot/srv), quindi le evidenze del mat path sono stampate con
+fprintf(stderr, "[KVEX] ..."):
+- al boot, per (cache, device):
+  [KVEX] CUDA0: materialized KV buffer 180.63 MiB + 180.63 MiB
+  (1 streams x 174080 ctx, q8_0 K / q8_0 V, 10 layers)
+- al primo build del grafo:
+  [KVEX] host-resident KV streaming attention is active
+  poi [KVEX] mat path active: native flash attention over the
+  materialized KV buffer (1 streams, 174080 ctx) oppure
+  [KVEX] custom streaming attention path (no materialized KV buffer)
+  (fallback)
+- al primo forward, per layer (16 righe, una per layer attn, mostrano
+  il device di esecuzione):
+  [KVEX] cache 0 layer L: first mat fill on device N
+- ogni 32 forward:
+  [KVEX] anchor (last 32 fwd, dev N): ctx=... host=...ms gpu=...ms per
+  layer (x16 layers) vram_chunks=... ram_chunks=...
+  l'anchor e' stato portato anche nel fill; nel mat path misura solo
+  compressione + decompressione (non la FA nativa), quindi il numero
+  non e' confrontabile con quello del custom op (che include la FA)
+
+### 12.4 Numeri A/B prefill (12-11, Q4_K_XL, -c 174000, MTP off)
+
+Path mat (--kvex-mat-streams 1):
+  2048: 580.75 / 8192: 644.92 / 15478: 627.20 / 43230: 529.48 t/s
+  pendenza 8k->43k: -18%
+
+Path custom (sessione precedente, senza --kvex-mat-streams):
+  2048: 282.66 / 4096: 197.66 / 6144: 144.65 / 8192: 114.97 /
+  15478: 67.97 t/s
+  pendenza: -76% (282 -> 67)
+
+Obiettivo del step 2 raggiunto: pendenza appiattita. Residuo della
+pendenza: il fill ri-decompresse l'intero contesto per layer per
+ubatch (O(ctx)); il fill incrementale (O(ubatch)) e' la fase 4.
+
+Run 12-11 (IQ4_XS, MTP on, stesso -c 174000, prompt 87k token):
+  picco 658.57 a 8.8k, 416.97 a 86934 token (crash sull'ultimo ubatch,
+  vedi 12.6). pendenza 8k->43k: -19% (coerente con Q4_K_XL). mat path
+  confermato attivo da tutte le linee di evidenza (12.3), incluso il
+  draft MTP (buffer mat f16, 340 MiB x2 su dev1).
+
+### 12.5 Note e aperti
+
+- dev1 a 0 MiB liberi al boot (con MTP) e' by design: pesi blk 38-64 +
+  ring + 2x buffer mat (main+draft) + graph buffer = ~11.5/12 GB;
+  senza MTP restano ~1.9 GB. Su dev1 i chunk compressi vanno subito in
+  RAM (VRAM finita = condizione di spec); su dev0 (4.8 GB liberi)
+  restano in VRAM
+- buffer mat a 174080 ctx, 1 stream, q8_0: 174080 x 1088 B = ~180 MiB
+  per tensore, ~361 MiB per (cache, device) K+V
+- il fill op disabilita la CUDA graph capture dell'intero grafo (hook
+  di esclusione in ggml-cuda.cu)
+- Aperti: parallel>1 (5 t/s a 40 slot) in attesa del log con
+  diagnostiche (pool exhaustion, VRAM free, anchor); fase 4 (fill
+  incrementale, skip H2D steady-state, CUDA graph)
+
+### 12.6 Crash sul confine VRAM->RAM (12-11, IQ4_XS + MTP) e fix
+
+Diagnosi. Nel run di 12.4 (IQ4_XS, MTP on) il pool di dev1 si e'
+esaurito a ~80.8k ctx (cache main q8_0 e draft f16); il tier RAM e'
+partito come da spec. Sul ultimo ubatch (86934 token) il fill del
+draft e' fallito: "RAM-tier scratch alloc failed (13095618 bytes)".
+13095618 / 65790 = 199 = numero di chunk RAM (f16, bound 65790 B) del
+tensore: lo scratch device mat_ram_scratch era reallocated grow-only
+(cudaFree + cudaMalloc alla misura dell'intero range RAM), e a 0 MiB
+liberi l'alloc falliva. L'op falliva lasciando un errore CUDA sticky:
+il backend (ggml_cuda_compute_forward) lo leggeva dopo l'op con
+cudaGetLastError() e CUDA_CHECK abortiva il processo.
+
+Fix. mat_ram_scratch e' ora a dimensione fissa: MAT_RAM_BATCH (128
+chunk) x chunk_bound, allocata una sola volta in fill_scratch_ensure
+(primo fill, quando il device ha ancora VRAM libera). Nessuna alloc
+device in corso d'opera. mat_fill_tensor fa lo staging del range RAM a
+batches: per batch H2D del sotto-range RAM (spezzato ai confini slab)
++ H2D delle array nvCOMP all'indice chunk globale + decompress del
+batch (status allo stesso offset in d_fill_status); lo status check
+resta un unico D2H + sync a fine fill. Le array mantengono l'indice
+globale, quindi la semantica del fill steady-state (no rebuild) e'
+inalterata. Rimosso il meccanismo di gen (mat_ram_scratch_gen /
+fill_ram_gen), valido solo con il realloc grow-only. Dimensioni dello
+scratch: ~4.3 MiB (q8_0) / ~8.0 MiB (f16) per (cache, device).
+
+Verifica. Nuovo caso fill n_kv=8192 in kvex-host-attn-test (256
+chunk = 2 batch H2D): --comp --q8 (tutto in VRAM) 16/16 PASS;
+--comp --q8 --comp-vram 1 (cap 512 KiB/entry, maggioranza dei chunk in
+RAM) 16/16 PASS, byte-identico.
+
+Nota. L'anchor ram_chunks conta solo i layer della cache 0 (main); i
+chunk RAM del draft (cache 1) non ci compaiono.
+
+### 12.7 Step A: il draft KV eredita il tipo del target
+
+Problema. Il contesto draft (MTP) allocava la sua KV col tipo default
+f16 anche quando il target girava q8_0: i buffer mat del draft su
+dev1 erano 340 MiB x2 contro i 180.62 MiB del q8_0 (12.4).
+
+Fix. common/speculative.cpp,
+common_base_params_to_speculative: il tipo KV del draft segue quello
+del target a meno che l'utente lo abbia imposto esplicitamente
+(-ctkd/-ctvd, flag cache_type_k_set/cache_type_v_set gia' presenti);
+la struct draft viene messa in sync per i log di trace.
+
+MTP lossless: inalterato. Il draft propone, il target decide
+(common/speculative.cpp, draft()); il tipo KV del draft cambia solo
+la memoria, non la correttezza.
+
+Esito nel run utente (12-11, IQ4_XS, MTP on): buffer mat draft
+q8_0, 180.62 MiB/tensore come la main.
+
+### 12.8 Step B: blk MTP + output sul device con piu' VRAM libera
+
+Problema. Il blocco MTP (blk 64) e il layer di output venivano
+piazzati dallo split layer standard: su dev1, gia' pieno di pesi +
+ring + buffer mat, il contesto MTP e i suoi buffer non trovavano
+spazio.
+
+Fix. src/llama-model.cpp, load_tensors: nei modelli MTP
+(n_layer_nextn > 0, senza router layer, blk nel range GPU) i layer
+del blocco MTP e il layer di output vanno sul device con piu' VRAM
+libera al momento del load; la KV cache e i buffer Kvex seguono il
+device dei layer (pin per dev_layer).
+
+Evidenza nel log: "MTP block and output layer assigned to device
+X (N MiB free)".
+
+Numeri run A+B (IQ4_XS, MTP on, -c 174000): attn main 9 layer su
+dev0 / 7 su dev1; buffer mat 180.62 MiB/tensore q8_0 (ctx 174000);
+decode ~28-29 t/s; run green 100k+ token.
+
+### 12.9 Coerenza: test frogger (esito accettato)
+
+Test: gioco frogger in HTML, prompt lungo, la rana muore sul
+secondo tronco.
+
+Diagnosi: meccanica del gioco, non bug del pipeline. Riga 9 del log:
+velocita' 38.4 px/s, dir -1, grid snap; l'annegamento non scrive
+niente nel log (by design). Il comportamento generato e' coerente
+con le regole del gioco; la morte e' un bug di generazione del
+modello 27B, non dell'inferenza Kvex.
+
+Esito: diagnosi accettata dall'utente. I test di coerenza
+aggiuntivi (modello diverso, temperatura, reasoning, quant, XL)
+restano in backlog, da fare in seguito.
+
+### 12.10 Step C: buffer mat dinamico (--kvex-mat-init)
+
+Obiettivo: non riservare il buffer mat a full ctx al boot (180.62
+MiB/tensore q8_0, ~361 MiB per (cache, device) K+V); partire
+piccolo e far crescere il buffer col contesto.
+
+CLI: --kvex-mat-init N (default 0 = full ctx, comportamento
+attuale; il default resta byte-identico, nessun grow possibile perche'
+n_needed <= full ctx sempre).
+
+C1 (init). Il buffer mat viene allocato con
+min(N, kv_size) token. Con N=1024 e q8_0: ~1.06 MiB/tensore al boot
+contro 180.62.
+
+C2 (grow). In build_attn_mha (blocco KVEX), prima della creazione
+dei view: se il target di grow (vedi sotto) supera k_b->ne[2]
+allora llama_kv_cache::kvex_mat_grow:
+- sync del sched: il compute in flight dell'ubatch precedente puo'
+  ancora leggere il buffer vecchio (graph_compute e' async; il
+  handler del fill legge src->data a compute time, puntatori
+  congelati al submit)
+- alloc del nuovo buffer: min(max(2x cur, n_needed), full ctx)
+- re-point in place del tensore (ne[2], nb[3], data, buffer), free
+  dell'vecchio. Il buffer e' SCRATCH: il fill op lo riscrive a ogni
+  ubatch, nessun data migration
+- il manager (kv_stream_manager) tiene i puntatori ai tensori:
+  vede il re-point automaticamente, nessun re-set
+- grow fallito (OOM): flag kvex_mat_grow_failed sulla cache, mat
+  path disabilitato per il resto della run, fallback al custom
+  streaming path (1 error log, nessun retry)
+
+n_needed = kq_mask->ne[0] = contesto pieno padded a 256. Anche in
+modalita' ring il conteggio e' il contesto pieno: v_cells e'
+dimensionato a full ctx, il ring (544) clampa solo i tensori k/v
+fisici; il fill scrive l'intero contesto dal pool
+(c.n_kv per stream = used_max_p1).
+
+Revert del "grow cap" (13-11): la prima versione capiva il target
+di grow a used + n_ubatch (contesto realmente in cache) per
+evitare un grow immediato al boot. Crash: il sizing build (mask a
+full ctx, usato al boot per dimensionare i buffer di compute)
+costruisce i view FA con n_kv = full ctx, e ggml_view_impl
+asserisce che il view stia nel tensore base (GGML_ASSERT
+ggml.c:1820). Il grow-to-full-ctx al boot e' LOAD-BEARING.
+
+Conseguenza: con --kvex-mat-init 1024 il primo sizing build
+(al boot) fa un grow 1024 -> full ctx in un solo passo (max(2x
+cur, n_needed) capped a kv_size): nessun risparmio VRAM al boot
+(l'avvantaggio era illusorio), solo il costo dell'alloc doppia
+transitoria. Decisione pendente: rollback di C1+C2 come
+cleanup, mantenendo il fix 12.11.
+
+Evidenza nel log:
+- al boot: "materialized KV buffer  1.06 MiB +  1.06 MiB
+  (1 streams x 1024 ctx (grows on demand), q8_0 K / q8_0 V, N
+  layers)"
+- al primo sizing build: "materialized KV buffer grew 1024 ->
+  174080 tokens (180.62 MiB + 180.62 MiB, 1 streams)"
+- grow fallito: error log + "staying on the streaming path"
+
+### 12.11 Bug Step C: cast di mctx invalido sui modelli hybrid (fix)
+
+Sintomo (run 13-11, IQ4_XS, senza -c): la cache main (hybrid, 16 attn
++ 48 SSM) restava sul custom streaming path (tg collasso 18.6 -> 14
+t/s, gpu per layer in crescita O(ctx): 2 -> 8 ms), mentre il draft
+MTP (kv cache piana) usava il mat path. Nel log: tutti i layer della
+main a "first attn on device", nessun "first mat fill" su cache 0.
+
+Causa: il check di grow aggiunto in Step C in build_attn_mha faceva
+`static_cast<const llama_kv_cache_context *>(mctx)`. Su un modello
+hybrid, pero', mctx (llm_graph_context::mctx = params.mctx) e' la
+`llama_memory_hybrid_context`, una classe a se' (tiene ctx_attn come
+membro, non e' derivata da llama_kv_cache_context). Il cast e'
+invalido: `kvex_mat_path_disabled()` leggeva kvex_mat_grow_failed
+all'offset sbagliato, cioe' heap garbage oltre l'oggetto; in quella
+run il valore letto era non-zero, mat path disabilitato in
+permanente sulla main. Sul draft (kv cache piana, mctx giusto) il
+cast era valido e il mat path funzionava.
+
+Fix: la cache si registra da se' al manager. Nel costruttore di
+llama_kv_cache (dopo register_layer) ora chiama
+`kvex_kv_host_attn_set_cache_obj(kvex_cache_id, this)`; il manager
+tiene il puntatore opaco per cache (cache_entry.cache_obj) e lo
+espone con `kvex_kv_host_attn_cache_obj(handle)`. Il grafo lo
+riscolve dal handle e fa `static_cast<llama_kv_cache *>`: il
+puntatore e' quello che la cache stessa ha registrato, cast sicuro
+per qualsiasi tipo di memoria (hybrid, piana, ...). Nel grafo:
+`!kv` (puntatore nullo) disabilita il mat path come fail-safe.
+
+File: src/kvex/kvex-api.h (2 funzioni), src/kvex/kvex-api.cpp,
+src/kvex/kv_stream_manager.h/.cu (campo + 2 metodi),
+src/llama-kv-cache.cpp (set_cache_obj nel costruttore),
+src/llama-graph.cpp (risoluzione via handle al posto del cast di
+mctx).
+
+Verifica: build verde, kvex-host-attn-test 11/11 PASS, smoke OK.
+In attesa della conferma nel log del server: "mat path active"
+anche su cache 0 (main), tg di decode ~28-29 t/s.
+
+### 12.12 Raw pool: isolamento del costo della compressione
+
+Obiettivo: separare il costo della compressione/decompressione
+dal costo del meccanismo (pool + ring + mat path + FA). Con
+--kvex-mat-streams N e senza --kvex-comp-kv il sistema va in
+modalita' "raw pool": meccanismo identico, dati in copia raw
+(invece di compressi). A/B: stesso comando e stesso contesto;
+differenza raw vs comp = costo della sola compressione (il raw
+muove piu' byte del comp: e' parte della misura). Attenzione:
+il pool raw occupa ~2x la VRAM del pool comp (1088 B/tok q8_0
+vs LZ4 ~metà) -> OOM piu' probabile in raw, by design.
+
+Motivazione: la run comp a 68K (13-11) dava tg 6.57 t/s con
+pool tutto VRAM (vram_chunks=68576, ram_chunks=0): il tiering
+non spiega il collasso. Senza i 2 flag il sistema va sul custom
+streaming path (molto lento: prompt 305 -> 140 t/s), quindi
+serviva un A/B con stesso meccanismo e dati non compressi.
+
+Meccanismo (i rami raw specchiano 1:1 i rami comp, nessuna
+ottimizzazione):
+- write (comp_stream_compress): stesso staging su d_comp_in,
+  stesso probe (max_out = chunk_raw), stesso tiering (vram_alloc
+  fallito -> D2H + RAM). Prefix VRAM: staging D2D + append del
+  chunk staged (nessun nvCOMP compress). Suffix RAM: copia raw
+  in RAM (nessun LZ4); ring -> D2H su h_raw poi copia
+- fill (mat_fill_tensor): stesso staging RAM su mat_ram_scratch,
+  stesso array puntatori, stesso batching; al posto del nvCOMP
+  decompress il kernel gather kvex_raw_gather_kernel (one
+  launch per batch, scattered -> contiguous, mirror fedele del
+  batched nvCOMP); tail identico (D2D dal ring)
+- custom streaming path (fallback) ROTTO in raw: lo store e' il
+  ring e load_block_comp richiede nvCOMP; il grafo abortisce
+  loud (GGML_ABORT in build_attn_mha: ring + !comp + mat non OK)
+  invece di corrompere in silenzio
+
+Gating (feature off di default, flusso comp intatto):
+- pool_mode() = comp || mat_streams > 0: register_cache
+- ring: kvex_comp_kv || kvex_mat_streams > 0
+- buffer mat: kvex_mat_streams > 0 (prima serviva comp)
+- fill_mat / fill_mat_ptrs / mat_layout / mat_ptr: mat_streams
+  > 0 (prima serviva comp)
+- anchor di fill_mat_ptrs: incondizionale (cache 0, lidx 0);
+  anchor di attn(): invariato (params.comp, solo custom path)
+- h_comp/h_raw sempre allocati; array host nvCOMP + workspaces
+  solo comp; d_comp_in + mat_ram_scratch sempre (raw li usa
+  come staging)
+- test: flag --raw su kvex-host-attn-test (esclusivo con
+  --comp); fill cases gated su (comp || raw)
+
+Test (13-11, standalone GPU):
+- --comp --q8: 18/18 PASS (path compresso intatto)
+- --comp: 18/18 PASS
+- --raw --q8: 18/18 PASS (fill 64k + fill ring byte-exact)
+- --raw: 18/18 PASS
+- smoke: OK
+
+Numeri server A/B: da raccogliere (stesso prompt 68K, comp vs
+raw senza i 2 flag).

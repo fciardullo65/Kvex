@@ -104,6 +104,22 @@ static void test(void) {
             assert(draft.n_ubatch == 512); // inherits the target by default
         }
 
+        // the draft KV type inherits the target's unless explicitly set
+        base.cache_type_k = GGML_TYPE_Q8_0;
+        base.cache_type_v = GGML_TYPE_Q8_0;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(draft.cache_type_k == GGML_TYPE_Q8_0);
+            assert(draft.cache_type_v == GGML_TYPE_Q8_0);
+        }
+
+        base.speculative.draft.cache_type_k = GGML_TYPE_F16;
+        base.speculative.draft.cache_type_k_set = true;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(draft.cache_type_k == GGML_TYPE_F16);
+        }
+
         base.speculative.draft.n_ubatch = 8;
         {
             const auto draft = common_base_params_to_speculative(base);

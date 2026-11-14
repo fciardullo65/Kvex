@@ -351,6 +351,12 @@ struct server_slot {
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
+        // the state size is 0 when the save is unsupported (e.g. the kv_host_attn ring):
+        // do not cache, the restore would be a no-op and desync the token list from the memory state
+        if (cur_size == 0) {
+            return false;
+        }
+
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 

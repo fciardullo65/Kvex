@@ -64,6 +64,9 @@ struct llama_cparams {
     bool    kv_host_attn;       // enable host-resident KV streaming attention
     bool    kvex_comp_kv;       // LZ4-compress the host KV cache in VRAM (requires kv_host_attn)
     double kvex_comp_vram_mib;    // VRAM budget per cache in MiB for the compressed arena (0 = worst case, negative = auto)
+    int32_t kvex_mat_streams;    // streams of the materialized KV buffer for the native FA path (0 = off)
+    int32_t kvex_mat_init;       // initial token count of the materialized KV buffer (0 = full ctx; the buffer grows on demand)
+    bool    kvex_gather_fa;      // native FA over the dense raw pool: chunks land at fixed offsets, the fill writes the tail only (raw pool mode only)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

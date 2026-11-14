@@ -38,14 +38,24 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   kv_host_attn,
+                  int32_t   kv_host_block_size,
+                     bool   kvex_comp_kv,
+                   double    kvex_comp_vram_mib,
+                  int32_t    kvex_mat_streams,
+                  int32_t    kvex_mat_init,
+                  bool       kvex_gather_fa,
+                  uint32_t   kvex_n_ubatch) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        kv_host_attn, kv_host_block_size, kvex_comp_kv, kvex_comp_vram_mib,
+        kvex_mat_streams, kvex_mat_init, kvex_gather_fa, kvex_n_ubatch),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own

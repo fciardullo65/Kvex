@@ -2660,8 +2660,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
     }
 
-    result.cache_type_k  = params_spec.cache_type_k;
-    result.cache_type_v  = params_spec.cache_type_v;
+    // the draft KV type follows the target's unless the user set it explicitly
+    result.cache_type_k  = params_spec.cache_type_k_set ? params_spec.cache_type_k : result.cache_type_k;
+    result.cache_type_v  = params_spec.cache_type_v_set ? params_spec.cache_type_v : result.cache_type_v;
+    // keep the draft struct in sync so trace logs show the effective type
+    result.speculative.draft.cache_type_k = result.cache_type_k;
+    result.speculative.draft.cache_type_v = result.cache_type_v;
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 

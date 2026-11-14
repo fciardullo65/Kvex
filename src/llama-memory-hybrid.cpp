@@ -34,6 +34,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                   int32_t   kv_host_block_size,
                      bool   kvex_comp_kv,
                   double    kvex_comp_vram_mib,
+                 int32_t    kvex_mat_streams,
+                 int32_t    kvex_mat_init,
+                 bool       kvex_gather_fa,
                  uint32_t   kvex_n_ubatch) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
@@ -60,6 +63,9 @@ llama_memory_hybrid::llama_memory_hybrid(
         kv_host_block_size,
         kvex_comp_kv,
         kvex_comp_vram_mib,
+        kvex_mat_streams,
+        kvex_mat_init,
+        kvex_gather_fa,
         kvex_n_ubatch
     )),
     mem_recr(new llama_memory_recurrent(

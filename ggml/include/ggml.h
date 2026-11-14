@@ -575,6 +575,7 @@ extern "C" {
         GGML_OP_FLASH_ATTN_EXT,
         GGML_OP_FLASH_ATTN_BACK,
         GGML_OP_KV_HOST_ATTN,
+        GGML_OP_KV_HOST_ATTN_FILL,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
         GGML_OP_WIN_PART,
@@ -2545,6 +2546,17 @@ extern "C" {
             struct ggml_tensor  * q,
             int32_t               handle,
             float                 scale);
+
+    // Kvex Module B: materialized KV fill for the native FA path. The backend
+    // hook materializes the decompressed KV of the ubatch streams of this layer
+    // into the k/v buffers (src[1], src[2]) on the compute stream. The dst is a
+    // placeholder; the buffers are read by the flash attention op that follows.
+    GGML_API struct ggml_tensor * ggml_kv_host_attn_fill(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            int32_t               handle,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v);
 
     // Kvex Module B: the CUDA backend hook for GGML_OP_KV_HOST_ATTN forwards the
     // compute to a handler registered by the application (the kvex stream manager).

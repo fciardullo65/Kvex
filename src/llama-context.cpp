@@ -374,6 +374,18 @@ llama_context::llama_context(
     cparams.kv_host_block_size = params.kv_host_block_size;
     cparams.kvex_comp_kv       = params.kvex_comp_kv;
     cparams.kvex_comp_vram_mib = params.kvex_comp_vram_mib;
+    cparams.kvex_mat_streams   = params.kvex_mat_streams;
+    cparams.kvex_mat_init      = params.kvex_mat_init;
+    cparams.kvex_gather_fa     = params.kvex_gather_fa;
+
+    // the MTP draft context keeps the standard VRAM KV cache; the streaming path
+    // is only wired for the target context
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        cparams.kv_host_attn     = false;
+        cparams.kvex_comp_kv     = false;
+        cparams.kvex_gather_fa   = false;
+        cparams.kvex_mat_streams = 0;
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -422,6 +434,12 @@ llama_context::llama_context(
                 LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget auto)\n", __func__);
             } else {
                 LLAMA_LOG_INFO("%s: kvex_comp_kv      = true (vram budget %g MiB per cache)\n", __func__, cparams.kvex_comp_vram_mib);
+            }
+        }
+        if (!cparams.kvex_comp_kv && cparams.kvex_mat_streams > 0) {
+            LLAMA_LOG_INFO("%s: kvex_mat_streams  = %d (raw KV pool, no compression)\n", __func__, (int) cparams.kvex_mat_streams);
+            if (cparams.kvex_gather_fa) {
+                LLAMA_LOG_INFO("%s: kvex_gather_fa    = true (dense raw pool, native FA over the pool)\n", __func__);
             }
         }
     }
@@ -4089,6 +4107,9 @@ llama_context_params llama_context_default_params() {
         /*.kv_host_attn                =*/ false,
         /*.kvex_comp_kv                =*/ false,
         /*.kvex_comp_vram_mib          =*/ 0,
+        /*.kvex_mat_streams            =*/ 0,
+        /*.kvex_mat_init               =*/ 0,
+        /*.kvex_gather_fa              =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

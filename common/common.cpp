@@ -1310,6 +1310,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    common_kvex_balance_vram(params, mparams, cparams);
 
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     if (model == NULL) {
@@ -1789,6 +1790,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_host_attn       = params.kv_host_attn;
     cparams.kvex_comp_kv       = params.kvex_comp_kv;
     cparams.kvex_comp_vram_mib = params.kvex_comp_vram_mib;
+    cparams.kvex_mat_streams   = params.kvex_mat_streams;
+    cparams.kvex_mat_init      = params.kvex_mat_init;
+    cparams.kvex_gather_fa     = params.kvex_gather_fa;
 
     return cparams;
 }

@@ -119,6 +119,9 @@ public:
                       int32_t        kv_host_block_size = 0,
                          bool           kvex_comp_kv = false,
                       double       kvex_comp_vram_mib = 0,
+                      int32_t      kvex_mat_streams = 0,
+                      int32_t      kvex_mat_init = 0,
+                      bool         kvex_gather_fa = false,
                       uint32_t     kvex_n_ubatch = 0);
 
     ~llama_kv_cache() = default;
@@ -166,6 +169,16 @@ public:
 
     // Kvex Module B: the id of this cache in the host-KV stream manager (-1 if not registered)
     int32_t get_kvex_cache_id() const { return kvex_cache_id; }
+
+    // Kvex Module B: true once a mat buffer grow failed: the cache stays on the streaming path
+    bool kvex_mat_path_disabled() const { return kvex_mat_grow_failed; }
+
+    // Kvex Module B: grow the materialized KV buffer of one device to fit
+    // n_needed tokens. the buffer is scratch (the fill op rewrites it for every
+    // ubatch), so no data migration: the in-flight compute still reading the
+    // old buffer is synchronized before it is released. returns the new
+    // capacity, 0 on failure
+    uint32_t kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed, ggml_backend_sched_t sched);
 
     bool get_has_shift() const;
 
@@ -297,9 +310,44 @@ private:
     // Kvex Module B: id of this cache in the host-KV stream manager (-1 if not registered)
     int32_t kvex_cache_id = -1;
 
+    // Kvex Module B: materialized KV buffer of the native FA path. one buffer per
+    // (cache, device), shared across the layers: the fill op of each layer
+    // decompresses the whole context of the ubatch streams into it, the standard
+    // flash attention reads it, and the fill of the next layer overwrites it
+    struct kvex_mat_dev {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf_k;
+        ggml_backend_buffer_ptr buf_v;
+        ggml_tensor * k_mat = nullptr; // [head_dim, n_head_kv, ctx, mat_streams], token-major
+        ggml_tensor * v_mat = nullptr;
+    };
+    std::map<ggml_backend_dev_t, kvex_mat_dev> kvex_mat;
+
+    // Kvex Module B: set when a mat buffer grow fails: the cache stays on the
+    // streaming path for the rest of the run
+    bool kvex_mat_grow_failed = false;
+
     // Kvex Module B: physical token count of the k/v tensors when the compressed
     // KV ring is active (0 = full host store)
     uint32_t kvex_ring_size = 0;
+
+    // Kvex Module B: dense raw pool of the gather-FA path. one per layer (the
+    // layers of a cache span the devices), layout [head_dim, n_head_kv, pool_ctx,
+    // n_stream] store type: the complete chunks land at their fixed offsets at
+    // the append time, the fill writes only the partial tail, and the native
+    // flash attention reads the pool directly. VRAM-only: allocated up front at
+    // the full context, no RAM tier, no grow
+    struct kvex_gather_layer {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf_k;
+        ggml_backend_buffer_ptr buf_v;
+        ggml_tensor * k = nullptr; // [head_dim, n_head_kv, pool_ctx_k, n_stream], store layout
+        ggml_tensor * v = nullptr;
+        uint32_t il = 0;
+        uint32_t pool_ctx_k = 0;
+        uint32_t pool_ctx_v = 0;
+    };
+    std::vector<kvex_gather_layer> kvex_gather;
 
     // pre-computed hadamard martrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
@@ -432,6 +480,16 @@ public:
 
     // Kvex Module B: id of the cache in the host-KV stream manager (-1 if not registered)
     int32_t get_kvex_cache_id() const { return kv ? kv->get_kvex_cache_id() : -1; }
+
+    // Kvex Module B: grow the materialized KV buffer of the cache (see llama_kv_cache::kvex_mat_grow)
+    uint32_t kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed, ggml_backend_sched_t sched) const {
+        return kv ? kv->kvex_mat_grow(dev, n_needed, sched) : 0;
+    }
+
+    // Kvex Module B: true once a mat buffer grow failed: the cache stays on the streaming path
+    bool kvex_mat_path_disabled() const {
+        return kv ? kv->kvex_mat_path_disabled() : true;
+    }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

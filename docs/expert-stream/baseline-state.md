@@ -10,7 +10,7 @@ Branch:
 | Branch | Commit | Note |
 |---|---|---|
 | `feature/modulo-b-skeleton` | `69b3538f2` | lavoro Kvex pre-esperto-stream (33 commit sopra `upstream/master` `ddf48f85c`) |
-| `feature/expert-stream` | da `69b3538f2` | branch del nuovo motore; baseline = punta di questo branch |
+| `feature/expert-stream` | `597f4a2ed` | branch del nuovo motore; baseline = punta di questo branch |
 | `main` | `c9ec23977` | finale modulo A (persistent prefix caching) |
 | `master` | `ddf48f85c` | `upstream/master` |
 
@@ -49,11 +49,11 @@ Cosa fanno:
 
 ```
 git checkout feature/expert-stream
-git log --oneline -4   # deve mostrare i 4 commit qui sotto
+git log --oneline -4   # deve mostrare i 4 commit qui sotto (punta)
+597f4a2ed tools : add the Phase 2 baseline benchmark suite
+7f4bd1686 tools : add random-read disk benchmark and USB SSD results
+ed23fadce docs : expert-stream Phase 1 report, baseline state and analysis tools
 69b3538f2 kvex : refine the VRAM balance solver for hybrid SSM layers
-93aa8bf90 kvex : add --kvex-fa-q8 in-kernel q8_0 dequant for the native FA
-de6ff46e8 kvex : add --kvex-balance-vram layer split balancer
-a6439d882 kvex : drop the VRAM balance layer split (pre-optimization state)
 
 cmake -S . -B build-baseline -G "Visual Studio 17 2022" -A x64 ^
   -DGGML_CUDA=ON -DGGML_CUDA_FA=ON ^
@@ -65,8 +65,10 @@ cmake --build build-baseline --config Release --parallel
 
 ## 4. Definizione di baseline
 
-- Codice: punta di `feature/expert-stream` (i 3 commit sopra + il commit di
-  docs/tools).
+- Codice: punta di `feature/expert-stream` (3 commit kvex + commit di
+  docs/tools + suite benchmark di Fase 2 in `expert-stream/bench/`).
+- Il benchmark si lancia con `expert-stream/bench/run_baseline.bat` (vedi
+  `expert-stream/bench/README-run.md`): serve ~26-28 GB di VRAM libera.
 - Build: `build-baseline` (Release, CUDA).
 - Percorso di esecuzione: quello **attuale del fork**, senza nuove modifiche:
   esperti su host (`-ncmoe`), MoE cache SLRU esistente (`--moe-cache-mib`),

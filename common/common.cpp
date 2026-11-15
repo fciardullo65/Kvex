@@ -1793,6 +1793,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kvex_mat_streams   = params.kvex_mat_streams;
     cparams.kvex_mat_init      = params.kvex_mat_init;
     cparams.kvex_gather_fa     = params.kvex_gather_fa;
+    cparams.kvex_fa_q8         = params.kvex_fa_q8;
 
     return cparams;
 }

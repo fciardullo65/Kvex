@@ -377,6 +377,8 @@ llama_context::llama_context(
     cparams.kvex_mat_streams   = params.kvex_mat_streams;
     cparams.kvex_mat_init      = params.kvex_mat_init;
     cparams.kvex_gather_fa     = params.kvex_gather_fa;
+    cparams.kvex_fa_q8         = params.kvex_fa_q8;
+    ggml_kvex_fa_q8_set(cparams.kvex_fa_q8);
 
     // the MTP draft context keeps the standard VRAM KV cache; the streaming path
     // is only wired for the target context
@@ -442,6 +444,9 @@ llama_context::llama_context(
                 LLAMA_LOG_INFO("%s: kvex_gather_fa    = true (dense raw pool, native FA over the pool)\n", __func__);
             }
         }
+    }
+    if (cparams.kvex_fa_q8) {
+        LLAMA_LOG_INFO("%s: kvex_fa_q8          = true (in-kernel q8_0 dequant for the native FA)\n", __func__);
     }
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
@@ -4110,6 +4115,7 @@ llama_context_params llama_context_default_params() {
         /*.kvex_mat_streams            =*/ 0,
         /*.kvex_mat_init               =*/ 0,
         /*.kvex_gather_fa              =*/ false,
+        /*.kvex_fa_q8                  =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

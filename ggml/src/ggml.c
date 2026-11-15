@@ -5663,6 +5663,19 @@ ggml_kv_host_attn_handler_t ggml_kv_host_attn_get_handler(void) {
     return g_ggml_kv_host_attn_handler;
 }
 
+// ggml_kvex_fa_q8
+
+// Kvex: in-kernel q8_0 dequant for the native FA, off by default
+static bool g_ggml_kvex_fa_q8 = false;
+
+void ggml_kvex_fa_q8_set(bool enabled) {
+    g_ggml_kvex_fa_q8 = enabled;
+}
+
+bool ggml_kvex_fa_q8_get(void) {
+    return g_ggml_kvex_fa_q8;
+}
+
 struct ggml_tensor * ggml_kv_host_attn(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

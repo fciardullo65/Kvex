@@ -410,6 +410,7 @@ extern "C" {
         int32_t kvex_mat_streams;    // streams of the materialized KV buffer for the native FA path (0 = off)
         int32_t kvex_mat_init;       // initial token count of the materialized KV buffer (0 = full ctx; the buffer grows on demand)
         bool    kvex_gather_fa;      // native FA over the dense raw pool: chunks land at fixed offsets, the fill writes the tail only (requires kv_host_attn + kvex_mat_streams, no compression)
+        bool    kvex_fa_q8;          // in-kernel q8_0 dequant for the native FA: skips the F16 materialization buffer (requires q8_0 KV types, head dim 256, GQA > 4)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

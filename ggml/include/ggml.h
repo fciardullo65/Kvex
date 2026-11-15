@@ -2565,6 +2565,10 @@ extern "C" {
     GGML_API void ggml_kv_host_attn_set_handler(ggml_kv_host_attn_handler_t handler);
     GGML_API ggml_kv_host_attn_handler_t ggml_kv_host_attn_get_handler(void);
 
+    // Kvex: in-kernel q8_0 dequant for the native FA (off by default)
+    GGML_API void ggml_kvex_fa_q8_set(bool enabled);
+    GGML_API bool ggml_kvex_fa_q8_get(void);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

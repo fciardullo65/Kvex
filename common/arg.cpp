@@ -1729,6 +1729,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KVEX_GATHER_FA"));
     add_opt(common_arg(
+        {"--kvex-fa-q8"},
+        string_format("Kvex: dequantize the q8_0 K/V in-kernel in the native flash attention instead of materializing an F16 copy in the compute buffer (requires q8_0 KV cache types, head dim 256 and GQA > 4), default: %d", params.kvex_fa_q8),
+        [](common_params & params) {
+            params.kvex_fa_q8 = true;
+        }
+    ).set_env("LLAMA_ARG_KVEX_FA_Q8"));
+    add_opt(common_arg(
         {"--kvex-balance-vram"},
         string_format("Kvex: balance the layer split across the devices so that each device is left with roughly the same amount of free VRAM after the model weights, the KV pools (full ctx) and the MTP draft are allocated. only takes over the default split (no --tensor-split, no --fit), default: %d", params.kvex_balance_vram),
         [](common_params & params) {

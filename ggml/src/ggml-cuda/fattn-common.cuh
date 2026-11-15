@@ -84,6 +84,54 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
+// Kvex: in-kernel q8_0 dequant for the MMA F16 path (no F16 materialization buffer).
+// Mirrors the GQA entry of ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2, the dequant
+// kernel is only instantiated for the 256 head dimension.
+static inline bool ggml_cuda_fattn_mma_f16_q8_dequant(const ggml_tensor * dst) {
+    if (!ggml_kvex_fa_q8_get()) {
+        return false;
+    }
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+
+    if (Q->ne[0] != 256 || V->ne[0] != 256) {
+        return false;
+    }
+
+    if (Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] <= 4) {
+        return false;
+    }
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (!mask || max_bias != 0.0f || logit_softcap != 0.0f || K->ne[1] % FATTN_KQ_STRIDE != 0) {
+        return false;
+    }
+
+    for (const ggml_tensor * t : {Q, K, V, mask}) {
+        if (t == nullptr || ggml_is_quantized(t->type)) {
+            continue;
+        }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds_v) {

@@ -67,6 +67,7 @@ struct llama_cparams {
     int32_t kvex_mat_streams;    // streams of the materialized KV buffer for the native FA path (0 = off)
     int32_t kvex_mat_init;       // initial token count of the materialized KV buffer (0 = full ctx; the buffer grows on demand)
     bool    kvex_gather_fa;      // native FA over the dense raw pool: chunks land at fixed offsets, the fill writes the tail only (raw pool mode only)
+    bool    kvex_fa_q8;          // in-kernel q8_0 dequant for the native FA: skips the F16 materialization buffer
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

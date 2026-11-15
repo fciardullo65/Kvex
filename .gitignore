@@ -91,6 +91,7 @@
 !/examples/*/*/*.kts
 !/examples/sycl/*.bat
 !/examples/sycl/*.sh
+!/expert-stream/bench/*.bat
 
 # Python
 

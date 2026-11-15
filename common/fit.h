@@ -87,6 +87,14 @@ struct common_params;
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);
 
+// Kvex: pick the per-device layer counts (written to tensor_split) so that each device is left with
+// roughly the same free VRAM after weights, KV pools (full ctx) and the MTP draft are allocated
+//   - only takes over the default split: tensor_split must be all zeros, no --fit involved
+//   - does not modify mparams or cparams otherwise
+void common_kvex_balance_vram(common_params & params,
+                              llama_model_params & mparams,
+                              const llama_context_params & cparams);
+
 struct common_device_memory_data {
     int64_t total;
     int64_t free;

@@ -1244,16 +1244,17 @@ static std::vector<size_t> kvex_balance_solve(
         const std::vector<size_t> & slot_pool,
         int i_gpu_start, int act_gpu_layers,
         size_t f_tgt, int64_t mtp_weights, int64_t draft_pool,
-        size_t mtp) {
+        size_t mtp, size_t extra_per_dev) {
     const size_t n = d.size();
     const size_t tail = n - 1; // the split puts the tail slots (nextn layers, output) on the last device
 
     for (auto & e : d) {
-        e.extra = 0;
+        // the F16 materialization buffer is a fixed cost of every device
+        e.extra = (int64_t) extra_per_dev;
     }
-    d[mtp].extra = mtp_weights + draft_pool;
+    d[mtp].extra += mtp_weights + draft_pool;
     if (tail != mtp) {
-        d[tail].extra = -mtp_weights;
+        d[tail].extra -= mtp_weights;
     }
 
     std::vector<size_t> counts(n, 0);
@@ -1429,6 +1430,11 @@ void common_kvex_balance_vram(common_params & params,
     }
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
     const std::string pfx = arch + ".";
+    // some architectures nest the attention metadata under an "attention." sub-namespace
+    auto gguf_key_attn_u32 = [&gguf_key_u32, &pfx](const char * key, uint32_t def) -> uint32_t {
+        const uint32_t v = gguf_key_u32(pfx + "attention." + key, def);
+        return v != def ? v : gguf_key_u32(pfx + key, def);
+    };
     // without -c the context is created at the model's trained context; the per-stream cache size
     // is padded to 256 as in the context init
     const uint32_t n_seq = std::max<uint32_t>(1, cparams.n_seq_max);
@@ -1477,7 +1483,8 @@ void common_kvex_balance_vram(common_params & params,
         }
         layer_bytes[(size_t) il] += gguf_get_tensor_size(gguf_ctx.get(), i);
         ++num;
-        if (strcmp(num, "attn_v") == 0) {
+        // the tensor name may carry a suffix (attn_v.weight)
+        if (strncmp(num, "attn_v", 6) == 0 && (num[6] == '\0' || num[6] == '.')) {
             is_attn[(size_t) il] = 1;
             if (kv_elems == 0) {
                 // attn_v is {n_embd, n_head_kv * head_dim}, possibly transposed
@@ -1490,8 +1497,8 @@ void common_kvex_balance_vram(common_params & params,
     }
     if (kv_elems == 0) {
         // fused qkv: fall back to the metadata
-        const uint32_t n_head_kv = gguf_key_u32(pfx + "head_count_kv", 0);
-        const uint32_t key_len   = gguf_key_u32(pfx + "key_length", 0);
+        const uint32_t n_head_kv = gguf_key_attn_u32("head_count_kv", 0);
+        const uint32_t key_len   = gguf_key_attn_u32("key_length", 0);
         if (n_head_kv > 0 && key_len > 0) {
             kv_elems = (size_t) n_head_kv * (size_t) key_len;
         }
@@ -1500,6 +1507,19 @@ void common_kvex_balance_vram(common_params & params,
         LOG_WRN("%s: cannot determine the KV element count, keeping the default split\n", __func__);
         return;
     }
+
+    // the recurrent (DeltaNet/SSM) state is a fixed per-layer cost (context-independent), allocated
+    // on the layer's device as F32: rows x (n_embd_r + n_embd_s). only model it when the SSM keys are
+    // present (hybrid architectures); the rows follow the cache init
+    const uint32_t ssm_conv  = gguf_key_u32(pfx + "ssm.conv_kernel", 0);
+    const uint32_t ssm_inner = gguf_key_u32(pfx + "ssm.inner_size", 0);
+    const uint32_t ssm_state = gguf_key_u32(pfx + "ssm.state_size", 0);
+    const uint32_t ssm_group = gguf_key_u32(pfx + "ssm.group_count", 0);
+    const size_t ssm_rows = (size_t) n_seq * (size_t)(1 + cparams.n_rs_seq);
+    const size_t ssm_layer = (ssm_state > 0 && ssm_inner > 0 && ssm_conv > 0)
+        ? ((size_t) (ssm_conv - 1) * (size_t) (ssm_inner + 2 * ssm_group * ssm_state)
+           + (size_t) ssm_state * (size_t) ssm_inner) * ssm_rows * 4
+        : 0;
 
     // the dense raw pool formula, mirroring llama-kv-cache.cpp: the raw KV size of one attn layer
     // at the full context. the dense pool (gather-FA path) takes it per attn layer of the main
@@ -1536,10 +1556,15 @@ void common_kvex_balance_vram(common_params & params,
     std::vector<size_t> slot_pool((size_t) n_layer_all + 1, 0);
     for (int il = 0; il < n_layer_all; ++il) {
         slot[(size_t) il] = layer_bytes[(size_t) il];
-        // the main cache pools only the attn layers of the main block
-        if (il < n_layer && is_attn[(size_t) il]) {
-            slot[(size_t) il] += pool_layer;
-            slot_pool[(size_t) il] = pool_layer;
+        if (il < n_layer) {
+            if (is_attn[(size_t) il]) {
+                // the main cache pools only the attn layers of the main block
+                slot[(size_t) il] += pool_layer;
+                slot_pool[(size_t) il] = pool_layer;
+            } else {
+                // the recurrent state of a DeltaNet layer, fixed per layer
+                slot[(size_t) il] += ssm_layer;
+            }
         }
     }
     slot[(size_t) n_layer_all] = output_bytes;
@@ -1557,27 +1582,54 @@ void common_kvex_balance_vram(common_params & params,
         draft_pool  = (int64_t) n_layer_nextn * (int64_t) kv_layer;
     }
 
+    // the native FA materializes the q8_0 K/V to F16 in the compute buffer: one buffer per device
+    // (reused across the device's attn layers via liveness) sized for the full ctx; the draft context
+    // keeps its own buffer on the MTP device. the in-kernel dequant (kvex_fa_q8) removes it
+    bool fa_q8 = false;
+    if (params.kvex_fa_q8) {
+        const uint32_t head_count    = gguf_key_attn_u32("head_count", 0);
+        const uint32_t head_count_kv = gguf_key_attn_u32("head_count_kv", 0);
+        const uint32_t key_length    = gguf_key_attn_u32("key_length", 0);
+        fa_q8 = key_length == 256 && head_count_kv > 0 && head_count % head_count_kv == 0 && head_count / head_count_kv > 4;
+    }
+    const size_t f16_buf = fa_q8 ? 0
+        : (cparams.type_k != GGML_TYPE_F16 ? (size_t) kv_size * kv_elems * 2 : 0)
+        + (cparams.type_v != GGML_TYPE_F16 ? (size_t) kv_size * kv_elems * 2 : 0);
+    if (draft_pool > 0 && f16_buf > 0) {
+        bool nextn_attn = false;
+        for (int il = n_mtp_first; il < n_layer_all; ++il) {
+            if (is_attn[(size_t) il]) {
+                nextn_attn = true;
+                break;
+            }
+        }
+        if (nextn_attn) {
+            draft_pool += (int64_t) f16_buf;
+        }
+    }
+
     int64_t total_bytes = draft_pool;
     for (int il = i_gpu_start; il < i_gpu_start + act_gpu_layers; ++il) {
         total_bytes += (int64_t) slot[(size_t) il];
     }
-    if (total_bytes >= (int64_t) total_free) {
-        LOG_WRN("%s: the model with the KV pools (%.2f GiB) does not fit the free VRAM (%.2f GiB), keeping the default split\n",
-                __func__, (double) total_bytes / 1073741824.0, (double) total_free / 1073741824.0);
+    const int64_t total_f16 = (int64_t) n * (int64_t) f16_buf;
+    if (total_bytes + total_f16 >= (int64_t) total_free) {
+        LOG_WRN("%s: the model with the KV pools and the F16 buffers (%.2f GiB) does not fit the free VRAM (%.2f GiB), keeping the default split\n",
+                __func__, (double) (total_bytes + total_f16) / 1073741824.0, (double) total_free / 1073741824.0);
         return;
     }
-    const size_t f_tgt = (size_t) ((total_free - (size_t) total_bytes) / n);
+    const size_t f_tgt = (size_t) ((total_free - (size_t) total_bytes - (size_t) total_f16) / n);
 
-    kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp);
+    kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp, f16_buf);
 
     // write the per-device layer counts: the model loader normalizes them and assigns contiguous blocks
     for (size_t i = 0; i < n; ++i) {
         params.tensor_split[i] = (float) d[i].layers;
     }
 
-    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, dense pool %s):\n",
+    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, F16 %zu MiB per device, SSM %zu MiB per DeltaNet layer, dense pool %s):\n",
             __func__, kv_size, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v), n_stream,
-            kv_layer / 1048576, pool_layer > 0 ? "on" : "off");
+            kv_layer / 1048576, f16_buf / 1048576, ssm_layer / 1048576, pool_layer > 0 ? "on" : "off");
     size_t off = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t free_expected = (int64_t) d[i].free - (int64_t) d[i].base - d[i].extra;

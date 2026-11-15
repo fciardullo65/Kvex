@@ -1,0 +1,37 @@
+Random-read USB SSD benchmark - Initio 3639S (D:), file: shard 00003 (43.84 GB)
+Date: 2026-11-15, tool: expert-stream/tools/disk_random_bench.py
+128 MiB per pass, 4K-aligned offsets, cold = first touch, warm = second pass same offsets.
+
+   block   QD pass |       IOPS      MB/s |     mean      p50      p90      p99   max(ms)
+    4096    1 cold |       5625     23.04 |    0.177    0.178    0.202    0.240     5.236
+    4096    1 warm |     220400    902.76 |    0.004    0.003    0.008    0.013     0.309
+    4096    4 cold |      27404    112.25 |    0.145    0.141    0.167    0.249     5.337
+    4096    4 warm |     302291   1238.18 |    0.013    0.010    0.024    0.041     0.397
+    4096    8 cold |      50078    205.12 |    0.159    0.152    0.191    0.320     1.424
+    4096    8 warm |     201580    825.67 |    0.039    0.034    0.069    0.119     0.514
+    4096   16 cold |      81328    333.12 |    0.194    0.184    0.247    0.404     1.473
+    4096   16 warm |     173678    711.38 |    0.090    0.082    0.170    0.296     0.735
+   65536    1 cold |       3184    208.67 |    0.313    0.307    0.341    0.523     1.477
+   65536    1 warm |     100205   6567.07 |    0.010    0.007    0.014    0.029     0.061
+   65536    4 cold |       7148    468.48 |    0.557    0.536    0.630    0.776     3.581
+   65536    4 warm |      79379   5202.16 |    0.047    0.041    0.071    0.172     0.547
+   65536    8 cold |       8250    540.65 |    0.962    0.949    1.061    1.200     1.639
+   65536    8 warm |      62492   4095.45 |    0.122    0.095    0.249    0.439     0.823
+   65536   16 cold |       8158    534.62 |    1.935    1.896    1.918    4.120     7.855
+   65536   16 warm |      77437   5074.91 |    0.183    0.153    0.372    0.665     1.045
+
+Sequential (Phase 1, disk_bench.py, shard 00002): 467 MB/s (8 GB, 2 trials).
+
+Interpretation for the engine:
+- 4K cold read ~0.18 ms (QD1), pipelined QD16 -> 81k IOPS / 333 MB/s
+- 64K cold read saturates the link already at QD4 (~468 MB/s)
+- PLE worst case (16 x 4K cold/token): ~2.8 ms serial, ~0.2-0.5 ms pipelined,
+  ~0.3 ms if the 64 KB lands in one 64K-aligned read; warm: negligible
+- Occasional spikes to 5-8 ms: waits must be event-driven, never timed assumptions
+- Experts dominate: 1.16 GB/token from disk = ~2.5 s cold; PLE is second order
+  -> the page-cache + prefetch PLE strategy (no bank) is expected to be sufficient
+
+Test-environment note: Python 3.13.5 os.read (ucrt read()) returns short reads
+on every file on this machine (C: and D:, sizes 100-860 B); ReadFile-based paths
+(file objects, PowerShell FileStream, and the llama_file/ReadFile path used by
+llama.cpp) return full reads. The benchmark uses unbuffered file objects.

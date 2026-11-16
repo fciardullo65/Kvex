@@ -63,7 +63,9 @@ set LOG=%OUT%\logs
 set RAMD=%OUT%\ram
 
 rem baseline config: all 48 MoE blocks on host, MoE cache on the GPUs, PLE lazy
-set ARGS=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+rem -st = single turn: the console-UI cli would otherwise stay in the REPL
+rem after the one-shot run and the batch would wait on it forever
+set ARGS=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -st -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
 
 rem ================= preflight =================
 echo.
@@ -149,7 +151,8 @@ rem %1 scenario, %2 prompt name, %3 n_predict
 echo --- %1 %2 (n=%3) --- >> "%OUT%\summary.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-cli -PathPrefix "%BIN%" -OutCsv "%RAMD%\%1_%2.csv" -MaxMinutes 45
 "%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS% -c %CTX% -f "%PROM%\%2.txt" -n %3 > "%LOG%\%1_%2.log" 2>&1
-findstr /C:"load time" /C:"prompt eval time" /C:"eval time" /C:"llama_moe_cache" "%LOG%\%1_%2.log" >> "%OUT%\summary.txt" 2>nul
+rem the console UI prints "[ Prompt: X t/s | Generation: Y t/s ]" instead of the classic timings lines
+findstr /C:"[ Prompt:" /C:"llama_moe_cache" "%LOG%\%1_%2.log" >> "%OUT%\summary.txt" 2>nul
 exit /b 0
 
 :reference
@@ -157,12 +160,13 @@ rem %1 prompt name
 echo --- reference %1 --- >> "%OUT%\summary.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-cli -PathPrefix "%BIN%" -OutCsv "%RAMD%\reference_%1.csv" -MaxMinutes 15
 "%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS% -c %CTX% -f "%PROM%\%1.txt" -n %N_REF% > "%OUT%\reference\%1.txt" 2> "%LOG%\reference_%1.log"
-findstr /C:"load time" /C:"prompt eval time" /C:"eval time" /C:"llama_moe_cache" "%LOG%\reference_%1.log" >> "%OUT%\summary.txt" 2>nul
+findstr /C:"[ Prompt:" /C:"llama_moe_cache" "%LOG%\reference_%1.log" >> "%OUT%\summary.txt" 2>nul
 exit /b 0
 
 :check_load
-rem %1 = logfile ; return errorlevel 1 if the run never reached prompt eval
-findstr /C:"prompt eval time" "%~1" >nul 2>&1
+rem %1 = logfile ; return errorlevel 1 if the run never completed a prompt eval
+rem the console UI prints "[ Prompt: X t/s | Generation: Y t/s ]" on completion
+findstr /C:"[ Prompt:" "%~1" >nul 2>&1
 if errorlevel 1 (
     exit /b 1
 )

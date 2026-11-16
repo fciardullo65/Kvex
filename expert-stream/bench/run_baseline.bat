@@ -65,11 +65,12 @@ set RAMD=%OUT%\ram
 rem baseline config: all 48 MoE blocks on host, MoE cache on the GPUs, PLE lazy
 rem -st = single turn: the console-UI cli would otherwise stay in the REPL
 rem after the one-shot run and the batch would wait on it forever
-rem -lv 3 = info logs: the cli defaults to ERROR level, which hides the
-rem llama_moe_cache hit/miss stats printed at exit (perplexity defaults to 3)
-set ARGS_CLI=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -st -lv 3 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+rem -lv 4 = trace logs: the cli defaults to ERROR level, and this fork maps
+rem src-level INFO (llama_moe_cache creation + hit/miss stats, model loader)
+rem to verbosity 4 (common/log.cpp common_log_get_verbosity), so -lv 3 hides them
+set ARGS_CLI=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -st -lv 4 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
 rem perplexity has no REPL, so no -st
-set ARGS_PPL=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -lv 3 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+set ARGS_PPL=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -lv 4 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
 
 rem ================= preflight =================
 echo.
@@ -132,7 +133,8 @@ call :reference p2_code
 call :reference p3_ita
 type "%PROM%\p1_tech.txt" "%PROM%\p2_code.txt" "%PROM%\p3_ita.txt" > "%OUT%\reference\ppl_input.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-perplexity -PathPrefix "%BIN%" -OutCsv "%RAMD%\reference_ppl.csv" -MaxMinutes 15
-"%BIN%\llama-perplexity.exe" -m "%MODEL%" %ARGS_PPL% -c 2048 -f "%OUT%\reference\ppl_input.txt" > "%OUT%\reference\ppl.txt" 2>&1
+rem -c 256: perplexity needs n_tokens >= 2*ctx, the input is 978 tokens
+"%BIN%\llama-perplexity.exe" -m "%MODEL%" %ARGS_PPL% -c 256 -f "%OUT%\reference\ppl_input.txt" > "%OUT%\reference\ppl.txt" 2>&1
 echo --- perplexity --- >> "%OUT%\summary.txt"
 findstr /C:"ppl" /C:"fbs" "%OUT%\reference\ppl.txt" >> "%OUT%\summary.txt" 2>nul
 echo. >> "%OUT%\summary.txt"

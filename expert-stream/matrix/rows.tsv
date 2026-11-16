@@ -1,0 +1,15 @@
+row_id	corpus	ctx	kv_variant	moe_cache_mib	prompt256	prompt512	has_req3	anchor	wave
+R08_G	nl	8192	G	20476	p1_tech		no	yes	1
+R16_G	nl	16384	G	20281	pfx_nl_16061		no	no	1
+R32_G	nl	32768	G	19897	pfx_nl_32445		no	no	1
+R64_G	nl	65536	G	19130	pfx_nl_65213	pfx_nl_64957	yes	no	1
+R64_H	nl	65536	H	20480	pfx_nl_65213	pfx_nl_64957	yes	no	1
+R128_G	nl	131072	G	17596	pfx_nl_130749	pfx_nl_130493	yes	no	2
+R128_H	nl	131072	H	20480	pfx_nl_130749	pfx_nl_130493	yes	no	2
+R128_HO	nl	131072	HO	20480	pfx_nl_130749	pfx_nl_130493	yes	no	2
+R256_G	nl	262144	G	14529	pfx_nl_261821	pfx_nl_261565	yes	no	3
+R256_H	nl	262144	H	20480	pfx_nl_261821	pfx_nl_261565	yes	no	3
+R256_HO	nl	262144	HO	20480	pfx_nl_261821	pfx_nl_261565	yes	no	3
+R32C_G	code	32768	G	19897	pfx_code_32445		no	no	2
+R128C_G	code	131072	G	17596	pfx_code_130749	pfx_code_130493	yes	no	3
+R256C_G	code	262144	G	14529	pfx_code_261821	pfx_code_261565	yes	no	4

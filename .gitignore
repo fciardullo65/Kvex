@@ -92,6 +92,7 @@
 !/examples/sycl/*.bat
 !/examples/sycl/*.sh
 !/expert-stream/bench/*.bat
+!/expert-stream/matrix/*.bat
 
 # Python
 

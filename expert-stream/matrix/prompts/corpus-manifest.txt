@@ -1,0 +1,95 @@
+Corpus and prompt manifest - expert-stream Step 0 benchmark matrix
+Date: 2026-11-16. Model: Qwen3.8-Flash-Next UD-IQ4_XS (D:\models\unsloth-UD-IQ4_XS).
+Tokenizer: D:\AI\llama.cpp\build-matrix\bin\Release\llama-tokenize.exe on shard 1.
+
+== Corpora (line endings CRLF unless noted) ==
+
+war_and_peace.txt   3288210 B   749149 tokens
+  Source: War and Peace, Maude translation, Standard Ebooks (epub text extracted).
+  Primary corpus for the matrix (NL long-form).
+  sha256: 03716E2EA88F30950330CCF7E2CC7DD320109055FB86B82862BD00B3607D424D
+
+redis-7.4.0.txt     13411637 B  3926646 tokens
+  Source: redis source tree, tag 7.4.0, commit c9d29f6a918c335bc1778d9f68e521c1bbb36a0f.
+  1030 files, path-sorted, 2 MB per-file cap, deps/tests/vendor excluded.
+  Secondary corpus for the matrix (code).
+  sha256: FE165C086489EEE04475CC5836588339E81BAB54922FC75A15DB6C8080DC48D4
+
+p1_tech.txt         1294 B      250 tokens   (LF line endings)
+  Short technical prompt, anchor prompt of row R08_G.
+  sha256: 3C07F6568D49C183EE2A9C661D3420D229199CC4707D157725B20E251DFC1788
+
+== Golden anchor ==
+
+matrix\golden\p1_golden.txt  642 chars, single line (no embedded newline)
+  Deterministic 128-token thinking text produced by the baseline cli run:
+  llama-cli -m <mdl> -ngl 99 -ncmoe 48 --moe-cache-mib 20480 -lzm on -st -lv 4
+    -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42 -c 8192 -n 128 -f p1_tech.txt
+  Console-UI one-shot (-st). No "[End thinking]" in the file.
+  Anchor check (row R08_G): server log "task.n_tokens = 301" AND the SSE stream
+  text (reasoning_content + content deltas in arrival order) must StartsWith this
+  file. Mismatch aborts the whole campaign.
+
+== Chat template overhead ==
+
+OH = 51 tokens. Verified by rendering the ACTUAL GGUF field
+tokenizer.chat_template (9993 B) with Python jinja2 3.1.3,
+trim_blocks=True, lstrip_blocks=True, single user message, add_generation_prompt,
+no system message, no tools, enable_thinking undefined/true:
+  p1_tech.txt (250 tokens) -> 301 total   (the golden run)
+  enable_thinking=false -> 261 total
+Never reuse a hand-reconstructed template (it gives 300, wrong).
+
+== Prefix sizing ==
+
+N(ctx, 256-gen) = ctx - 256 - 51 - 16 = ctx - 323   (margin 16 tokens)
+N(ctx, 512-gen) = ctx - 512 - 51 - 16 = ctx - 579   (margin 16 tokens)
+
+The server does not pre-validate prompt + max_tokens against ctx; if the
+context fills mid-generation the slot stops with STOP_TYPE_LIMIT
+(server-context.cpp:2247). The margin keeps every request inside ctx, and the
+driver asserts per request from the log: task.n_tokens + n_gen <= ctx.
+
+== Prefix files ==
+
+Method NL (war_and_peace): piece reconstruction from the default-mode tokenize
+  output of the full corpus (suffix-aware parse, text-mode CRLF inverse).
+  K0 = byte offset after piece N; file = corpus[:K0]; verified corpus-prefix.
+Method code (redis): binary search on the real tokenizer:
+  K = smallest K with tokenize(corpus[:K]) >= N; first N-1 token IDs verified
+  against the full-corpus ID list.
+
+name                N        K(byte)   actual   method   sha256
+pfx_nl_16061.txt    16061    69010     16061    NL       7FB7437A9ACF28F84C84F87DB45165E4DE2B826DF37B41ED8CD4A7FEF965BB5C
+pfx_nl_32445.txt    32445    139006    32445    NL       6ABC289662296F1B4A3D45D9D3DF8CB0F2C320F61B35237AA7E38067C5833ABE
+pfx_nl_64957.txt    64957    279992    64957    NL       69D2314C36B3BF22D5C435B5D35E71278BC91CA30C86F985B5A78A1B9A5C65CF
+pfx_nl_65213.txt    65213    281057    65213    NL       6F9AA8BA7776F0AF4B79EE37199B433B514E9FFAC414197826A44AF6E262FAA5
+pfx_nl_130493.txt   130493   564796    130493   NL       81C4503436992D62133995D2555C2E7E6BA54D8DD4D49787A8E163D757136277
+pfx_nl_130749.txt   130749   565853    130749   NL       85458FE55CAB002927BEF80C553221075DC627654876B43E935811E3652FF5E9
+pfx_nl_261565.txt   261565   1129260   261564   NL       11E79917CC63E66598F44D0A25B7DF85CD1118E8FAD04BD61496A72C6936D53E
+pfx_nl_261821.txt   261821   1130485   261820   NL       B3891BDA850A24FB29134CCF7FD0E0D7307DA1663076A0DE5611C4B679BF3824
+pfx_code_32445.txt  32445    117317    32445    code     0973F0E836D804779915D96679669AA2B110CA67696547E7A83A3446E77E2E1E
+pfx_code_130493.txt 130493   472973    130493   code     45F6E1E972D0F0CF2FE10C50E06ED82212BA8CB8136A97AB287EB01880471BAB
+pfx_code_130749.txt 130749   474068    130749   code     13A8612C3C8E1795003798C75F8876068A613E5E1153596CFE5F9C1FE856FEA7
+pfx_code_261565.txt 261565   915456    261565   code     99124799C2BE20D793C1A15CCE1B25B2A8E2150E15A879A9D92A02240366B5D7
+pfx_code_261821.txt 261821   916311    261821   code     ACD5AF53811E56FE2223CFFF6F1E665F538C244B1654A82C837F05D8E52702A6
+
+sized-256 (req1/req2): 16061/32445/65213/130749/261821 NL, 32445/130749/261821 code
+sized-512 (req3 only): 64957/130493/261565 NL, 130493/261565 code
+Build scripts (kept in D:\Temp\opencode, not part of the repo):
+  make_prefixes.py, make_prefixes_redis.py, build_pfx_512.py
+
+== Tokenizer quirks (affect prefix tooling only, recorded for the report) ==
+
+1. Windows text-mode stdout of llama-tokenize turns every LF into CRLF;
+   reverse with replace("\r\n", "\n") after suffix stripping.
+2. Invalid-UTF-8 pieces close with "' (utf-8 decode failure)\n" (26-byte
+   suffix in raw mode, "\r\n" in file space).
+3. The Qwen BPE pre-tokenizer regex is tail-context dependent: a truncated
+   file can give N +/- a few tokens. All but the last token are stable.
+   Observed: pfx_nl_261821 -> 261820, pfx_nl_261565 -> 261564 (first N-2
+   IDs match). Within the 16-token margin; no action needed.
+4. token->piece decode is LOSSY for redis: corpus bytes [0x5C,0x6E]
+   (backslash-n) tokenize to token 198 whose piece decodes to a real LF, so
+   piece reconstruction != corpus bytes for code. Hence the code prefixes
+   use binary search on the real tokenizer, not piece reconstruction.

@@ -65,12 +65,16 @@ set RAMD=%OUT%\ram
 rem baseline config: all 48 MoE blocks on host, MoE cache on the GPUs, PLE lazy
 rem -st = single turn: the console-UI cli would otherwise stay in the REPL
 rem after the one-shot run and the batch would wait on it forever
-set ARGS=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -st -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+rem -lv 3 = info logs: the cli defaults to ERROR level, which hides the
+rem llama_moe_cache hit/miss stats printed at exit (perplexity defaults to 3)
+set ARGS_CLI=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -st -lv 3 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+rem perplexity has no REPL, so no -st
+set ARGS_PPL=-ngl 99 -ncmoe 48 --moe-cache-mib %MOE_MIB% -lzm on -lv 3 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
 
 rem ================= preflight =================
 echo.
 echo === baseline run %TS% (start %T0%) ===
-echo config: %ARGS% -c %CTX%
+echo config: %ARGS_CLI% -c %CTX%
 echo.
 nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free --format=csv > "%OUT%\vram_start.txt" 2>&1
 type "%OUT%\vram_start.txt"
@@ -92,7 +96,7 @@ type "%OUT%\vram_start.txt" >> "%OUT%\summary.txt"
 echo. >> "%OUT%\summary.txt"
 type "%OUT%\vram_procs.txt" >> "%OUT%\summary.txt"
 echo. >> "%OUT%\summary.txt"
-echo config: %ARGS% -c %CTX% >> "%OUT%\summary.txt"
+echo config: %ARGS_CLI% -c %CTX% >> "%OUT%\summary.txt"
 echo.
 
 rem ================= COLD =================
@@ -128,7 +132,7 @@ call :reference p2_code
 call :reference p3_ita
 type "%PROM%\p1_tech.txt" "%PROM%\p2_code.txt" "%PROM%\p3_ita.txt" > "%OUT%\reference\ppl_input.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-perplexity -PathPrefix "%BIN%" -OutCsv "%RAMD%\reference_ppl.csv" -MaxMinutes 15
-"%BIN%\llama-perplexity.exe" -m "%MODEL%" %ARGS% -c 2048 -f "%OUT%\reference\ppl_input.txt" > "%OUT%\reference\ppl.txt" 2>&1
+"%BIN%\llama-perplexity.exe" -m "%MODEL%" %ARGS_PPL% -c 2048 -f "%OUT%\reference\ppl_input.txt" > "%OUT%\reference\ppl.txt" 2>&1
 echo --- perplexity --- >> "%OUT%\summary.txt"
 findstr /C:"ppl" /C:"fbs" "%OUT%\reference\ppl.txt" >> "%OUT%\summary.txt" 2>nul
 echo. >> "%OUT%\summary.txt"
@@ -150,7 +154,7 @@ exit /b 0
 rem %1 scenario, %2 prompt name, %3 n_predict
 echo --- %1 %2 (n=%3) --- >> "%OUT%\summary.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-cli -PathPrefix "%BIN%" -OutCsv "%RAMD%\%1_%2.csv" -MaxMinutes 45
-"%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS% -c %CTX% -f "%PROM%\%2.txt" -n %3 > "%LOG%\%1_%2.log" 2>&1
+"%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS_CLI% -c %CTX% -f "%PROM%\%2.txt" -n %3 > "%LOG%\%1_%2.log" 2>&1
 rem the console UI prints "[ Prompt: X t/s | Generation: Y t/s ]" instead of the classic timings lines
 findstr /C:"[ Prompt:" /C:"llama_moe_cache" "%LOG%\%1_%2.log" >> "%OUT%\summary.txt" 2>nul
 exit /b 0
@@ -159,7 +163,7 @@ exit /b 0
 rem %1 prompt name
 echo --- reference %1 --- >> "%OUT%\summary.txt"
 start /B powershell -NoProfile -ExecutionPolicy Bypass -File "%BENCH%\ram_sample.ps1" -Name llama-cli -PathPrefix "%BIN%" -OutCsv "%RAMD%\reference_%1.csv" -MaxMinutes 15
-"%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS% -c %CTX% -f "%PROM%\%1.txt" -n %N_REF% > "%OUT%\reference\%1.txt" 2> "%LOG%\reference_%1.log"
+"%BIN%\llama-cli.exe" -m "%MODEL%" %ARGS_CLI% -c %CTX% -f "%PROM%\%1.txt" -n %N_REF% > "%OUT%\reference\%1.txt" 2> "%LOG%\reference_%1.log"
 findstr /C:"[ Prompt:" /C:"llama_moe_cache" "%LOG%\reference_%1.log" >> "%OUT%\summary.txt" 2>nul
 exit /b 0
 

@@ -5,6 +5,13 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <unordered_set>
+
+// step 0 matrix instrumentation: PLE row access stats for the whole process, logged every 1024 tokens
+namespace {
+std::unordered_set<int32_t> ple_rows_seen;
+size_t ple_rows_total = 0;
+}
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1300,7 +1307,12 @@ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
-    virtual ~llm_graph_input_qwen4exp_ple() = default;
+    virtual ~llm_graph_input_qwen4exp_ple() {
+        if (ple_rows_total > 0) {
+            LLAMA_LOG_INFO("llama_model_qwen4exp: PLE rows: total = %zu, distinct = %zu\n",
+                           ple_rows_total, ple_rows_seen.size());
+        }
+    }
 
     void set_input(const llama_ubatch * ubatch) override;
 
@@ -1379,6 +1391,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
                     (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
             }
         }
+    }
+
+    for (size_t i = 0; i < idx.size(); ++i) {
+        ple_rows_seen.insert(idx[i]);
+        ple_rows_total++;
+    }
+    if (ple_rows_total % 1024 >= idx.size()) {
+        LLAMA_LOG_INFO("llama_model_qwen4exp: PLE rows: total = %zu, distinct = %zu\n",
+                       ple_rows_total, ple_rows_seen.size());
     }
 
     {

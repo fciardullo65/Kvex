@@ -518,18 +518,44 @@ golden + PPL + log diff, revert = `git revert` or the flag.
 
 ---
 
-## 8. Open questions for your review
+## 8. Decisions (approved 2026-11-16, supersede the open questions above)
 
-1. The matrix prompt source: a single public-domain book (~1.1 MB) - ok, or do you
-   have a preferred corpus (code-heavy vs prose changes the n-gram Zipf tail, which
-   directly affects the PLE bank size conclusion)?
-2. Variant H rows: use plain `--kv-host-attn` first, or also the compressed
-   `--kvex-comp-kv` and `--kvex-mat-streams` variants at 128K/256K? (More rows,
-   but these are the knobs that decide whether H is viable at 256K.)
-3. Generation length 256 tokens for all matrix rows - ok, or longer at the big
-   contexts (256 tokens at 256K with host KV may under-sample the decode regime)?
-4. The budget floor: max(6 GB, 12% of physical) as the default - ok, or do you want
-   it CLI-configurable from step 3?
-5. Step ordering: PLE A (step 1) before the matrix? I recommend matrix first (step
-   0) because it re-baselines everything under the long-context requirement and
-   costs no engine code.
+1. Two corpora, statistics kept separate (never combined):
+   - primary, natural language: one public-domain book/collection, >= 256K tokens,
+     fixed file, tokenized with the model's own tokenizer (tools/tokenize) - used
+     for the complete context matrix;
+   - secondary, source code: a fixed public repo snapshot (tag pinned), files
+     concatenated in sorted path order - used for PLE working-set and access
+     pattern rows at 32K/128K/256K only.
+2. Three KV variants, in controlled order (plain host KV baseline before the
+   optimized one):
+   - G: GPU KV (existing implementation);
+   - H: --kv-host-attn (plain, Kvex Module B, default block size);
+   - HO: --kv-host-attn --kvex-comp-kv --kvex-mat-streams 1 (Kvex optimized).
+   No modification of the KV/FA code in this phase.
+3. Generation: 256 tokens for all rows; additionally 512-token generations at
+   64K/128K/256K to sample the decode operating regime. Recorded per row: TTFT,
+   average decode t/s, decode speed over time (streamed chunk arrival times),
+   total generation time.
+4. RAM floor: max(6 GB, 12% of physical), CLI-configurable when the engine is
+   built; Windows available-memory based (not nominal free); pinned growth
+   incremental and reversible. 14 GB stays an experimental upper bound.
+5. Ordering: Step 0 (this matrix) only, before any engine code.
+6. Additional measurement requirements:
+   - A: test as close to 262144 as the configuration permits; report the best
+     practical (ctx, prompt speed, decode speed, VRAM, RAM) combination.
+   - B: per row record the actual KV size, actual MoE cache allocation, free
+     memory; any cache-size difference between rows must be explicit.
+   - C: cold/warm/steady-state separated; coldness established from physical
+     disk read bytes (the sampler integrates '\PhysicalDisk(*)\Disk Read
+     Bytes/sec' at 1 Hz), never inferred.
+   - D: the 8K G anchor row (short 301-token p1 prompt, 256 gen, baseline
+     config) must reproduce the golden text exactly; a mismatch aborts the
+     campaign. PPL 3.4107 +/- 0.46345 stays the reference but is not taken as
+     per-configuration validation: each row additionally verifies determinism
+     by comparing the COLD-pass and WARM-pass generated texts (same config,
+     same prompt - they must be identical; a difference means a stale or
+     mis-mapped weight).
+   - E: per context length, quantify the speed effect of: reduced MoE cache
+     (G rows carry the per-ctx cache of section 3.1), KV on host (H/HO vs G),
+     Kvex compression + mat-streams (HO vs H), RAM residency (disk bytes).

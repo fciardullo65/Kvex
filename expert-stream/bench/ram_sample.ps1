@@ -1,14 +1,22 @@
 # Sample the working set of one process (matched by name + path prefix) and the
 # OS physical memory. Waits for the process to appear, locks onto the FIRST
 # matching PID it sees, and stops when that PID exits (or after MaxMinutes).
-# Writes CSV only; prints nothing to the console.
+# Writes CSV only. If a required param is missing it logs an error and exits:
+# it NEVER blocks waiting for interactive input (so it can't hang the batch).
 param(
-    [Parameter(Mandatory = $true)][string]$Name,
+    [string]$Name = '',
     [string]$PathPrefix = '',
-    [Parameter(Mandatory = $true)][string]$OutCsv,
+    [string]$OutCsv = '',
     [double]$IntervalSec = 1.0,
     [double]$MaxMinutes = 30
 )
+
+$errLog = Join-Path $PSScriptRoot 'sampler_error.log'
+if ($Name -eq '' -or $OutCsv -eq '') {
+    "ERROR ram_sample: missing required params (Name='$Name' OutCsv='$OutCsv') - sampler not started" |
+        Out-File -Append -Encoding utf8 $errLog
+    return
+}
 
 $ms = [int]($IntervalSec * 1000)
 $started = [DateTime]::Now

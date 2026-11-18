@@ -21,11 +21,17 @@ p1_tech.txt         1294 B      250 tokens   (LF line endings)
 
 == Golden anchor ==
 
-matrix\golden\p1_golden.txt  642 chars, single line (no embedded newline)
-  Deterministic 128-token thinking text produced by the baseline cli run:
-  llama-cli -m <mdl> -ngl 99 -ncmoe 48 --moe-cache-mib 20480 -lzm on -st -lv 4
-    -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42 -c 8192 -n 128 -f p1_tech.txt
+matrix\golden\p1_golden.txt  660 chars, single line (no embedded newline)
+  Deterministic 128-token thinking text produced by the cli run with the
+  current row config (q8_0 KV):
+  llama-cli -m <mdl> -ngl 99 -ncmoe 48 --moe-cache-mib 20476 -lzm on
+    -ctk q8_0 -ctv q8_0 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42
+    -st -lv 4 -c 8192 -n 128 -f p1_tech.txt
   Console-UI one-shot (-st). No "[End thinking]" in the file.
+  Re-baselined 2026-11-17 for the q8_0 KV change (q8_0 shifts the logits,
+  so the old f16 golden no longer matches); the f16 golden (642 chars) is
+  kept as p1_golden_f16.bak.txt. Raw output of the rebake run:
+  results\golden_rebake\cli_stdout.txt.
   Anchor check (row R08_G): server log "task.n_tokens = 301" AND the SSE stream
   text (reasoning_content + content deltas in arrival order) must StartsWith this
   file. Mismatch aborts the whole campaign.
@@ -45,6 +51,14 @@ Never reuse a hand-reconstructed template (it gives 300, wrong).
 N(ctx, 256-gen) = ctx - 256 - 51 - 16 = ctx - 323   (margin 16 tokens)
 N(ctx, 512-gen) = ctx - 512 - 51 - 16 = ctx - 579   (margin 16 tokens)
 
+Sizing is on the RAW token count (llama-tokenize -bf --no-escape): the server
+tokenizes the raw prompt text with no escape processing, so the escape-aware
+default count under-reports files that contain literal \n \r \t \" \\ pairs
+(code corpora; see quirk 5). Template overhead on the raw text is 51-52
+tokens (boundary dependent). Gate used for the 2026-11-18 code re-trim:
+raw count of (template + file) rendered <= ctx - n_gen - 16. This rendered
+count replicates the server task.n_tokens exactly (verified 4/4).
+
 The server does not pre-validate prompt + max_tokens against ctx; if the
 context fills mid-generation the slot stops with STOP_TYPE_LIMIT
 (server-context.cpp:2247). The margin keeps every request inside ctx, and the
@@ -57,7 +71,10 @@ Method NL (war_and_peace): piece reconstruction from the default-mode tokenize
   K0 = byte offset after piece N; file = corpus[:K0]; verified corpus-prefix.
 Method code (redis): binary search on the real tokenizer:
   K = smallest K with tokenize(corpus[:K]) >= N; first N-1 token IDs verified
-  against the full-corpus ID list.
+  against the full-corpus ID list. The four code prefixes above 32K were
+  re-trimmed 2026-11-18 (tail cut) so the RAW rendered count (template +
+  file, -bf --no-escape) fits with the 16-token margin; see quirk 5.
+  Pre-trim originals: D:\Temp\opencode\prefixes_bak_pretrim\.
 
 name                N        K(byte)   actual   method   sha256
 pfx_nl_16061.txt    16061    69010     16061    NL       7FB7437A9ACF28F84C84F87DB45165E4DE2B826DF37B41ED8CD4A7FEF965BB5C
@@ -69,10 +86,12 @@ pfx_nl_130749.txt   130749   565853    130749   NL       85458FE55CAB002927BEF80
 pfx_nl_261565.txt   261565   1129260   261564   NL       11E79917CC63E66598F44D0A25B7DF85CD1118E8FAD04BD61496A72C6936D53E
 pfx_nl_261821.txt   261821   1130485   261820   NL       B3891BDA850A24FB29134CCF7FD0E0D7307DA1663076A0DE5611C4B679BF3824
 pfx_code_32445.txt  32445    117317    32445    code     0973F0E836D804779915D96679669AA2B110CA67696547E7A83A3446E77E2E1E
-pfx_code_130493.txt 130493   472973    130493   code     45F6E1E972D0F0CF2FE10C50E06ED82212BA8CB8136A97AB287EB01880471BAB
-pfx_code_130749.txt 130749   474068    130749   code     13A8612C3C8E1795003798C75F8876068A613E5E1153596CFE5F9C1FE856FEA7
-pfx_code_261565.txt 261565   915456    261565   code     99124799C2BE20D793C1A15CCE1B25B2A8E2150E15A879A9D92A02240366B5D7
-pfx_code_261821.txt 261821   916311    261821   code     ACD5AF53811E56FE2223CFFF6F1E665F538C244B1654A82C837F05D8E52702A6
+pfx_code_130493.txt 130493   472818    130493   code     4B63E828ACF72DFE944DB4F052965E227F510BDF70BA8567917C57E91AD7D36A
+pfx_code_130749.txt 130749   474001    130749   code     D74230C62148E73CE7C03C80AB7DD1F33296D166EC311CC08606121B18B8F78A
+pfx_code_261565.txt 261565   914613    261565   code     4C122BDE2B4374C11B1E66C008F26151DE0DFA9A24AFC007BB72FA90157974F7
+pfx_code_261821.txt 261821   915577    261820   code     BC624668188AE370E53700A5AFD234B65E7BECB7FB62CD733181BEFF1D0C4A8B
+For code prefixes (2026-11-18 re-trim) "actual" is the RAW count
+(-bf --no-escape); for NL files the two counts are identical.
 
 sized-256 (req1/req2): 16061/32445/65213/130749/261821 NL, 32445/130749/261821 code
 sized-512 (req3 only): 64957/130493/261565 NL, 130493/261565 code
@@ -93,3 +112,17 @@ Build scripts (kept in D:\Temp\opencode, not part of the repo):
    (backslash-n) tokenize to token 198 whose piece decodes to a real LF, so
    piece reconstruction != corpus bytes for code. Hence the code prefixes
    use binary search on the real tokenizer, not piece reconstruction.
+5. llama-tokenize applies string_process_escapes() to -f/--stdin input by
+   DEFAULT (common_params.escape=true, common.h; common.cpp:638): literal
+   2-char pairs \n \r \t \' \" \\ (and \xHH) collapse to 1 char, so the
+   default count is LOWER than the raw count for content with such pairs.
+   The server tokenizes the raw text (tokenize_mixed -> common_tokenize,
+   no escape processing; parse_special=true has no effect on these texts),
+   so prefix sizing must use -bf --no-escape. Observed escape-vs-raw drift
+   on the pre-trim code prefixes: 32445 +2, 130493/130749 +31,
+   261565/261821 +220; NL files (zero backslashes) 0. This caused the first
+   R128C_G attempt (2026-11-17) to abort on the driver fit check: server
+   task.n_tokens 130832 (raw) vs ~130801 expected from escape-aware counts,
+   130832+256 > 131072. Root cause found by replicating the server path:
+   render(template, file) tokenized with -bf --no-escape reproduces the
+   server task.n_tokens exactly (130832/130575/32499/130801, 4/4).

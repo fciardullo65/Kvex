@@ -6,8 +6,11 @@
 #    req2  WARM  256-token generation (determinism check vs req1)
 #    req3  WARM  512-token generation, sized-512 prompt (64K/128K/256K rows)
 #
-#  COLD is defined by the integrated physical-disk read bytes of the req1
-#  window from sample.csv (1 Hz), never by app cache counters.
+#  COLD is defined by a post-eviction canary: $CanarySizeMB is read from every
+#  model shard larger than that (the model is a sharded gguf set, loaded via
+#  the first shard), gated on disk speed (< $CanaryMaxMBps = cold), then
+#  re-evicted so req1 starts fully cold. This host's disk perf counters are
+#  dead (perflib wiped), so the sample.csv disk columns are informational only.
 #
 #  Resumable: rows with a valid metrics.json are skipped (-ForceRow to re-run).
 #  Any validity failure (anchor mismatch, determinism, fit, coldness, server
@@ -22,11 +25,14 @@ param(
     [string]$Wave = 'all',
     [string]$ForceRow = '',
     [int]$LoadTimeoutMin = 45,
-    [double]$ColdDiskGB = 20.0,
+    [int]$CanarySizeMB = 1024,
+    [double]$CanaryMaxMBps = 1000.0,
     [int]$RequestMaxSec = 10800
 )
 
 $ErrorActionPreference = 'Stop'
+# numeric formatting must not depend on the OS locale (it_IT prints decimal commas)
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 
 $ROOT  = 'D:\AI\llama.cpp'
 $BIN   = Join-Path $ROOT 'build-matrix\bin\Release'
@@ -54,7 +60,9 @@ trap {
     $msg = "UNHANDLED ERROR on row '$script:CurRow': $($_.Exception.Message)"
     Write-Host ">>> $msg"
     Stop-Server
-    "$msg at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 (Join-Path $RES 'ABORT.txt')
+    try {
+        "$msg at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File -Append -Encoding utf8 (Join-Path $RES 'ABORT.txt')
+    } catch { }
     exit 1
 }
 
@@ -68,10 +76,63 @@ function Stop-Server {
     $script:SrvProc = $null
 }
 
+function Fmt-Num($v) {
+    # invariant-culture decimal point, so CSV fields never contain a comma
+    if ($null -eq $v -or $v -eq '') { return '' }
+    ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Measure-CanaryRead([string]$Path, [long]$Bytes) {
+    # Read $Bytes from $Path and return the throughput in MB/s: disk speed
+    # proves the page cache is cold. $null when nothing could be read.
+    $fs = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+    try {
+        $buf = New-Object byte[] (64 * 1024 * 1024)
+        $read = 0L
+        $sw = [System.Diagnostics.Stopwatch]::new()
+        $sw.Start()
+        while ($read -lt $Bytes) {
+            $chunk = if (($Bytes - $read) -lt [int64]$buf.Length) { [int]($Bytes - $read) } else { $buf.Length }
+            $n = $fs.Read($buf, 0, $chunk)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        $sw.Stop()
+        if ($read -eq 0) { return $null }
+        return [math]::Round(($read / 1e6) / $sw.Elapsed.TotalSeconds, 1)
+    } finally { $fs.Close() }
+}
+
+function Get-ModelShards([string]$Path) {
+    # The full model: a sharded gguf set (-NNNNN-of-NNNNN siblings in the same
+    # directory; the server loads all of them via any one shard) or a single
+    # file. Returns the sorted shard objects (num, path, size).
+    $dir = Split-Path $Path -Parent
+    $name = Split-Path $Path -Leaf
+    if ($name -notmatch '^(.*)-(\d+)-of-(\d+)\.gguf$') {
+        $item = Get-Item $Path
+        return @([PSCustomObject]@{ num = 0; path = $item.FullName; size = $item.Length })
+    }
+    $patt = '^' + [regex]::Escape($matches[1]) + '-(\d+)-of-(\d+)\.gguf$'
+    $shards = New-Object System.Collections.Generic.List[object]
+    foreach ($f in (Get-ChildItem -Path $dir -Filter '*.gguf')) {
+        if ($f.Name -match $patt) {
+            $shards.Add([PSCustomObject]@{ num = [int]$matches[1]; path = $f.FullName; size = $f.Length })
+        }
+    }
+    if ($shards.Count -eq 0) {
+        $item = Get-Item $Path
+        return @([PSCustomObject]@{ num = 0; path = $item.FullName; size = $item.Length })
+    }
+    return @($shards | Sort-Object num)
+}
+
 function Invoke-Abort([string]$Msg) {
     Write-Host ">>> CAMPAIGN ABORTED: $Msg"
     Stop-Server
-    "ABORTED at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'): $Msg" | Out-File -Encoding utf8 (Join-Path $RES 'ABORT.txt')
+    try {
+        "ABORTED at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'): $Msg" | Out-File -Append -Encoding utf8 (Join-Path $RES 'ABORT.txt')
+    } catch { }
     exit 2
 }
 
@@ -88,6 +149,21 @@ function Get-LogTail([string]$Path, [int]$Bytes = 131072) {
     } catch { return '' }
 }
 
+function Escape-JsonString([string]$s) {
+    # PS 5.1 ConvertTo-Json hangs on CRLF in strings, so the prompt text is
+    # escaped by hand and spliced into the serialized body
+    $e = $s.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t').Replace("`b", '\b').Replace("`f", '\f')
+    if ($e -match '[\x00-\x1f]') {
+        $sb = [System.Text.StringBuilder]::new($e.Length)
+        foreach ($ch in $e.ToCharArray()) {
+            $c = [int]$ch
+            if ($c -lt 32) { [void]$sb.Append(('\u{0:x4}' -f $c)) } else { [void]$sb.Append($ch) }
+        }
+        $e = $sb.ToString()
+    }
+    return '"' + $e + '"'
+}
+
 function Read-Request {
     # One streaming chat completion. Writes <tag>.sse (raw), <tag>.txt (assembled
     # reasoning_content + content in arrival order), <tag>.json (metrics + per-token
@@ -98,7 +174,7 @@ function Read-Request {
     $text = [System.IO.File]::ReadAllText((Join-Path $PROM $PromptFile), [System.Text.Encoding]::UTF8)
     $body = [ordered]@{
         model            = $MODELNAME
-        messages         = @([ordered]@{ role = 'user'; content = $text })
+        messages         = @([ordered]@{ role = 'user'; content = '__PROMPT_BODY__' })
         stream           = $true
         max_tokens       = $N
         temperature      = 0
@@ -110,6 +186,7 @@ function Read-Request {
         include_usage    = $true
     }
     $json = $body | ConvertTo-Json -Depth 8 -Compress
+    $json = $json.Replace('"__PROMPT_BODY__"', (Escape-JsonString $text))
 
     $req = [System.Net.Http.HttpRequestMessage]::new(
         [System.Net.Http.HttpMethod]::Post, "http://127.0.0.1:$PORT/v1/chat/completions")
@@ -264,21 +341,6 @@ function Read-SampleCsv([string]$Csv) {
     return $list
 }
 
-function Get-DiskWindow {
-    # Integrated physical-disk read bytes between $From and $To (GB), from the
-    # running diskIntGB column. $null when the sampler produced nothing.
-    param([array]$Samples, [DateTime]$From, [DateTime]$To)
-    if ($null -eq $Samples) { return $null }
-    # base = integral at the window start: a sample exactly at $From is the base,
-    # otherwise the last sample before it
-    $before = @($Samples | Where-Object { $_.time -le $From } | Select-Object -Last 1)
-    $after = @($Samples | Where-Object { $_.time -le $To } | Select-Object -Last 1)
-    if ($after.Count -eq 0) { return $null }
-    $base = 0.0
-    if ($before.Count -gt 0) { $base = $before[0].diskIntGB }
-    return [math]::Round($after[0].diskIntGB - $base, 3)
-}
-
 function Get-MemSummary([array]$Samples) {
     $wsPeak = 0.0
     $freeMin = 0.0
@@ -319,9 +381,13 @@ if ($portUsers.Count -gt 0) {
 }
 if (-not (Test-Path $SRV)) { Invoke-Abort "llama-server not found: $SRV" }
 if (-not (Test-Path $MODEL)) { Invoke-Abort "model not found: $MODEL" }
+$shardsAll = Get-ModelShards $MODEL
+$totSize = 0L
+foreach ($sh in $shardsAll) { $totSize += $sh.size }
+if ($totSize -lt ([long]$CanarySizeMB * 1MB)) { Invoke-Abort "model smaller than canary size ($CanarySizeMB MB)" }
 if (-not (Test-Path $GOLDEN)) { Invoke-Abort "golden not found: $GOLDEN" }
 
-$golden = ([System.IO.File]::ReadAllText($GOLDEN, [System.Text.Encoding]::UTF8)).TrimEnd([char]10, [char]13)
+$goldenText = ([System.IO.File]::ReadAllText($GOLDEN, [System.Text.Encoding]::UTF8)).TrimEnd([char]10, [char]13)
 
 $rows = New-Object System.Collections.Generic.List[object]
 $lines = Get-Content (Join-Path $MAT 'rows.tsv')
@@ -349,7 +415,9 @@ $os0 = Get-CimInstance Win32_OperatingSystem
     wave = $Wave
     force_row = $ForceRow
     load_timeout_min = $LoadTimeoutMin
-    cold_disk_gate_gb = $ColdDiskGB
+    canary_size_mb = $CanarySizeMB
+    canary_max_mbps = $CanaryMaxMBps
+    model_shards = (($shardsAll | ForEach-Object { "{0} ({1} GB)" -f (Split-Path $_.path -Leaf), [math]::Round($_.size/1GB, 2) }) -join ' | ')
     request_max_sec = $RequestMaxSec
     physical_ram_gb = [math]::Round($os0.TotalVisibleMemorySize / 1MB, 1)
     os_free_gb_now = [math]::Round($os0.FreePhysicalMemory / 1MB, 1)
@@ -359,7 +427,7 @@ $os0 = Get-CimInstance Win32_OperatingSystem
 
 $summaryFile = Join-Path $RES 'summary.tsv'
 if (-not (Test-Path $summaryFile)) {
-    "row_id,status,req1_ttft_s,req1_total_s,req1_prompt_tps,req1_decode_tps,req2_decode_tps,req3_decode_tps,cold_disk_gb,done_at" |
+    "row_id,status,req1_ttft_s,req1_total_s,req1_prompt_tps,req1_decode_tps,req2_decode_tps,req3_decode_tps,canary_mbps,done_at" |
         Set-Content -Encoding utf8 $summaryFile
 }
 
@@ -383,6 +451,7 @@ foreach ($r in $rows) {
 
     $srvArgs = @('-m', $MODEL, '-ngl', '99', '-ncmoe', '48',
         '--moe-cache-mib', $r.moe_cache_mib, '-lzm', 'on', '-c', $r.ctx,
+        '-ctk', 'q8_0', '-ctv', 'q8_0', '--parallel', '1',
         '-b', '512', '-ub', '512', '--temp', '0', '--repeat-penalty', '1.0',
         '--seed', '42', '-lv', '4', '--no-warmup',
         '--port', "$PORT", '--host', '127.0.0.1', '--alias', $MODELNAME)
@@ -401,7 +470,7 @@ foreach ($r in $rows) {
     $srvPid = $script:SrvProc.Id
     Write-Host ("  server pid {0} (started {1})" -f $srvPid, $tStart.ToString('HH:mm:ss'))
     $null = Start-Process -FilePath 'powershell' `
-        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $SAMPLE, '-Pid', "$($script:SrvProc.Id)", '-OutCsv', $sampleCsv) `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $SAMPLE, '-TargetPid', "$($script:SrvProc.Id)", '-OutCsv', $sampleCsv) `
         -WindowStyle Hidden
 
     # wait for the model to be loaded ("model loaded" is logged at server.cpp:682)
@@ -425,21 +494,48 @@ foreach ($r in $rows) {
 
     # cold state: evict the file cache (70 GB scratch, created once, reused)
     & $PY $EVICT $SCRATCH 70 *>&1 | Out-File -Encoding utf8 $evictLog
-    $evictText = Get-Content $evictLog -Raw
+    $evictText = (Get-Content $evictLog -Raw).Trim()
     Write-Host ("  evict: {0}" -f (($evictText -split "`n") | Where-Object { $_ -match 'evicted' } | Select-Object -First 1))
 
+    # coldness canary: read $CanarySizeMB from each model shard larger than
+    # that; disk speed proves the page cache is cold (host disk perf counters
+    # are dead, see header)
+    $canaryMBps = 0.0
+    $canaryShards = New-Object System.Collections.Generic.List[object]
+    foreach ($sh in (@($shardsAll | Where-Object { $_.size -ge ([long]$CanarySizeMB * 1MB) }))) {
+        $mb = Measure-CanaryRead $sh.path ([long]$CanarySizeMB * 1MB)
+        if ($null -eq $mb) {
+            Invoke-Abort "row $($r.row_id): canary read failed ($($sh.path) unreadable)"
+        }
+        if ($mb -gt $canaryMBps) { $canaryMBps = $mb }
+        $canaryShards.Add([PSCustomObject]@{ shard = $sh.num; size_mb = [math]::Round($sh.size/1MB); mbps = $mb })
+        Write-Host ("  canary: shard {0} ({1} MB): {2} MB/s" -f $sh.num, [math]::Round($sh.size/1MB), $mb)
+    }
+    if ($canaryShards.Count -eq 0) {
+        Invoke-Abort "row $($r.row_id): no model shard large enough for the canary ($CanarySizeMB MB)"
+    }
+    $coldOk = ($canaryMBps -lt $CanaryMaxMBps)
+    Write-Host ("  canary: max {0} MB/s over {1} shards (cold if < {2})" -f $canaryMBps, $canaryShards.Count, $CanaryMaxMBps)
+    if (-not $coldOk) {
+        Invoke-Abort ("row $($r.row_id): COLDNESS GATE: canary read at {0} MB/s >= {1} (page cache warm, eviction ineffective)" -f $canaryMBps, $CanaryMaxMBps)
+    }
+    # the canary cached $CanarySizeMB of the model: re-evict so req1 starts fully cold
+    & $PY $EVICT $SCRATCH 70 *>&1 | Out-File -Append -Encoding utf8 $evictLog
+    $evictText = (Get-Content $evictLog -Raw).Trim()
+    Write-Host ("  re-evict: {0}" -f (($evictText -split "`n") | Where-Object { $_ -match 'evicted' } | Select-Object -Last 1))
+
     $plan = New-Object System.Collections.Generic.List[object]
-    $plan.Add([PSCustomObject]@{ tag = 'req1'; file = $r.prompt256; n = 256 })
-    $plan.Add([PSCustomObject]@{ tag = 'req2'; file = $r.prompt256; n = 256 })
-    if ($r.has_req3 -eq 'yes') { $plan.Add([PSCustomObject]@{ tag = 'req3'; file = $r.prompt512; n = 512 }) }
+    $plan.Add([PSCustomObject]@{ tag = 'req1'; file = ($r.prompt256 + '.txt'); n = 256 })
+    $plan.Add([PSCustomObject]@{ tag = 'req2'; file = ($r.prompt256 + '.txt'); n = 256 })
+    if ($r.has_req3 -eq 'yes') { $plan.Add([PSCustomObject]@{ tag = 'req3'; file = ($r.prompt512 + '.txt'); n = 512 }) }
 
     $reqs = New-Object System.Collections.Generic.List[object]
     foreach ($q in $plan) {
-        Write-Host ("  {0}: {1}.txt n={2}" -f $q.tag, $q.file, $q.n)
-        $res = Read-Request -PromptFile $q.file -N $q.n -Tag $q.tag -RowDir $rowDir
-        $reqs.Add($res)
+        Write-Host ("  {0}: {1} n={2}" -f $q.tag, $q.file, $q.n)
+        $qres = Read-Request -PromptFile $q.file -N $q.n -Tag $q.tag -RowDir $rowDir
+        $reqs.Add($qres)
         Write-Host ("    done in {0}s (ttft {1}s, {2} deltas, stop={3})" -f `
-            $res.total_s, $res.ttft_s, $res.n_deltas, $res.stop_reason)
+            $qres.total_s, $qres.ttft_s, $qres.n_deltas, $qres.stop_reason)
     }
 
     Stop-Server
@@ -448,8 +544,8 @@ foreach ($r in $rows) {
     # ---------------- parse + checks
     $logText = [System.IO.File]::ReadAllText($srvErr, [System.Text.Encoding]::UTF8)
     $chunks = Parse-LogChunks $logText
-    $allLines = $logText -split "`n"
-    $moeLines = @($allLines | Where-Object { $_ -match 'llama_moe_cache' })
+    $allLines = $logText -split "\r?\n"
+    $moeLines = @($allLines | Where-Object { $_ -match 'MoE cache size' })
     $kvLines = @($allLines | Where-Object { $_ -match 'KV buffer size' })
     $kvexLines = @($allLines | Where-Object { $_ -match 'KVEX' })
     $graphLines = @($allLines | Where-Object { $_ -match 'graphs reused|graph reallocs' })
@@ -468,9 +564,9 @@ foreach ($r in $rows) {
     $anchorOk = $null
     if ($r.anchor -eq 'yes' -and $null -eq $fail) {
         $txt1 = [System.IO.File]::ReadAllText((Join-Path $rowDir 'req1.txt'), [System.Text.Encoding]::UTF8)
-        $anchorOk = ($chunks[0].task_n_tokens -eq 301) -and $txt1.StartsWith($golden)
+        $anchorOk = ($chunks[0].task_n_tokens -eq 301) -and $txt1.StartsWith($goldenText)
         if (-not $anchorOk) {
-            $fail = "ANCHOR MISMATCH: task_n_tokens=$($chunks[0].task_n_tokens) (want 301), startswith_golden=$($txt1.StartsWith($golden))"
+            $fail = "ANCHOR MISMATCH: task_n_tokens=$($chunks[0].task_n_tokens) (want 301), startswith_golden=$($txt1.StartsWith($goldenText))"
         }
     }
 
@@ -482,31 +578,19 @@ foreach ($r in $rows) {
         if (-not $detOk) { $fail = "DETERMINISM FAILURE: req1 text != req2 text" }
     }
 
+    # coldness was decided pre-request by the canary ($coldOk/$canaryMBps); a
+    # warm canary aborts before req1, so it is already true here
     $samples = Read-SampleCsv $sampleCsv
-    $coldGB = Get-DiskWindow $samples ([DateTime]::Parse($reqs[0].start)) ([DateTime]::Parse($reqs[0].end))
-    $coldOk = $null
-    if ($null -eq $fail) {
-        if ($null -eq $coldGB) {
-            $fail = "COLDNESS UNVERIFIED: no sampler samples for the req1 window (see $sampleCsv)"
-        } else {
-            $coldOk = ($coldGB -ge $ColdDiskGB)
-            if (-not $coldOk) {
-                $fail = "COLDNESS GATE: integrated disk reads over req1 window = $coldGB GB < $ColdDiskGB GB"
-            }
-        }
-    }
-
     $mem = Get-MemSummary $samples
     if ($null -eq $samples) { $mem = [ordered]@{ samples = 0 } }
-    $loadDiskGB = Get-DiskWindow $samples $tStart ([DateTime]::Parse($reqs[0].start))
 
     $checks = [ordered]@{
-        fit = ($null -ne $fail) -and ($chunks.Count -eq $plan.Count)
+        fit = ($null -eq $fail) -and ($chunks.Count -eq $plan.Count)
         anchor = $anchorOk
         determinism = $detOk
         cold = $coldOk
-        cold_disk_gb = $coldGB
-        load_disk_gb = $loadDiskGB
+        canary_mbps = $canaryMBps
+        canary_shards = $canaryShards
     }
 
     $status = 'ok'
@@ -540,17 +624,18 @@ foreach ($r in $rows) {
     }
     [System.IO.File]::WriteAllText($metricsFile, ($m | ConvertTo-Json -Depth 12), $script:Utf8)
 
-    # summary line
+    # summary line: all numbers invariant-formatted so the CSV stays dot-decimal
     $s = @($r.row_id, $status)
-    if ($reqs.Count -ge 1) { $s += $reqs[0].ttft_s, $reqs[0].total_s } else { $s += '', '' }
+    if ($reqs.Count -ge 1) { $s += (Fmt-Num $reqs[0].ttft_s), (Fmt-Num $reqs[0].total_s) } else { $s += '', '' }
+    # .Contains(key) is IDictionary.Contains: checks key presence on [ordered] dicts
     $p1 = if ($chunks.Count -ge 1 -and $chunks[0].Contains('prompt_tps')) { $chunks[0].prompt_tps } else { '' }
     $d1 = if ($chunks.Count -ge 1 -and $chunks[0].Contains('decode_tps')) { $chunks[0].decode_tps } else { '' }
     $d2 = if ($chunks.Count -ge 2 -and $chunks[1].Contains('decode_tps')) { $chunks[1].decode_tps } else { '' }
     $d3 = if ($chunks.Count -ge 3 -and $chunks[2].Contains('decode_tps')) { $chunks[2].decode_tps } else { '' }
-    $s += $p1, $d1, $d2, $d3, $coldGB
+    $s += (Fmt-Num $p1), (Fmt-Num $d1), (Fmt-Num $d2), (Fmt-Num $d3), (Fmt-Num $canaryMBps)
     $s += (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     ($s -join ',') | Out-File -Append -Encoding utf8 $summaryFile
-    Write-Host ("  row done: status={0} cold={1}GB" -f $status, $coldGB)
+    Write-Host ("  row done: status={0} canary={1}MB/s" -f $status, $canaryMBps)
 
     if ($status -ne 'ok') {
         Invoke-Abort "row $($r.row_id): $fail"

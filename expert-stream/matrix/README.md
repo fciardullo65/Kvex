@@ -16,41 +16,61 @@ Per row: a fresh `llama-server` (port 8100), then three requests:
 
 COLD means the OS file cache was evicted before req1 by fully reading the
 70 GB scratch file (`bench\scratch\evict70.bin`, created once, reused), and
-the coldness is verified from the integrated physical-disk read bytes of the
-req1 window in `sample.csv` (1 Hz, `diskIntGB` column). Gate: >= 20 GB of
-integrated disk reads over the req1 window; below that the campaign aborts
-(app cache counters are never used for coldness).
+the coldness is verified by a canary: 1 GB is read from every model shard
+larger than 1 GB and the throughput measured (the model is a 3-shard gguf
+set, ~87 GiB total; the server loads the whole set via the first shard).
+Disk speed (< 1000 MB/s; this host's disk is ~470 MB/s) proves the page
+cache is cold. RAM speed on any shard means the eviction was ineffective
+and the campaign aborts before req1. The canary itself caches up to 2 GB
+of the model, so the scratch read runs a second time right before req1
+(both runs are in `evict.log`). This host's Windows disk perf counters are
+destroyed (perflib wiped), so the `diskMBs`/`diskIntGB` columns of
+`sample.csv` are always 0 and informational only; app cache counters are
+never used for coldness.
 
-KV variants: G = GPU KV (default), H = `--kv-host-attn`,
-HO = `--kv-host-attn --kvex-comp-kv --kvex-mat-streams 1`.
-All rows: `-ngl 99 -ncmoe 48 -lzm on -b 512 -ub 512 --temp 0
---repeat-penalty 1.0 --seed 42 -lv 4 --no-warmup`. MoE cache budget per row
-is in `rows.tsv` (G rows shrink with ctx because the GPU KV buffers take VRAM;
-H/HO keep 20480 MiB).
+KV variants: G = GPU KV (default). The H / HO variants
+(`--kv-host-attn`, `--kv-host-attn --kvex-comp-kv --kvex-mat-streams 1`)
+are deferred to a later step: the kv-host-attn path is not fully tested
+(an R64_H run aborted on a MoE cache assert at first decode,
+llama-moe-cache.cpp:560), so this campaign measures G only.
+All rows: `-ngl 99 -ncmoe 48 -lzm on -ctk q8_0 -ctv q8_0 --parallel 1
+-b 512 -ub 512 --temp 0 --repeat-penalty 1.0 --seed 42 -lv 4 --no-warmup`.
+MoE cache budget per row is in `rows.tsv` (shrinks with ctx because the
+GPU KV buffers take VRAM). KV is q8_0
+(8.5 bit/element, ~53% of f16) on all rows: with f16 KV the 256K rows do not
+fit in 16 GB on GPU0 at all. `--parallel 1`: the bench is single-stream, so
+the RS buffer stays at 1 of 4 cells and ~210 MiB of GPU0 is kept free
+(same tokens at temp 0 for a single request).
 
 ## Rows and waves
 
-See `rows.tsv` (14 rows). Prompt sizing: `N(ctx) = ctx - 323` for 256-token
+See `rows.tsv` (9 rows). Prompt sizing: `N(ctx) = ctx - 323` for 256-token
 requests and `N(ctx) = ctx - 579` for the 512-token request (51 = chat
-template overhead, 16 = margin); the driver asserts `task.n_tokens + n_gen <=
-ctx` per request from the server log. Full provenance:
-`prompts/corpus-manifest.txt`.
+template overhead, 16 = margin). `N` is the RAW token count of the prefix
+(`llama-tokenize -bf --no-escape`; the default escape-aware count under-reports
+code files, see quirk 5 in the manifest). The driver asserts
+`task.n_tokens + n_gen <= ctx` per request from the server log. Full
+provenance: `prompts/corpus-manifest.txt`.
 
 | wave | rows | est. |
 |---|---|---|
-| 1 | R08_G (anchor), R16_G, R32_G, R64_G, R64_H | ~4 h |
-| 2 | R128_G, R128_H, R128_HO, R32C_G | ~8 h |
-| 3 | R256_G, R256_H, R256_HO, R128C_G | ~11 h |
-| 4 | R256C_G | ~4.5 h |
+| 1 | R08_G (anchor), R16_G, R32_G, R64_G | ~1 h |
+| 2 | R128_G, R32C_G | ~1.5 h |
+| 3 | R256_G, R128C_G | ~2.5 h |
+| 4 | R256C_G | ~1.5 h |
 
-Total ~33-38 h. Waves are independent and resumable.
+Total ~6.5 h. Waves are independent and resumable.
 
 ## How to run
 
-1. Stop every other llama process on the GPUs (in particular the agent's own
-   inference server, port 8082). The preflight aborts if free VRAM is below
-   ~13 GB on GPU0 / ~9 GB on GPU1.
-2. Double-click `run_matrix.bat` or run `run_matrix.bat <wave>` from a
+1. Stop every other llama process on the GPUs (in particular the 27B
+   inference server, port 8082) and close GPU-using desktop apps. The
+   preflight aborts if free VRAM is below ~15.75 GB on GPU0 / ~11.8 GB on
+   GPU1 (worst case row R08_G with q8_0 KV).
+2. One-time, before the first run after the q8_0 KV change: double-click
+   `rebaseline_golden.bat` to re-capture `golden\p1_golden.txt` (the old
+   golden was captured with f16 KV and would fail the anchor check).
+3. Double-click `run_matrix.bat` or run `run_matrix.bat <wave>` from a
    console. The window stays open for the whole wave.
 
 ## Anchor protocol (R08_G)
@@ -62,6 +82,12 @@ Row R08_G must reproduce the baseline golden text:
   baseline `-n 128` cli run).
 
 Any mismatch aborts the whole campaign immediately.
+
+NOTE: the committed `p1_golden.txt` was captured with f16 KV. The matrix now
+runs with q8_0 KV, which changes the logits slightly, so the golden must be
+re-baselined before the campaign: run R08_G once, check req1/req2 text
+determinism and that the text is sane, then overwrite `golden\p1_golden.txt`
+with the req1 thinking text of that run.
 
 ## Abort protocol
 
@@ -79,7 +105,7 @@ error, or a request that does not finish within 3 h. On abort:
 ```
 results\
   campaign_<ts>.txt     - campaign start info (wave, params, RAM, GPUs)
-  summary.tsv           - one line per row (ttft, totals, t/s, cold GB)
+  summary.tsv           - one line per row (ttft, totals, t/s, canary MB/s)
   ABORT.txt             - only on abort
   DONE.txt              - only on completion
   <row_id>\
@@ -93,8 +119,9 @@ results\
     server.err.log      - full server log (-lv 4)
     server.out.log      - server stdout
     sample.csv          - 1 Hz: time, pid, wsGB, osFreeGB, diskMBs,
-                          diskIntGB, vram0GB, vram1GB
-    evict.log           - file-cache eviction output
+                          diskIntGB (always 0 on this host), vram0GB, vram1GB
+    evict.log           - file-cache eviction output (two runs: pre-canary,
+                          pre-req1)
 ```
 
 Per-row memory data (actual KV size, MoE cache allocation, free RAM/VRAM)

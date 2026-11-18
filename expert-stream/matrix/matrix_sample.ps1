@@ -12,7 +12,7 @@
 #   diskIntGB  - running integral of physical disk read bytes since start
 #   vram*GB    - nvidia-smi memory.used, refreshed every ~10 s (carried between)
 param(
-    [int]$Pid = 0,
+    [int]$TargetPid = 0,
     [string]$OutCsv = '',
     [double]$IntervalSec = 1.0,
     [double]$MaxMinutes = 720,
@@ -20,8 +20,14 @@ param(
 )
 
 $errLog = Join-Path $PSScriptRoot 'sampler_error.log'
-if ($Pid -le 0 -or $OutCsv -eq '') {
-    "ERROR matrix_sample: missing required params (Pid=$Pid OutCsv='$OutCsv') - sampler not started" |
+# CSV fields must use dot decimals regardless of the OS locale
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+trap {
+    "sampler error: $($_.Exception.Message)`n$($_.ScriptStackTrace)" | Out-File -Append -Encoding utf8 $errLog
+    exit 1
+}
+if ($TargetPid -le 0 -or $OutCsv -eq '') {
+    "ERROR matrix_sample: missing required params (TargetPid=$TargetPid OutCsv='$OutCsv') - sampler not started" |
         Out-File -Append -Encoding utf8 $errLog
     return
 }
@@ -31,6 +37,7 @@ $sw = [System.Diagnostics.Stopwatch]::new()
 $started = [DateTime]::Now
 $found = $false
 $diskBytes = 0.0
+$lastElapsed = 0.0
 $vram0 = ''
 $vram1 = ''
 $lastVram = [DateTime]::MinValue
@@ -56,7 +63,7 @@ function Get-Vram {
 
 while ($true) {
     if (([DateTime]::Now - $started).TotalMinutes -gt $MaxMinutes) { break }
-    $p = Get-Process -Id $Pid -ErrorAction SilentlyContinue
+    $p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
     if ($null -eq $p) {
         if ($found) { break }   # target server exited
         Start-Sleep -Milliseconds 250
@@ -67,7 +74,9 @@ while ($true) {
         [System.IO.File]::WriteAllText($OutCsv, $line0 + "`r`n", $utf8)
         $sw.Start()
     }
-    $dt = $sw.Elapsed.TotalSeconds
+    $elapsed = $sw.Elapsed.TotalSeconds
+    $dt = $elapsed - $lastElapsed   # interval since the last sample
+    $lastElapsed = $elapsed
     $rate = Get-DiskRate
     if ($rate -ge 0) {
         $diskBytes += $rate * $dt
@@ -87,9 +96,12 @@ while ($true) {
         $vram0, `
         $vram1
     [System.IO.File]::AppendAllText($OutCsv, $row + "`r`n", $utf8)
-    $target = $IntervalSec
-    if ($dt -lt $target) { Start-Sleep -Milliseconds [int](($target - $dt) * 1000) }
+    # no inline [int](expr) as a cmdlet argument: PS 5.1 misparses it
+    if ($dt -lt $IntervalSec) {
+        $sleepMs = [int](($IntervalSec - $dt) * 1000)
+        Start-Sleep -Milliseconds $sleepMs
+    }
 }
 if (-not $found) {
-    "process pid $Pid was never found" | Out-File -Append -Encoding utf8 $OutCsv
+    "process pid $TargetPid was never found" | Out-File -Append -Encoding utf8 $OutCsv
 }

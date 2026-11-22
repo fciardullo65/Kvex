@@ -969,6 +969,11 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
+    // expert-stream step 2: MoE router capture, gated by cparams.moe_predict
+    std::vector<ggml_tensor *> t_moe_inp;   // the mixed residual feeding the router, [n_embd, n_tokens]
+    std::vector<ggml_tensor *> t_moe_stats; // router statistics, [5, n_tokens]
+    std::vector<ggml_tensor *> t_moe_probs; // the full router softmax, [n_expert, n_tokens]
+
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;

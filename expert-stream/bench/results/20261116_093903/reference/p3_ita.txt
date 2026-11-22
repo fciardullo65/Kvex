@@ -1,0 +1,36 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b12059-7f4bd1686
+model      : D:\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
+ftype      : IQ4_XS - 4.25 bpw
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> La costruzione di un sistema di inferenza per modelli molto grandi della memoria disponibile si fonda su un principio semplice: nessun byte deve mai essere letto nel momento in cui serve, ma sempre nel momento in cui la GPU è occupata a calcolare qualcos'altro. Ogni livello della gerarchia di memoria ha un ruolo diverso. La memoria video tiene i pesi caldi, cioè quelli che il router seleziona di continuo e che i layer di attenzione usano a ogni token. La memoria del sistema, con pagine riserva ... (truncated)
+
+[Start thinking]
+
+We need respond to user. User provided Italian paragraph. Likely wants something? They didn't ask explicit question. Need infer maybe they want translation, summary, critique? We need respond in Italian likely. Need analyze. The text: "La costruzione di un sistema di inferenza per modelli molto grandi della memoria disponibile si fonda su un principio semplice: nessun byte deve mai essere letto nel momento in cui serve, ma sempre nel momento in cui la GPU è occupata a calcolare qualcos'altro. Ogni livello della gerarchia di memoria ha un ruolo diverso. La memoria video tiene i pesi caldi, cioè quelli che il
+
+[ Prompt: 16.1 t/s | Generation: 10.5 t/s ]
+
+
+Exiting...

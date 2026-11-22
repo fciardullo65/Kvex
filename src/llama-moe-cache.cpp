@@ -7,11 +7,43 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
 namespace {
+
+// expert-stream S2: the fill ops of the graph resolve their MoE cache from a per-instance handle
+// unique per instance, so concurrent contexts do not share a cache
+struct moe_fill_registry {
+    std::mutex mutex;
+    std::map<int32_t, llama_moe_cache *> caches;
+    int32_t next_handle = 0;
+};
+
+static moe_fill_registry g_moe_fill_registry;
+
+// the compute handler of GGML_OP_MOE_FILL, registered with ggml
+static void moe_fill_handler(ggml_tensor * dst, void * comp_stream) {
+    (void) comp_stream; // the tensor API below enqueues on the compute stream of the split
+    const int32_t handle = (int32_t) dst->op_params[0];
+    const int32_t il     = (int32_t) dst->op_params[1];
+
+    llama_moe_cache * cache = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
+        const auto it = g_moe_fill_registry.caches.find(handle);
+        if (it != g_moe_fill_registry.caches.end()) {
+            cache = it->second;
+        }
+    }
+    if (!cache) {
+        GGML_ABORT("GGML_OP_MOE_FILL: no MoE cache for handle %d (destroyed or never registered)", handle);
+    }
+
+    cache->fill(dst, dst->src[0], il);
+}
 
 // SLRU of the experts of a group of layers, the slot of each expert is kept in the slot map of its layer
 struct moe_cache_slru {
@@ -472,6 +504,10 @@ struct llama_moe_cache::impl {
         return devices[groups[layers[il].ig].id].backend;
     }
 
+    int32_t n_expert(int32_t il) const {
+        return (int32_t) groups[layers[il].ig].ref[0]->ne[2];
+    }
+
     ~impl() {
         log_stats();
     }
@@ -599,6 +635,52 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // expert-stream S2: the same fill as copy(), without the graph lookup and the split invariant:
+    // the op is placed after the router in the graph, and the slot lookup reads op_dst, so the
+    // scheduler cannot start it before the fill
+    void fill(ggml_backend_t backend, ggml_tensor * op_dst, const ggml_tensor * sel, int32_t il) {
+        const layer & l = layers[il];
+        group & g = groups[l.ig];
+
+        GGML_ASSERT(backend == devices[g.id].backend);
+        GGML_ASSERT(ggml_is_contiguous(sel));
+
+        ids.resize(ggml_nelements(sel));
+        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        ggml_backend_synchronize(backend);
+
+        size_t n_hit = 0;
+        if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
+            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+
+        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        size_t bytes = 0;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w    = l.experts[ip];
+            ggml_tensor       * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            for (size_t i = 0; i < fills.size();) {
+                size_t n = 1;
+                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                bytes += n*expert_size;
+                i += n;
+            }
+        }
+
+        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        st.hits   += n_hit;
+        st.misses += fills.size();
+        st.bytes  += bytes;
+
+        // publish the updated slot map on the compute stream, after the uploads;
+        // the next fill of a layer of this backend synchronizes before it changes the slot map again
+        ggml_backend_tensor_set_async(backend, op_dst, (const uint8_t *) l.slot_map->data, 0, ggml_nbytes(op_dst));
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -618,12 +700,34 @@ struct llama_moe_cache::impl {
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
     pimpl(new impl(model, no_alloc, backends, bufts, size)) {
+    {
+        std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
+        fill_handle = g_moe_fill_registry.next_handle++;
+        g_moe_fill_registry.caches[fill_handle] = this;
+    }
+    ggml_moe_fill_set_handler(moe_fill_handler);
 }
 
-llama_moe_cache::~llama_moe_cache() = default;
+llama_moe_cache::~llama_moe_cache() {
+    // unregister before the impl is destroyed, so a fill op in flight resolves to a live cache
+    std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
+    g_moe_fill_registry.caches.erase(fill_handle);
+}
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
+}
+
+int32_t llama_moe_cache::handle() const {
+    return fill_handle;
+}
+
+int32_t llama_moe_cache::n_expert(int32_t il) const {
+    return pimpl->n_expert(il);
+}
+
+void llama_moe_cache::fill(ggml_tensor * op_dst, const ggml_tensor * sel, int32_t il) {
+    pimpl->fill(backend(il), op_dst, sel, il);
 }
 
 ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {

@@ -2805,6 +2805,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--moe-fill-op"},
+        "fill the MoE cache with an explicit graph op instead of the scheduler copy callback (requires --moe-cache-mib) (default: false)",
+        [](common_params & params) {
+            params.moe_fill_op = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_FILL_OP"));
+    add_opt(common_arg(
+        {"--moe-predict"},
+        "capture the MoE router inputs and statistics for the per-layer enabled layers (default: false)",
+        [](common_params & params) {
+            params.moe_predict = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_PREDICT"));
+    add_opt(common_arg(
+        {"--moe-stream"},
+        "enable the dual async streaming MoE engine (default: false)",
+        [](common_params & params) {
+            params.moe_stream = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_STREAM"));
+    add_opt(common_arg(
+        {"--moe-window"}, "N",
+        "sliding window in tokens for the expert popularity ranking (default: 256)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_window = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_WINDOW"));
+    add_opt(common_arg(
+        {"--moe-ram-cap"}, "N",
+        "RAM capacity limit in bytes for the resident expert population (default: 0, unset, dynamic)",
+        [](common_params & params, const std::string & value) {
+            params.moe_ram_cap = std::stoull(value);
+        }
+    ).set_env("LLAMA_ARG_MOE_RAM_CAP"));
+    add_opt(common_arg(
+        {"--moe-cooldown"}, "N",
+        "transfer cooldown in tokens for the re-admission of a recently released expert (default: 16, 0 disables)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cooldown = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_COOLDOWN"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

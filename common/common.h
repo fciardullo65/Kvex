@@ -600,6 +600,12 @@ struct common_params {
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    bool moe_fill_op = false;  // fill the MoE cache with an explicit graph op instead of the scheduler copy callback
+    bool moe_predict = false;  // capture the MoE router inputs and statistics for the per-layer enabled layers
+    bool moe_stream = false;   // enable the dual async streaming MoE engine
+    int32_t moe_window = 256;  // sliding window in tokens for the expert popularity ranking
+    size_t moe_ram_cap = 0;    // RAM capacity limit in bytes for the resident expert population (0 = unset, dynamic)
+    int32_t moe_cooldown = 16; // transfer cooldown in tokens for the re-admission of a recently released expert (0 disables)
 
     // Kvex Module B: host-resident KV streaming attention (off by default)
     int32_t kv_host_block_size = 1024; // KV block size (tokens) streamed per H2D copy

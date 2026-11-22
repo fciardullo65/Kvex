@@ -164,6 +164,23 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+//
+// expert-stream step 2: MoE router capture, gated by the moe_predict context param
+//
+
+// enable the router input capture for a layer; the router statistics are captured for all layers
+LLAMA_API void llama_set_moe_predict_layer(struct llama_context * ctx, uint32_t lid, bool value);
+
+// the captured mixed residual feeding the router, n_embd f32 per row of the last computed ubatch
+LLAMA_API float * llama_get_moe_predict_inp(struct llama_context * ctx, uint32_t lid);
+
+// the captured router statistics, 5 f32 per row of the last computed ubatch:
+// entropy in bits, top-10 mass before renormalization, L2 of router input, L2 of routed output, L2 of gated shared expert
+LLAMA_API float * llama_get_moe_predict_stats(struct llama_context * ctx, uint32_t lid);
+
+// number of nodes of the graph of the last computed ubatch, 0 before the first decode
+LLAMA_API int llama_n_last_graph_nodes(struct llama_context * ctx);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

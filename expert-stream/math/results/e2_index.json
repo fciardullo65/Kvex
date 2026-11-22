@@ -1,0 +1,44 @@
+{
+ "L4_B_317": {
+  "best_g": 512984371200.0,
+  "z_repaired": 513907072000.0,
+  "gap": 0.001795462351605856,
+  "n_idx": 2367,
+  "idx_compute_s": 0.462,
+  "n_kept": 1714,
+  "n_evicted": 653,
+  "kept_min": 0.0,
+  "kept_max": 3481600.0,
+  "evicted_min": 0.0,
+  "evicted_max": 0.0,
+  "perfect_separation": true
+ },
+ "L4_C_317": {
+  "best_g": 678708778948.456,
+  "z_repaired": 820417715200.0,
+  "gap": 0.1727277868652536,
+  "n_idx": 2367,
+  "idx_compute_s": 0.518,
+  "n_kept": 1171,
+  "n_evicted": 1196,
+  "kept_min": 0.0,
+  "kept_max": 2220297333.6792717,
+  "evicted_min": 0.0,
+  "evicted_max": 0.0,
+  "perfect_separation": true
+ },
+ "L8_B_317": {
+  "best_g": 879691054296.0444,
+  "z_repaired": 882601702400.0,
+  "gap": 0.003297804769740229,
+  "n_idx": 4778,
+  "idx_compute_s": 0.535,
+  "n_kept": 2871,
+  "n_evicted": 1907,
+  "kept_min": 0.0,
+  "kept_max": 3481600.0,
+  "evicted_min": 0.0,
+  "evicted_max": 0.0,
+  "perfect_separation": true
+ }
+}

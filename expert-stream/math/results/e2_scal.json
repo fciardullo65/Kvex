@@ -1,0 +1,383 @@
+{
+ "L16": {
+  "info": {
+   "n_layers": 16,
+   "N": 64,
+   "n_state_experts": 1131,
+   "n_single_experts": 629,
+   "regs": {
+    "A": {
+     "K_g": {
+      "0": 10564736000,
+      "1": 581427200,
+      "2": 525849600,
+      "3": 6681292800,
+      "4": 1687756800
+     },
+     "K_ram": 21351628800
+    },
+    "B": {
+     "K_g": {
+      "0": 223641600,
+      "1": 264601600,
+      "2": 188928000,
+      "3": 146764800,
+      "4": 157440000
+     },
+     "K_ram": 4114844876
+    },
+    "C": {
+     "K_g": {
+      "0": 237619200,
+      "1": 59187200,
+      "2": 53529600,
+      "3": 198016000,
+      "4": 160588800
+     },
+     "K_ram": 792345600
+    }
+   }
+  },
+  "A": {
+   "best_g": 1460402534400.0,
+   "best_it": 0,
+   "first_ok_it": 0,
+   "primal_src": "first_ok",
+   "iters": 21,
+   "converged": true,
+   "maxviol_source": 0.0,
+   "nv_source": 0,
+   "maxviol_peak": 0.0,
+   "maxviol_end": 0.0,
+   "nv_end": 0,
+   "dual_runtime_s": 2.8,
+   "raw_feasible": true,
+   "raw_cost": 1460402534400.0,
+   "repair_runtime_s": 0.0,
+   "n_evict": 0,
+   "verify_runtime_s": 0.0,
+   "z": 1460402534400.0,
+   "P": 4592460800.0,
+   "Q": 4592460800.0,
+   "worst": {
+    "vram": 0.592814371257485,
+    "ram": 0.01953125
+   },
+   "repair_cost_increase": 0.0,
+   "gap": 0.0,
+   "peak_rss_mb": 1293.0
+  },
+  "B": {
+   "best_g": 1465293420505.488,
+   "best_it": 476,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 83865600.0,
+   "nv_source": 126,
+   "maxviol_peak": 1071616000.0,
+   "maxviol_end": 146764800.0,
+   "nv_end": 95,
+   "dual_runtime_s": 82.4,
+   "raw_feasible": false,
+   "raw_cost": 1466425420800.0,
+   "repair_runtime_s": 1.0,
+   "n_evict": 334,
+   "verify_runtime_s": 0.0,
+   "z": 1467087872000.0,
+   "P": 11277798400.0,
+   "Q": 4592460800.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 0.4793508526905645
+   },
+   "repair_cost_increase": 662451200.0,
+   "gap": 0.0012231383877951947,
+   "peak_rss_mb": 1318.0
+  },
+  "C": {
+   "best_g": 1527535173288.4736,
+   "best_it": 594,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 107161600.0,
+   "nv_source": 152,
+   "maxviol_peak": 1599820800.0,
+   "maxviol_end": 1543116800.0,
+   "nv_end": 68,
+   "dual_runtime_s": 81.2,
+   "raw_feasible": false,
+   "raw_cost": 2331243852800.0,
+   "repair_runtime_s": 1.1,
+   "n_evict": 263,
+   "verify_runtime_s": 0.0,
+   "z": 2355880217600.0,
+   "P": 11082444800.0,
+   "Q": 7396838400.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 0.8444315207909276
+   },
+   "repair_cost_increase": 24636364800.0,
+   "gap": 0.3516074536061873,
+   "peak_rss_mb": 1321.0
+  }
+ },
+ "L24": {
+  "info": {
+   "n_layers": 24,
+   "N": 64,
+   "n_state_experts": 1644,
+   "n_single_experts": 883,
+   "regs": {
+    "A": {
+     "K_g": {
+      "0": 10564736000,
+      "1": 581427200,
+      "2": 525849600,
+      "3": 6681292800,
+      "4": 1687756800
+     },
+     "K_ram": 30893670400
+    },
+    "B": {
+     "K_g": {
+      "0": 232960000,
+      "1": 264601600,
+      "2": 188928000,
+      "3": 209664000,
+      "4": 157440000
+     },
+     "K_ram": 5715820544
+    },
+    "C": {
+     "K_g": {
+      "0": 396032000,
+      "1": 59187200,
+      "2": 53529600,
+      "3": 356428800,
+      "4": 160588800
+     },
+     "K_ram": 1146444800
+    }
+   }
+  },
+  "A": {
+   "best_g": 2028605952000.0,
+   "best_it": 0,
+   "first_ok_it": 0,
+   "primal_src": "first_ok",
+   "iters": 21,
+   "converged": true,
+   "maxviol_source": 0.0,
+   "nv_source": 0,
+   "maxviol_peak": 0.0,
+   "maxviol_end": 0.0,
+   "nv_end": 0,
+   "dual_runtime_s": 4.3,
+   "raw_feasible": true,
+   "raw_cost": 2028605952000.0,
+   "repair_runtime_s": 0.0,
+   "n_evict": 0,
+   "verify_runtime_s": 0.0,
+   "z": 2028605952000.0,
+   "P": 6379264000.0,
+   "Q": 6379264000.0,
+   "worst": {
+    "vram": 0.592814371257485,
+    "ram": 0.01953125
+   },
+   "repair_cost_increase": 0.0,
+   "gap": 0.0,
+   "peak_rss_mb": 1927.0
+  },
+  "B": {
+   "best_g": 2043170202268.3748,
+   "best_it": 444,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 80076800.0,
+   "nv_source": 90,
+   "maxviol_peak": 1700608000.0,
+   "maxviol_end": 47232000.0,
+   "nv_end": 11,
+   "dual_runtime_s": 118.6,
+   "raw_feasible": false,
+   "raw_cost": 2043041766400.0,
+   "repair_runtime_s": 0.3,
+   "n_evict": 126,
+   "verify_runtime_s": 0.0,
+   "z": 2043240140800.0,
+   "P": 21013452800.0,
+   "Q": 6379264000.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 0.5056024376121491
+   },
+   "repair_cost_increase": 198374400.0,
+   "gap": 3.4229227504242726e-05,
+   "peak_rss_mb": 1967.0
+  },
+  "C": {
+   "best_g": 2028605952000.0,
+   "best_it": 0,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 1537536000.0,
+   "nv_source": 309,
+   "maxviol_peak": 2192563200.0,
+   "maxviol_end": 2107904000.0,
+   "nv_end": 62,
+   "dual_runtime_s": 112.1,
+   "raw_feasible": false,
+   "raw_cost": 2028605952000.0,
+   "repair_runtime_s": 109.4,
+   "n_evict": 10150,
+   "verify_runtime_s": 0.0,
+   "z": 4285055616000.0,
+   "P": 19130316800.0,
+   "Q": 13457177600.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 1.0
+   },
+   "repair_cost_increase": 2256449664000.0,
+   "gap": 0.5265858523690162,
+   "peak_rss_mb": 1966.0
+  }
+ },
+ "L48": {
+  "info": {
+   "n_layers": 48,
+   "N": 64,
+   "n_state_experts": 2971,
+   "n_single_experts": 1617,
+   "regs": {
+    "A": {
+     "K_g": {
+      "0": 10564736000,
+      "1": 581427200,
+      "2": 525849600,
+      "3": 6681292800,
+      "4": 1687756800
+     },
+     "K_ram": 59519795200
+    },
+    "B": {
+     "K_g": {
+      "0": 628992000,
+      "1": 264601600,
+      "2": 188928000,
+      "3": 372736000,
+      "4": 157440000
+     },
+     "K_ram": 10017790361
+    },
+    "C": {
+     "K_g": {
+      "0": 1069286400,
+      "1": 59187200,
+      "2": 53529600,
+      "3": 633651200,
+      "4": 160588800
+     },
+     "K_ram": 2208742400
+    }
+   }
+  },
+  "A": {
+   "best_g": 3555421132800.0,
+   "best_it": 0,
+   "first_ok_it": 0,
+   "primal_src": "first_ok",
+   "iters": 21,
+   "converged": true,
+   "maxviol_source": 0.0,
+   "nv_source": 0,
+   "maxviol_peak": 0.0,
+   "maxviol_end": 0.0,
+   "nv_end": 0,
+   "dual_runtime_s": 7.8,
+   "raw_feasible": true,
+   "raw_cost": 3555421132800.0,
+   "repair_runtime_s": 0.1,
+   "n_evict": 0,
+   "verify_runtime_s": 0.1,
+   "z": 3555421132800.0,
+   "P": 11180569600.0,
+   "Q": 11180569600.0,
+   "worst": {
+    "vram": 0.592814371257485,
+    "ram": 0.01953125
+   },
+   "repair_cost_increase": 0.0,
+   "gap": 0.0,
+   "peak_rss_mb": 3827.0
+  },
+  "B": {
+   "best_g": 3583857464549.5615,
+   "best_it": 434,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 80076800.0,
+   "nv_source": 92,
+   "maxviol_peak": 3885772800.0,
+   "maxviol_end": 47232000.0,
+   "nv_end": 12,
+   "dual_runtime_s": 239.2,
+   "raw_feasible": false,
+   "raw_cost": 3583812403200.0,
+   "repair_runtime_s": 0.4,
+   "n_evict": 115,
+   "verify_runtime_s": 0.1,
+   "z": 3583976140800.0,
+   "P": 39735577600.0,
+   "Q": 11180569600.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 0.5350609073301609
+   },
+   "repair_cost_increase": 163737600.0,
+   "gap": 3.3113013529154284e-05,
+   "peak_rss_mb": 3900.0
+  },
+  "C": {
+   "best_g": 3555421132800.0,
+   "best_it": 0,
+   "first_ok_it": -1,
+   "primal_src": "best",
+   "iters": 600,
+   "converged": false,
+   "maxviol_source": 3445478400.0,
+   "nv_source": 308,
+   "maxviol_peak": 3600332800.0,
+   "maxviol_end": 3454284800.0,
+   "nv_end": 65,
+   "dual_runtime_s": 235.1,
+   "raw_feasible": false,
+   "raw_cost": 3555421132800.0,
+   "repair_runtime_s": 437.5,
+   "n_evict": 16371,
+   "verify_runtime_s": 0.1,
+   "z": 6766200473600.0,
+   "P": 32450969600.0,
+   "Q": 21242112000.0,
+   "worst": {
+    "vram": 1.0,
+    "ram": 0.9997681938826366
+   },
+   "repair_cost_increase": 3210779340800.0,
+   "gap": 0.4745321031098099,
+   "peak_rss_mb": 3899.0
+  }
+ }
+}

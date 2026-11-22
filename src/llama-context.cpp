@@ -218,6 +218,10 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
+    cparams.moe_predict_layer.resize(hparams.n_layer() + 1, false);
+    moe_predict_inp.resize(hparams.n_layer() + 1);
+    moe_predict_stats.resize(hparams.n_layer() + 1);
+
     cparams.ctx_type          = params.ctx_type;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
@@ -369,6 +373,12 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size = params.moe_cache_size;
+    cparams.moe_fill_op    = params.moe_fill_op;
+    cparams.moe_predict    = params.moe_predict;
+    cparams.moe_stream     = params.moe_stream;
+    cparams.moe_window     = params.moe_window;
+    cparams.moe_ram_cap    = params.moe_ram_cap;
+    cparams.moe_cooldown   = params.moe_cooldown;
 
     cparams.kv_host_attn       = params.kv_host_attn;
     cparams.kv_host_block_size = params.kv_host_block_size;
@@ -1204,6 +1214,22 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     return embd_layer_inp[lid].data;
 }
 
+float * llama_context::get_moe_predict_inp(uint32_t lid) {
+    output_reorder();
+
+    GGML_ASSERT(lid < moe_predict_inp.size() && moe_predict_inp[lid].has_data());
+
+    return moe_predict_inp[lid].data;
+}
+
+float * llama_context::get_moe_predict_stats(uint32_t lid) {
+    output_reorder();
+
+    GGML_ASSERT(lid < moe_predict_stats.size() && moe_predict_stats[lid].has_data());
+
+    return moe_predict_stats[lid].data;
+}
+
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     output_reorder();
 
@@ -1407,6 +1433,17 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     cparams.embeddings_layer_inp[lid] = enable;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
+    sched_need_reserve = true;
+}
+
+void llama_context::set_moe_predict_layer(uint32_t lid, bool enable) {
+    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+
+    GGML_ASSERT(lid <= model.hparams.n_layer());
+
+    cparams.moe_predict_layer[lid] = enable;
+
+    // the capture adds graph nodes to the enabled layers
     sched_need_reserve = true;
 }
 
@@ -2182,6 +2219,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        extract_moe_predict(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2308,6 +2346,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_float_count = 0;
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
+    size_t moe_predict_float_count = 0;
 
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
@@ -2325,6 +2364,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         }
     }
 
+    // the router statistics are captured for every layer, the input tap only for the enabled ones
+    if (cparams.moe_predict) {
+        for (bool enabled : cparams.moe_predict_layer) {
+            moe_predict_float_count += 5 * n_batch;
+            if (enabled) {
+                moe_predict_float_count += (size_t) n_embd * n_batch;
+            }
+        }
+    }
+
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
@@ -2339,8 +2388,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + moe_predict_float_count + backend_float_count) * sizeof(float) +
+        (                                                                                 backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -2359,6 +2408,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             embd_nextn.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
                 layer_inp = {nullptr, 0};
+            }
+            for (auto & moe_inp : moe_predict_inp) {
+                moe_inp = {nullptr, 0};
+            }
+            for (auto & moe_stats : moe_predict_stats) {
+                moe_stats = {nullptr, 0};
             }
         }
 
@@ -2397,6 +2452,22 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
             embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
+        }
+    }
+
+    for (uint32_t il = 0; il < moe_predict_inp.size(); ++il) {
+        if (cparams.moe_predict && cparams.moe_predict_layer[il]) {
+            moe_predict_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
+            offset += moe_predict_inp[il].size * sizeof(float);
+        } else {
+            moe_predict_inp[il] = buffer_view<float>{nullptr, 0};
+        }
+
+        if (cparams.moe_predict) {
+            moe_predict_stats[il] = buffer_view<float>{(float *) (base + offset), 5 * (size_t) n_batch};
+            offset += moe_predict_stats[il].size * sizeof(float);
+        } else {
+            moe_predict_stats[il] = buffer_view<float>{nullptr, 0};
         }
     }
 
@@ -2475,6 +2546,58 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
+    }
+    return extracted;
+}
+
+bool llama_context::extract_moe_predict(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    if (!cparams.moe_predict) {
+        return false;
+    }
+
+    bool extracted = false;
+    for (uint32_t il = 0; il < cparams.moe_predict_layer.size(); ++il) {
+        if (cparams.moe_predict_layer[il] && moe_predict_inp[il].has_data()) {
+            ggml_tensor * t = res->t_moe_inp[il];
+            if (t) {
+                const size_t nbytes = ggml_nbytes(t);
+                const size_t nfloats = nbytes / sizeof(float);
+                const size_t row_floats = t->ne[0];
+                GGML_ASSERT(nfloats % row_floats == 0);
+
+                const size_t n_rows = nfloats / row_floats;
+                GGML_ASSERT(n_rows > 0 && n_rows <= n_tokens);
+
+                const size_t dst_offset = token_offset * row_floats;
+                GGML_ASSERT(dst_offset + nfloats <= moe_predict_inp[il].size);
+
+                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(backend != nullptr);
+                ggml_backend_tensor_get_async(backend, t, moe_predict_inp[il].data + dst_offset, 0, nbytes);
+                extracted = true;
+            }
+        }
+
+        if (moe_predict_stats[il].has_data()) {
+            ggml_tensor * t = res->t_moe_stats[il];
+            if (t) {
+                const size_t nbytes = ggml_nbytes(t);
+                const size_t nfloats = nbytes / sizeof(float);
+                const size_t row_floats = 5;
+                GGML_ASSERT(nfloats % row_floats == 0);
+
+                const size_t n_rows = nfloats / row_floats;
+                GGML_ASSERT(n_rows > 0 && n_rows <= n_tokens);
+
+                const size_t dst_offset = token_offset * row_floats;
+                GGML_ASSERT(dst_offset + nfloats <= moe_predict_stats[il].size);
+
+                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(backend != nullptr);
+                ggml_backend_tensor_get_async(backend, t, moe_predict_stats[il].data + dst_offset, 0, nbytes);
+                extracted = true;
+            }
+        }
     }
     return extracted;
 }
@@ -2612,6 +2735,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+}
+
+int llama_context::n_last_graph_nodes() {
+    return gf_res_prev_active ? ggml_graph_size(gf_res_prev_active->get_gf()) : 0;
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
@@ -4108,6 +4235,12 @@ llama_context_params llama_context_default_params() {
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
+        /*.moe_fill_op                 =*/ false,
+        /*.moe_predict                 =*/ false,
+        /*.moe_stream                  =*/ false,
+        /*.moe_window                  =*/ 256,
+        /*.moe_ram_cap                 =*/ 0,
+        /*.moe_cooldown                =*/ 16,
         /*.kv_host_block_size          =*/ 1024,
         /*.kv_host_attn                =*/ false,
         /*.kvex_comp_kv                =*/ false,
@@ -4403,6 +4536,26 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     ctx->synchronize();
 
     return ctx->get_embeddings_layer_inp(lid);
+}
+
+void llama_set_moe_predict_layer(llama_context * ctx, uint32_t lid, bool value) {
+    ctx->set_moe_predict_layer(lid, value);
+}
+
+float * llama_get_moe_predict_inp(llama_context * ctx, uint32_t lid) {
+    ctx->synchronize();
+
+    return ctx->get_moe_predict_inp(lid);
+}
+
+float * llama_get_moe_predict_stats(llama_context * ctx, uint32_t lid) {
+    ctx->synchronize();
+
+    return ctx->get_moe_predict_stats(lid);
+}
+
+int llama_n_last_graph_nodes(llama_context * ctx) {
+    return ctx->n_last_graph_nodes();
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

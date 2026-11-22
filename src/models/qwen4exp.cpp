@@ -7,7 +7,7 @@
 #include <cinttypes>
 #include <unordered_set>
 
-// step 0 matrix instrumentation: PLE row access stats for the whole process, logged every 1024 tokens
+// step 0 matrix instrumentation: PLE row access stats for the whole process, logged per set_input call
 namespace {
 std::unordered_set<int32_t> ple_rows_seen;
 size_t ple_rows_total = 0;
@@ -549,6 +549,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
+
+        // expert-stream step 2: tap the mixed residual feeding the router (alias, no new nodes)
+        if (cparams.moe_predict && cparams.moe_predict_layer[il]) {
+            res->t_moe_inp[il] = cur;
+            cb(cur, "moe_predict_inp", il);
+        }
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
@@ -1252,6 +1258,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    ggml_tensor * moe_in = cur;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1270,6 +1278,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
+    ggml_tensor * ffn_shexp_gated = nullptr;
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
@@ -1289,11 +1298,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
+        ffn_shexp_gated = ffn_shexp;
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
+    }
+
+    // expert-stream step 2: router statistics [5, n_tokens]
+    // row 0: entropy in bits of the full softmax, row 1: top-10 mass before the top-10 renormalization
+    // row 2: L2 of the router input, row 3: L2 of the routed output, row 4: L2 of the gated shared expert
+    if (cparams.moe_predict) {
+        ggml_tensor * probs = res->t_moe_probs[il];
+        GGML_ASSERT(probs != nullptr);
+
+        ggml_tensor * stat = ggml_scale(ctx0,
+                ggml_neg(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, ggml_log(ctx0, probs)))),
+                1.4426950408889634f); // 1/ln(2)
+
+        // top-10 of the full softmax: argsort + row gather, as in build_moe_ffn
+        ggml_tensor * probs3 = ggml_reshape_3d(ctx0, probs, probs->ne[0], 1, probs->ne[1]);
+        ggml_tensor * top10  = ggml_get_rows(ctx0,
+                ggml_reshape_4d(ctx0, probs3, 1, probs3->ne[0], probs3->ne[1], probs3->ne[2]),
+                ggml_argsort_top_k(ctx0, probs3, 10)); // [1, 10, 1, n_tokens]
+        ggml_tensor * top10_mass = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, top10, top10->ne[1], top10->ne[3])); // [1, n_tokens]
+
+        stat = ggml_concat(ctx0, stat, top10_mass, 0);
+        stat = ggml_concat(ctx0, stat, ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, moe_in, moe_in))), 0);
+        stat = ggml_concat(ctx0, stat, ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, moe_out, moe_out))), 0);
+        stat = ggml_concat(ctx0, stat, ffn_shexp_gated ?
+                ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, ffn_shexp_gated, ffn_shexp_gated))) :
+                ggml_scale(ctx0, top10_mass, 0.0f), 0);
+
+        res->t_moe_stats[il] = stat;
+        cb(stat, "moe_predict_stats", il);
+        ggml_build_forward_expand(gf, stat);
     }
 
     return cur;
@@ -1393,14 +1433,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    size_t new_rows = 0;
     for (size_t i = 0; i < idx.size(); ++i) {
-        ple_rows_seen.insert(idx[i]);
+        new_rows += ple_rows_seen.insert(idx[i]).second;
         ple_rows_total++;
     }
-    if (ple_rows_total % 1024 >= idx.size()) {
-        LLAMA_LOG_INFO("llama_model_qwen4exp: PLE rows: total = %zu, distinct = %zu\n",
-                       ple_rows_total, ple_rows_seen.size());
-    }
+    LLAMA_LOG_INFO("llama_model_qwen4exp: PLE rows: ubatch = %lld tokens, call rows = %zu, new distinct = %zu, total distinct = %zu\n",
+                   (long long) n_tokens, idx.size(), new_rows, ple_rows_seen.size());
 
     {
         ggml_tensor * ple = model.per_layer_tok_embd;

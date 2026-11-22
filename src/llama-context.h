@@ -92,6 +92,8 @@ struct llama_context {
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+    float * get_moe_predict_inp(uint32_t lid);
+    float * get_moe_predict_stats(uint32_t lid);
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -120,6 +122,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_moe_predict_layer(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
@@ -243,6 +246,10 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+    // expert-stream step 2: async-copy the captured MoE router tensors
+    // from backend into host-side moe_predict_inp / moe_predict_stats buffers
+    bool extract_moe_predict(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+
     //
     // graph
     //
@@ -252,6 +259,9 @@ public:
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
+
+    // number of nodes of the graph of the last computed ubatch, 0 before the first decode
+    int n_last_graph_nodes();
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
@@ -325,6 +335,10 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    // expert-stream step 2: host buffers for the MoE router capture (populated when cparams.moe_predict)
+    std::vector<buffer_view<float>> moe_predict_inp;   // [n_layer()] router input, n_embd floats per row
+    std::vector<buffer_view<float>> moe_predict_stats; // [n_layer()] router statistics, 5 floats per row
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

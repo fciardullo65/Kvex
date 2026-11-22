@@ -27,6 +27,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/flash-attn-host-thin.cuh"
+#include "ggml-cuda/moe-fill-thin.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -2667,6 +2668,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_KV_HOST_ATTN_FILL:
             ggml_cuda_kv_host_attn(ctx, dst);
             break;
+        case GGML_OP_MOE_FILL:
+            ggml_cuda_moe_fill(ctx, dst);
+            break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
             break;
@@ -2892,6 +2896,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             // the streamed KV block count changes with the cache size on every decode step,
             // so a captured sequence would attend a stale KV window. the fill op is kept out
             // of CUDA graphs for the same reason: it re-reads the live chunk state each step
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
+            }
+        }
+
+        if (node->op == GGML_OP_MOE_FILL) {
+            // the fill op re-reads the live router output and cache state each step,
+            // so a captured sequence would upload stale experts
             use_cuda_graph = false;
             if (ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
@@ -6215,6 +6228,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_KV_HOST_ATTN:
         case GGML_OP_KV_HOST_ATTN_FILL:
+            return true;
+        case GGML_OP_MOE_FILL:
             return true;
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:

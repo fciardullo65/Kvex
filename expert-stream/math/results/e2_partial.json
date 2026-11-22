@@ -1,0 +1,80 @@
+{
+ "L4_C_317": {
+  "m2a": {
+   "best_g": 678708778948.456,
+   "best_it": 554
+  },
+  "top_rows": [
+   56,
+   57,
+   26,
+   49,
+   50,
+   58,
+   60,
+   28,
+   46,
+   53,
+   54,
+   18,
+   59,
+   61,
+   24,
+   25
+  ],
+  "worst_profile": [
+   -16307200,
+   -11648000,
+   0,
+   -6297600,
+   -3481600,
+   -6297600,
+   0,
+   0,
+   -6297600,
+   -6297600,
+   0,
+   6297600,
+   6297600,
+   3148800,
+   6297600,
+   6297600
+  ],
+  "k0": {
+   "best_g": 748707584000.0,
+   "best_it": 297,
+   "iters": 300,
+   "n_subopt": 0,
+   "runtime_s": 720.2,
+   "best_feas_cost": Infinity,
+   "best_feas_it": -1
+  },
+  "k16": {
+   "best_g": 751653068800.0,
+   "best_it": 286,
+   "iters": 300,
+   "n_subopt": 0,
+   "runtime_s": 827.4,
+   "best_feas_cost": Infinity,
+   "best_feas_it": -1
+  },
+  "k32": {
+   "best_g": 733737574400.0,
+   "best_it": 285,
+   "iters": 300,
+   "n_subopt": 0,
+   "runtime_s": 1153.2,
+   "best_feas_cost": Infinity,
+   "best_feas_it": -1
+  },
+  "k64": {
+   "best_g": 515100825600.0,
+   "best_it": 0,
+   "iters": 300,
+   "n_subopt": 0,
+   "runtime_s": 584.3,
+   "best_feas_cost": Infinity,
+   "best_feas_it": -1
+  }
+ }
+}

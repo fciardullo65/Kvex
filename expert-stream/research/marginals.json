@@ -1,0 +1,630 @@
+{
+ "n_prompts": 2751,
+ "n_domains": 28,
+ "layers": {
+  "0": {
+   "total_hits": 38760200.0,
+   "total_importance": 6074955.595218296,
+   "n_active_experts": 508,
+   "top1_share": 0.024768086072502755,
+   "effective_n": 215.69,
+   "coverage": {
+    "top_50pct": 88,
+    "top_90pct": 293,
+    "top_95pct": 345,
+    "top_99pct": 425
+   }
+  },
+  "1": {
+   "total_hits": 38760200.0,
+   "total_importance": 4114714.2111294037,
+   "n_active_experts": 512,
+   "top1_share": 0.02904443830211899,
+   "effective_n": 210.97,
+   "coverage": {
+    "top_50pct": 88,
+    "top_90pct": 308,
+    "top_95pct": 371,
+    "top_99pct": 448
+   }
+  },
+  "2": {
+   "total_hits": 38760200.0,
+   "total_importance": 3970622.8960510995,
+   "n_active_experts": 512,
+   "top1_share": 0.01843942699086722,
+   "effective_n": 241.11,
+   "coverage": {
+    "top_50pct": 97,
+    "top_90pct": 317,
+    "top_95pct": 375,
+    "top_99pct": 453
+   }
+  },
+  "3": {
+   "total_hits": 38760200.0,
+   "total_importance": 5275145.633310001,
+   "n_active_experts": 512,
+   "top1_share": 0.04278628811189396,
+   "effective_n": 114.22,
+   "coverage": {
+    "top_50pct": 57,
+    "top_90pct": 280,
+    "top_95pct": 356,
+    "top_99pct": 457
+   }
+  },
+  "4": {
+   "total_hits": 38760200.0,
+   "total_importance": 6030914.2237019995,
+   "n_active_experts": 512,
+   "top1_share": 0.04576194427328292,
+   "effective_n": 134.74,
+   "coverage": {
+    "top_50pct": 66,
+    "top_90pct": 287,
+    "top_95pct": 360,
+    "top_99pct": 460
+   }
+  },
+  "5": {
+   "total_hits": 38760200.0,
+   "total_importance": 4139146.619527597,
+   "n_active_experts": 512,
+   "top1_share": 0.05901332566128721,
+   "effective_n": 93.48,
+   "coverage": {
+    "top_50pct": 68,
+    "top_90pct": 295,
+    "top_95pct": 363,
+    "top_99pct": 459
+   }
+  },
+  "6": {
+   "total_hits": 38760200.0,
+   "total_importance": 5977710.761324896,
+   "n_active_experts": 512,
+   "top1_share": 0.02741570727464858,
+   "effective_n": 230.22,
+   "coverage": {
+    "top_50pct": 91,
+    "top_90pct": 317,
+    "top_95pct": 380,
+    "top_99pct": 462
+   }
+  },
+  "7": {
+   "total_hits": 38760200.0,
+   "total_importance": 5344509.550370001,
+   "n_active_experts": 512,
+   "top1_share": 0.024494406447816558,
+   "effective_n": 238.61,
+   "coverage": {
+    "top_50pct": 97,
+    "top_90pct": 329,
+    "top_95pct": 391,
+    "top_99pct": 466
+   }
+  },
+  "8": {
+   "total_hits": 38760200.0,
+   "total_importance": 5586669.958060998,
+   "n_active_experts": 512,
+   "top1_share": 0.03126506515459575,
+   "effective_n": 189.05,
+   "coverage": {
+    "top_50pct": 81,
+    "top_90pct": 312,
+    "top_95pct": 375,
+    "top_99pct": 463
+   }
+  },
+  "9": {
+   "total_hits": 38760200.0,
+   "total_importance": 5354809.838580003,
+   "n_active_experts": 512,
+   "top1_share": 0.01450780658283862,
+   "effective_n": 219.72,
+   "coverage": {
+    "top_50pct": 81,
+    "top_90pct": 316,
+    "top_95pct": 384,
+    "top_99pct": 471
+   }
+  },
+  "10": {
+   "total_hits": 38760200.0,
+   "total_importance": 4638755.880191997,
+   "n_active_experts": 512,
+   "top1_share": 0.015037909811307607,
+   "effective_n": 231.84,
+   "coverage": {
+    "top_50pct": 86,
+    "top_90pct": 328,
+    "top_95pct": 389,
+    "top_99pct": 467
+   }
+  },
+  "11": {
+   "total_hits": 38760200.0,
+   "total_importance": 4270314.731816004,
+   "n_active_experts": 512,
+   "top1_share": 0.01891767442598907,
+   "effective_n": 204.97,
+   "coverage": {
+    "top_50pct": 82,
+    "top_90pct": 321,
+    "top_95pct": 388,
+    "top_99pct": 472
+   }
+  },
+  "12": {
+   "total_hits": 38760200.0,
+   "total_importance": 4588126.590498403,
+   "n_active_experts": 512,
+   "top1_share": 0.06139974395396926,
+   "effective_n": 121.52,
+   "coverage": {
+    "top_50pct": 79,
+    "top_90pct": 308,
+    "top_95pct": 369,
+    "top_99pct": 459
+   }
+  },
+  "13": {
+   "total_hits": 38760200.0,
+   "total_importance": 4071517.963328895,
+   "n_active_experts": 512,
+   "top1_share": 0.017763585350576948,
+   "effective_n": 212.63,
+   "coverage": {
+    "top_50pct": 89,
+    "top_90pct": 331,
+    "top_95pct": 391,
+    "top_99pct": 466
+   }
+  },
+  "14": {
+   "total_hits": 38760200.0,
+   "total_importance": 4910302.558652094,
+   "n_active_experts": 512,
+   "top1_share": 0.017709421969482584,
+   "effective_n": 203.14,
+   "coverage": {
+    "top_50pct": 79,
+    "top_90pct": 321,
+    "top_95pct": 387,
+    "top_99pct": 470
+   }
+  },
+  "15": {
+   "total_hits": 38760200.0,
+   "total_importance": 7558659.930056002,
+   "n_active_experts": 512,
+   "top1_share": 0.02055878390772484,
+   "effective_n": 168.6,
+   "coverage": {
+    "top_50pct": 67,
+    "top_90pct": 307,
+    "top_95pct": 379,
+    "top_99pct": 470
+   }
+  },
+  "16": {
+   "total_hits": 38760200.0,
+   "total_importance": 6178935.967164002,
+   "n_active_experts": 512,
+   "top1_share": 0.01958243756271448,
+   "effective_n": 181.51,
+   "coverage": {
+    "top_50pct": 73,
+    "top_90pct": 309,
+    "top_95pct": 380,
+    "top_99pct": 467
+   }
+  },
+  "17": {
+   "total_hits": 38760200.0,
+   "total_importance": 5023170.621628204,
+   "n_active_experts": 512,
+   "top1_share": 0.01791906179822817,
+   "effective_n": 218.47,
+   "coverage": {
+    "top_50pct": 85,
+    "top_90pct": 321,
+    "top_95pct": 381,
+    "top_99pct": 469
+   }
+  },
+  "18": {
+   "total_hits": 38760200.0,
+   "total_importance": 5090493.1111424975,
+   "n_active_experts": 512,
+   "top1_share": 0.048170368593223635,
+   "effective_n": 161.12,
+   "coverage": {
+    "top_50pct": 93,
+    "top_90pct": 321,
+    "top_95pct": 378,
+    "top_99pct": 455
+   }
+  },
+  "19": {
+   "total_hits": 38760200.0,
+   "total_importance": 5786783.842580898,
+   "n_active_experts": 512,
+   "top1_share": 0.05540961539354707,
+   "effective_n": 129.01,
+   "coverage": {
+    "top_50pct": 72,
+    "top_90pct": 317,
+    "top_95pct": 384,
+    "top_99pct": 470
+   }
+  },
+  "20": {
+   "total_hits": 38760200.0,
+   "total_importance": 8679098.631734,
+   "n_active_experts": 512,
+   "top1_share": 0.0714578514120529,
+   "effective_n": 102.0,
+   "coverage": {
+    "top_50pct": 66,
+    "top_90pct": 309,
+    "top_95pct": 379,
+    "top_99pct": 464
+   }
+  },
+  "21": {
+   "total_hits": 38760200.0,
+   "total_importance": 7162369.829217997,
+   "n_active_experts": 512,
+   "top1_share": 0.061305573366202626,
+   "effective_n": 124.44,
+   "coverage": {
+    "top_50pct": 72,
+    "top_90pct": 299,
+    "top_95pct": 366,
+    "top_99pct": 448
+   }
+  },
+  "22": {
+   "total_hits": 38760200.0,
+   "total_importance": 6639678.2989439955,
+   "n_active_experts": 512,
+   "top1_share": 0.05516738154441263,
+   "effective_n": 114.67,
+   "coverage": {
+    "top_50pct": 81,
+    "top_90pct": 293,
+    "top_95pct": 359,
+    "top_99pct": 444
+   }
+  },
+  "23": {
+   "total_hits": 38760200.0,
+   "total_importance": 8131181.6531471005,
+   "n_active_experts": 512,
+   "top1_share": 0.05432357039386007,
+   "effective_n": 135.48,
+   "coverage": {
+    "top_50pct": 73,
+    "top_90pct": 324,
+    "top_95pct": 393,
+    "top_99pct": 473
+   }
+  },
+  "24": {
+   "total_hits": 38760200.0,
+   "total_importance": 4619437.577561999,
+   "n_active_experts": 512,
+   "top1_share": 0.0690605211730926,
+   "effective_n": 113.21,
+   "coverage": {
+    "top_50pct": 77,
+    "top_90pct": 308,
+    "top_95pct": 372,
+    "top_99pct": 460
+   }
+  },
+  "25": {
+   "total_hits": 38760200.0,
+   "total_importance": 4529287.325585198,
+   "n_active_experts": 512,
+   "top1_share": 0.02262182186482545,
+   "effective_n": 211.63,
+   "coverage": {
+    "top_50pct": 84,
+    "top_90pct": 319,
+    "top_95pct": 385,
+    "top_99pct": 471
+   }
+  },
+  "26": {
+   "total_hits": 38760200.0,
+   "total_importance": 3961001.1866408032,
+   "n_active_experts": 512,
+   "top1_share": 0.021236147743075123,
+   "effective_n": 218.2,
+   "coverage": {
+    "top_50pct": 88,
+    "top_90pct": 320,
+    "top_95pct": 378,
+    "top_99pct": 460
+   }
+  },
+  "27": {
+   "total_hits": 38760200.0,
+   "total_importance": 4014117.522695901,
+   "n_active_experts": 512,
+   "top1_share": 0.02670304916334669,
+   "effective_n": 200.78,
+   "coverage": {
+    "top_50pct": 85,
+    "top_90pct": 324,
+    "top_95pct": 386,
+    "top_99pct": 469
+   }
+  },
+  "28": {
+   "total_hits": 38760200.0,
+   "total_importance": 4127702.182202002,
+   "n_active_experts": 512,
+   "top1_share": 0.05363509522406858,
+   "effective_n": 124.02,
+   "coverage": {
+    "top_50pct": 72,
+    "top_90pct": 306,
+    "top_95pct": 367,
+    "top_99pct": 452
+   }
+  },
+  "29": {
+   "total_hits": 38760200.0,
+   "total_importance": 4766158.421324697,
+   "n_active_experts": 512,
+   "top1_share": 0.0487965042683914,
+   "effective_n": 148.01,
+   "coverage": {
+    "top_50pct": 80,
+    "top_90pct": 313,
+    "top_95pct": 377,
+    "top_99pct": 465
+   }
+  },
+  "30": {
+   "total_hits": 38760200.0,
+   "total_importance": 6446517.439200099,
+   "n_active_experts": 512,
+   "top1_share": 0.016276564637823975,
+   "effective_n": 209.83,
+   "coverage": {
+    "top_50pct": 82,
+    "top_90pct": 320,
+    "top_95pct": 382,
+    "top_99pct": 463
+   }
+  },
+  "31": {
+   "total_hits": 38760200.0,
+   "total_importance": 8544073.863499992,
+   "n_active_experts": 512,
+   "top1_share": 0.02141539798030798,
+   "effective_n": 183.11,
+   "coverage": {
+    "top_50pct": 74,
+    "top_90pct": 312,
+    "top_95pct": 380,
+    "top_99pct": 469
+   }
+  },
+  "32": {
+   "total_hits": 38760200.0,
+   "total_importance": 8230753.347306997,
+   "n_active_experts": 512,
+   "top1_share": 0.01834035312021477,
+   "effective_n": 203.03,
+   "coverage": {
+    "top_50pct": 81,
+    "top_90pct": 316,
+    "top_95pct": 382,
+    "top_99pct": 463
+   }
+  },
+  "33": {
+   "total_hits": 38760200.0,
+   "total_importance": 6954461.545246604,
+   "n_active_experts": 512,
+   "top1_share": 0.01353660033138651,
+   "effective_n": 236.58,
+   "coverage": {
+    "top_50pct": 88,
+    "top_90pct": 322,
+    "top_95pct": 380,
+    "top_99pct": 465
+   }
+  },
+  "34": {
+   "total_hits": 38760200.0,
+   "total_importance": 6674897.874716003,
+   "n_active_experts": 512,
+   "top1_share": 0.07107804438433979,
+   "effective_n": 101.7,
+   "coverage": {
+    "top_50pct": 76,
+    "top_90pct": 297,
+    "top_95pct": 359,
+    "top_99pct": 443
+   }
+  },
+  "35": {
+   "total_hits": 38760200.0,
+   "total_importance": 8304262.434886999,
+   "n_active_experts": 512,
+   "top1_share": 0.05530036905610495,
+   "effective_n": 132.27,
+   "coverage": {
+    "top_50pct": 70,
+    "top_90pct": 308,
+    "top_95pct": 376,
+    "top_99pct": 463
+   }
+  },
+  "36": {
+   "total_hits": 38760200.0,
+   "total_importance": 15348325.162428,
+   "n_active_experts": 512,
+   "top1_share": 0.0598527055998779,
+   "effective_n": 112.46,
+   "coverage": {
+    "top_50pct": 66,
+    "top_90pct": 292,
+    "top_95pct": 359,
+    "top_99pct": 447
+   }
+  },
+  "37": {
+   "total_hits": 38760200.0,
+   "total_importance": 12397253.552377008,
+   "n_active_experts": 512,
+   "top1_share": 0.07536371913558701,
+   "effective_n": 57.31,
+   "coverage": {
+    "top_50pct": 46,
+    "top_90pct": 260,
+    "top_95pct": 326,
+    "top_99pct": 423
+   }
+  },
+  "38": {
+   "total_hits": 38760200.0,
+   "total_importance": 15022743.307707012,
+   "n_active_experts": 512,
+   "top1_share": 0.062288033022367184,
+   "effective_n": 86.59,
+   "coverage": {
+    "top_50pct": 68,
+    "top_90pct": 263,
+    "top_95pct": 324,
+    "top_99pct": 414
+   }
+  },
+  "39": {
+   "total_hits": 38760200.0,
+   "total_importance": 18024789.327669982,
+   "n_active_experts": 512,
+   "top1_share": 0.052162402093081046,
+   "effective_n": 128.41,
+   "coverage": {
+    "top_50pct": 62,
+    "top_90pct": 298,
+    "top_95pct": 370,
+    "top_99pct": 460
+   }
+  },
+  "40": {
+   "total_hits": 38760200.0,
+   "total_importance": 14025503.114417009,
+   "n_active_experts": 512,
+   "top1_share": 0.05474422739008573,
+   "effective_n": 126.72,
+   "coverage": {
+    "top_50pct": 64,
+    "top_90pct": 297,
+    "top_95pct": 364,
+    "top_99pct": 451
+   }
+  },
+  "41": {
+   "total_hits": 38760200.0,
+   "total_importance": 14717733.572056998,
+   "n_active_experts": 512,
+   "top1_share": 0.05960624803085025,
+   "effective_n": 128.84,
+   "coverage": {
+    "top_50pct": 74,
+    "top_90pct": 298,
+    "top_95pct": 362,
+    "top_99pct": 442
+   }
+  },
+  "42": {
+   "total_hits": 38760200.0,
+   "total_importance": 15972758.414861014,
+   "n_active_experts": 512,
+   "top1_share": 0.04605235443106777,
+   "effective_n": 122.27,
+   "coverage": {
+    "top_50pct": 69,
+    "top_90pct": 272,
+    "top_95pct": 336,
+    "top_99pct": 423
+   }
+  },
+  "43": {
+   "total_hits": 38760200.0,
+   "total_importance": 12144237.8258121,
+   "n_active_experts": 512,
+   "top1_share": 0.05943303262110929,
+   "effective_n": 98.16,
+   "coverage": {
+    "top_50pct": 59,
+    "top_90pct": 281,
+    "top_95pct": 348,
+    "top_99pct": 434
+   }
+  },
+  "44": {
+   "total_hits": 38760200.0,
+   "total_importance": 13780137.697888002,
+   "n_active_experts": 512,
+   "top1_share": 0.08487799732953774,
+   "effective_n": 52.35,
+   "coverage": {
+    "top_50pct": 43,
+    "top_90pct": 262,
+    "top_95pct": 331,
+    "top_99pct": 423
+   }
+  },
+  "45": {
+   "total_hits": 38760200.0,
+   "total_importance": 14794512.41332201,
+   "n_active_experts": 512,
+   "top1_share": 0.05607288735943716,
+   "effective_n": 89.53,
+   "coverage": {
+    "top_50pct": 51,
+    "top_90pct": 264,
+    "top_95pct": 328,
+    "top_99pct": 413
+   }
+  },
+  "46": {
+   "total_hits": 38760200.0,
+   "total_importance": 15473102.966627005,
+   "n_active_experts": 512,
+   "top1_share": 0.07087917587477122,
+   "effective_n": 51.63,
+   "coverage": {
+    "top_50pct": 32,
+    "top_90pct": 234,
+    "top_95pct": 299,
+    "top_99pct": 397
+   }
+  },
+  "47": {
+   "total_hits": 38760200.0,
+   "total_importance": 18692853.606873997,
+   "n_active_experts": 511,
+   "top1_share": 0.11852920969675991,
+   "effective_n": 38.01,
+   "coverage": {
+    "top_50pct": 27,
+    "top_90pct": 204,
+    "top_95pct": 273,
+    "top_99pct": 388
+   }
+  }
+ }
+}

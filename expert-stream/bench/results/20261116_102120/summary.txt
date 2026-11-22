@@ -1,0 +1,51 @@
+=== baseline run 20261116_102120 === 
+start: 10:21:20 
+index, name, memory.total [MiB], memory.used [MiB], memory.free [MiB]
+0, NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 785 MiB, 15325 MiB
+1, NVIDIA GeForce RTX 3060, 12288 MiB, 9 MiB, 12102 MiB
+ 
+pid, process_name, used_gpu_memory [MiB]
+8712, C:\Windows\explorer.exe, [N/A]
+10544, C:\Program Files\WindowsApps\Microsoft.MicrosoftStickyNotes_6.1.4.0_x64__8wekyb3d8bbwe\Microsoft.Notes.exe, [N/A]
+8208, C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe, [N/A]
+9528, C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe, [N/A]
+1768, C:\Program Files\OpenVPN Connect\OpenVPNConnect.exe, [N/A]
+9420, C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.2644.101.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe, [N/A]
+14084, C:\Users\Utente\AppData\Local\Programs\bluestacks-services\BlueStacksServices.exe, [N/A]
+14304, C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe, [N/A]
+15004, C:\Program Files (x86)\Microsoft\EdgeWebView\Application\157.0.4341.46\msedgewebview2.exe, [N/A]
+21248, C:\Users\Utente\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe, [N/A]
+15468, C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2607.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe, [N/A]
+18524, C:\Program Files\Mozilla Firefox\firefox.exe, [N/A]
+5204, C:\Program Files\Mozilla Firefox\firefox.exe, [N/A]
+17260, C:\Program Files\GridCraft\gridcraft.exe, [N/A]
+18540, C:\Windows\ImmersiveControlPanel\SystemSettings.exe, [N/A]
+17260, C:\Program Files\GridCraft\gridcraft.exe, [N/A]
+ 
+config: -ngl 99 -ncmoe 48 --moe-cache-mib 20480 -lzm on -st -lv 3 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42 -c 8192 
+--- cold evict --- 
+evicted: 70.00 GB in 157.0 s (446 MB/s)
+ 
+--- COLD p1_tech (n=256) --- 
+[ Prompt: 1.9 t/s | Generation: 5.1 t/s ]
+--- COLD p2_code (n=256) --- 
+[ Prompt: 5.9 t/s | Generation: 9.4 t/s ]
+--- COLD p3_ita (n=256) --- 
+[ Prompt: 12.1 t/s | Generation: 8.6 t/s ]
+--- WARM p1_tech (n=256) --- 
+[ Prompt: 15.1 t/s | Generation: 13.1 t/s ]
+--- WARM p2_code (n=256) --- 
+[ Prompt: 9.8 t/s | Generation: 12.3 t/s ]
+--- WARM p3_ita (n=256) --- 
+[ Prompt: 17.0 t/s | Generation: 12.9 t/s ]
+--- REGIME p1_tech (n=2048) --- 
+[ Prompt: 17.4 t/s | Generation: 5.5 t/s ]
+--- reference p2_code --- 
+--- reference p3_ita --- 
+--- perplexity --- 
+ 
+index, name, memory.total [MiB], memory.used [MiB], memory.free [MiB]
+0, NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 365 MiB, 15745 MiB
+1, NVIDIA GeForce RTX 3060, 12288 MiB, 9 MiB, 12102 MiB
+ 
+done: 20261116_102120 

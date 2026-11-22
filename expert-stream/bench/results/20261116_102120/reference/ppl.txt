@@ -1,0 +1,19 @@
+[FA-DBG] #1 select kernel=MMA_F16 Q(ne0=256 ne1=1 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #2 select kernel=MMA_F16 Q(ne0=256 ne1=512 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #3 select kernel=MMA_F16 Q(ne0=256 ne1=1 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #4 select kernel=MMA_F16 Q(ne0=256 ne1=512 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+0.00.770.292 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+0.01.069.876 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+[FA-DBG] #5 select kernel=MMA_F16 Q(ne0=256 ne1=1 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #6 select kernel=MMA_F16 Q(ne0=256 ne1=512 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #7 select kernel=MMA_F16 Q(ne0=256 ne1=1 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+[FA-DBG] #8 select kernel=MMA_F16 Q(ne0=256 ne1=512 ne2=24) K(ne0=256 ne1=2048 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+0.04.169.811 I cmn          init: llama threadpool init, n_threads = 6
+[FA-DBG] #9 select kernel=MMA_F16 Q(ne0=256 ne1=2 ne2=24) K(ne0=256 ne1=256 ne2=2 type=f16) V(ne0=256 type=f16) gqa=12 mask=yes k1%256=0 q8_guard=0
+0.05.257.252 I 
+0.05.257.305 I system_info: n_threads = 6 (n_threads_batch = 6) / 12 | CUDA : ARCHS = 860,890 | USE_GRAPHS = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.05.257.312 I perplexity: tokenizing the input ..
+0.05.258.976 I perplexity: tokenization took 1.659 ms
+0.05.258.984 E perplexity: you need at least 4096 tokens to evaluate perplexity with a context of 2048
+0.05.258.984 E perplexity: the data file you provided tokenizes to only 978 tokens
+

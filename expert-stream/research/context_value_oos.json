@@ -1,0 +1,7 @@
+{
+ "budget_mib": 19130.0,
+ "n_out_of_sample_prompts": 1384,
+ "hit_rate_global_oos_pct": 69.699,
+ "hit_rate_domain_oos_pct": 83.246,
+ "delta_domain_vs_global_oos_pct": 13.547
+}

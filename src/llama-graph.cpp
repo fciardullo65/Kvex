@@ -1365,6 +1365,13 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    t_moe_inp.resize(LLAMA_MAX_LAYERS + 1);
+    std::fill(t_moe_inp.begin(), t_moe_inp.end(), nullptr);
+    t_moe_stats.resize(LLAMA_MAX_LAYERS + 1);
+    std::fill(t_moe_stats.begin(), t_moe_stats.end(), nullptr);
+    t_moe_probs.resize(LLAMA_MAX_LAYERS + 1);
+    std::fill(t_moe_probs.begin(), t_moe_probs.end(), nullptr);
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -2227,6 +2234,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(probs, "ffn_moe_probs", il);
 
+    // expert-stream step 2: keep the full softmax for the per-layer statistics
+    if (cparams.moe_predict && (size_t) il < cparams.moe_predict_layer.size()) {
+        res->t_moe_probs[il] = probs;
+    }
+
     // add experts selection bias - introduced in DeepSeek V3
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
@@ -2581,6 +2593,27 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    if (cparams.moe_fill_op) {
+        // expert-stream S2: the fill is an explicit op on the backend of the cache, the lookup
+        // reads its dst so it cannot start before the fill, and no host slot map weight is read
+        ggml_tensor * fill = ggml_moe_fill(ctx0, ids, moe_cache->handle(), il, moe_cache->n_expert(il));
+        ggml_backend_sched_set_tensor_backend(sched, fill, moe_cache->backend(il));
+
+        ggml_tensor * slots = ggml_get_rows(ctx0, fill, ids); // [1, n_expert_used*n_tokens]
+        if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+            return nullptr;
+        }
+        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        cb(fill, "ffn_moe_fill", il);
+        cb(slots, "ffn_moe_slots", il);
+
+        // add the fill now: it must precede the lookup in the graph
+        ggml_build_forward_expand(gf, fill);
+        ggml_build_forward_expand(gf, slots);
+
+        return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
+    }
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
@@ -3183,6 +3216,16 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
             ggml_build_forward_expand(gf, cur);
             return cur;
+        }
+
+        // the streaming path was not taken (handle < 0 or not a plain causal
+        // FA); the standard attention below reads the host KV - log it once
+        static bool kvex_fallthrough_logged = false;
+        if (!kvex_fallthrough_logged) {
+            kvex_fallthrough_logged = true;
+            fprintf(stderr, "[KVEX] kv_host_attn enabled but the streaming path is not active "
+                    "(handle=%d, plain_fa=%d): falling back to standard attention over the host KV\n",
+                    (int) handle, (int) kvex_plain_fa);
         }
     }
 #endif

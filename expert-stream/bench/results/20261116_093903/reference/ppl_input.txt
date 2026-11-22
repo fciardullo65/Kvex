@@ -1,0 +1,57 @@
+The design of a memory hierarchy for large language model inference has to start from the traffic, not from the storage. A mixture-of-experts model with hundreds of experts per layer reads only a small subset of the expert weights for every token, and the subset changes from token to token. That makes the expert weights a working set with temporal locality but no spatial locality: consecutive tokens usually activate overlapping, but not identical, groups of experts. A tiered cache can exploit exactly this pattern. The fastest tier keeps the experts that the router selected for the most recent tokens. A slower tier, backed by pinned host memory, keeps a larger population of experts that the access history suggests are likely to return. The slowest tier is the model file itself, memory mapped so that the operating system pages in the rows that are actually touched. The scheduler of the whole system is the token pipeline itself: while the GPU computes one token, the access pattern of the next token is already known or can be predicted, and that window is the only window in which a disk read can be hidden. Every byte that has to be fetched during the compute of the token that needs it becomes latency; every byte that is fetched during the compute of the previous token is free.
+// Minimal ring buffer of uint32_t with capacity a power of two.
+struct RingU32 {
+    std::vector<uint32_t> data;
+    size_t head = 0;
+    size_t count = 0;
+    size_t cap_mask = 0;
+
+    explicit RingU32(size_t capacity) : data(capacity) {
+        cap_mask = capacity - 1;
+    }
+
+    bool full() const { return count == data.size(); }
+    bool empty() const { return count == 0; }
+
+    void push(uint32_t v) {
+        GGML_ASSERT(!full());
+        size_t i = (head + count) & cap_mask;
+        data[i] = v;
+        count++;
+    }
+
+    uint32_t pop() {
+        GGML_ASSERT(!empty());
+        uint32_t v = data[head];
+        head = (head + 1) & cap_mask;
+        count--;
+        return v;
+    }
+
+    // peek at the element that would be popped next
+    uint32_t front() const {
+        GGML_ASSERT(!empty());
+        return data[head];
+    }
+};
+
+// Merge two sorted integer vectors, dropping duplicates, into out.
+void merge_sorted_unique(const std::vector<int64_t> & a, const std::vector<int64_t> & b, std::vector<int64_t> & out) {
+    out.clear();
+    size_t i = 0, j = 0;
+    while (i < a.size() || j < b.size()) {
+        int64_t v;
+        if (j >= b.size() || (i < a.size() && a[i] < b[j])) {
+            v = a[i++];
+        } else if (i >= a.size() || b[j] < a[i]) {
+            v = b[j++];
+        } else {
+            v = a[i];
+            i++; j++;
+        }
+        if (out.empty() || out.back() != v) {
+            out.push_back(v);
+        }
+    }
+}
+La costruzione di un sistema di inferenza per modelli molto grandi della memoria disponibile si fonda su un principio semplice: nessun byte deve mai essere letto nel momento in cui serve, ma sempre nel momento in cui la GPU è occupata a calcolare qualcos'altro. Ogni livello della gerarchia di memoria ha un ruolo diverso. La memoria video tiene i pesi caldi, cioè quelli che il router seleziona di continuo e che i layer di attenzione usano a ogni token. La memoria del sistema, con pagine riservate che il sistema operativo non può scacciare, tiene una popolazione più ampia di pesi che la storia degli accessi indica come probabili candidati per i prossimi token. Il disco, infine, è la memoria di ultima istanza: un file mappato, dove ogni riga letta entra nella cache di pagina e resta disponibile finché lo spazio non impone di farla uscire. La difficoltà non è nella fisica, che è tutta misurabile in megabyte al secondo e in microsecondi, ma nella previsione: il token successivo attiva un insieme di esperti che oggi non si può conoscere con certezza, e l'intero progetto consiste nel rendersi utili anche quando la previsione sbagliata.

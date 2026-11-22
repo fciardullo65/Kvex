@@ -1,0 +1,36 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b12059-7f4bd1686
+model      : D:\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
+ftype      : IQ4_XS - 4.25 bpw
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> The design of a memory hierarchy for large language model inference has to start from the traffic, not from the storage. A mixture-of-experts model with hundreds of experts per layer reads only a small subset of the expert weights for every token, and the subset changes from token to token. That makes the expert weights a working set with temporal locality but no spatial locality: consecutive tokens usually activate overlapping, but not identical, groups of experts. A tiered cache can exploit ex ... (truncated)
+
+[Start thinking]
+
+We need respond to user. User provided a paragraph, no explicit question. Need infer likely wants? Maybe they expect commentary, continuation, critique? We need answer helpful. Need analyze in English (same language). Need produce final. Need maybe summarize/expand? The text is a design principle. Could be asking implicitly? There is no question. We should respond by acknowledging and perhaps elaborating, maybe propose architecture, tradeoffs, algorithms. Need be careful. Maybe they want us to rewrite? The prompt is just statement. In such cases, respond with useful analysis: agree, formalize, outline design. Could ask clarifying? But
+
+[ Prompt: 19.7 t/s | Generation: 16.3 t/s ]
+
+
+Exiting...

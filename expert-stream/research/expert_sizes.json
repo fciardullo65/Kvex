@@ -1,0 +1,1730 @@
+{
+ "0": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "1": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "2": {
+  "total_bytes": 1782579200,
+  "per_expert_bytes": 3481600,
+  "per_proj": {
+   "down": {
+    "type": "Q8_0",
+    "bytes": 891289600,
+    "per_expert": 1740800,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ4_XS",
+    "bytes": 445644800,
+    "per_expert": 870400,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ4_XS",
+    "bytes": 445644800,
+    "per_expert": 870400,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "3": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "4": {
+  "total_bytes": 1612185600,
+  "per_expert_bytes": 3148800,
+  "per_proj": {
+   "down": {
+    "type": "Q8_0",
+    "bytes": 891289600,
+    "per_expert": 1740800,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "5": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "6": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "7": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "8": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "9": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "10": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "11": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "12": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "13": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "14": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "15": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "16": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "17": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "18": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "19": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "20": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "21": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "22": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "23": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "24": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "25": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "26": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "27": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "28": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "29": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "30": {
+  "total_bytes": 1612185600,
+  "per_expert_bytes": 3148800,
+  "per_proj": {
+   "down": {
+    "type": "Q8_0",
+    "bytes": 891289600,
+    "per_expert": 1740800,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "31": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "32": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "33": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "34": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "35": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "36": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "37": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "38": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "39": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "40": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "41": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "42": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "43": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "44": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "45": {
+  "total_bytes": 1192755200,
+  "per_expert_bytes": 2329600,
+  "per_proj": {
+   "down": {
+    "type": "IQ4_NL",
+    "bytes": 471859200,
+    "per_expert": 921600,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "46": {
+  "total_bytes": 1612185600,
+  "per_expert_bytes": 3148800,
+  "per_proj": {
+   "down": {
+    "type": "Q8_0",
+    "bytes": 891289600,
+    "per_expert": 1740800,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ },
+ "47": {
+  "total_bytes": 1612185600,
+  "per_expert_bytes": 3148800,
+  "per_proj": {
+   "down": {
+    "type": "Q8_0",
+    "bytes": 891289600,
+    "per_expert": 1740800,
+    "dims": [
+     640,
+     2560,
+     512
+    ]
+   },
+   "gate": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   },
+   "up": {
+    "type": "IQ3_S",
+    "bytes": 360448000,
+    "per_expert": 704000,
+    "dims": [
+     2560,
+     640,
+     512
+    ]
+   }
+  }
+ }
+}

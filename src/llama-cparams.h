@@ -58,6 +58,12 @@ struct llama_cparams {
     bool training;           // set by llama_opt_init()
 
     size_t moe_cache_size;
+    bool moe_fill_op;        // expert-stream S2: fill the MoE cache with an explicit op (off: the scheduler copy callback)
+    bool moe_predict;        // expert-stream step 2: capture the MoE router inputs and statistics (zero cost when off)
+    bool moe_stream;         // dual async streaming MoE engine (off: the original execution path)
+    int32_t moe_window;      // sliding window in tokens for the expert popularity ranking
+    size_t moe_ram_cap;      // RAM capacity limit in bytes for the resident expert population (0 = unset, dynamic)
+    int32_t moe_cooldown;    // transfer cooldown in tokens for the re-admission of a recently released expert (0 disables)
 
     // Kvex Module B: host-resident KV streaming attention (off by default)
     int32_t kv_host_block_size; // KV block size (tokens) streamed per H2D copy
@@ -70,6 +76,7 @@ struct llama_cparams {
     bool    kvex_fa_q8;          // in-kernel q8_0 dequant for the native FA: skips the F16 materialization buffer
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<bool> moe_predict_layer;    // [n_layer()] capture the MoE router input for the layer (requires moe_predict)
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

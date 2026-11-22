@@ -398,6 +398,12 @@ extern "C" {
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        bool moe_fill_op;     // fill the MoE cache with an explicit graph op instead of the scheduler copy callback (requires moe_cache_size > 0) [EXPERIMENTAL]
+        bool moe_predict;     // capture the MoE router inputs and statistics of the per-layer enabled layers (see llama_set_moe_predict_layer) [EXPERIMENTAL]
+        bool moe_stream;      // enable the dual async streaming MoE engine (off: the original execution path) [EXPERIMENTAL]
+        int32_t moe_window;   // sliding window in tokens for the expert popularity ranking [EXPERIMENTAL]
+        size_t moe_ram_cap;   // RAM capacity limit in bytes for the resident expert population (0 = unset, dynamic) [EXPERIMENTAL]
+        int32_t moe_cooldown; // transfer cooldown in tokens for the re-admission of a recently released expert (0 disables) [EXPERIMENTAL]
 
         // Kvex Module B: host-resident KV streaming attention. When enabled, the
         // K/V cache is kept in host memory and streamed to the GPU in blocks during

@@ -1,0 +1,8 @@
+{
+ "cov10_test_all": 0.4568355359765051,
+ "cov10_test_in_request": 0.4568355359765051,
+ "n_test_rows": 18150,
+ "author_sep5_dev_mean": 0.6286158990623276,
+ "author_holdout_mean": 0.5918249101231969,
+ "rows": 90749
+}

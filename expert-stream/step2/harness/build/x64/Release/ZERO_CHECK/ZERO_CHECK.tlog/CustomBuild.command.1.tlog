@@ -1,0 +1,10 @@
+^D:\AI\LLAMA.CPP\EXPERT-STREAM\STEP2\HARNESS\BUILD\CMAKEFILES\9BEB427F8077891357029E2438E2BC7E\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SD:/AI/llama.cpp/expert-stream/step2/harness -BD:/AI/llama.cpp/expert-stream/step2/harness/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file D:/AI/llama.cpp/expert-stream/step2/harness/build/capture_dump.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

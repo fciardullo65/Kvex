@@ -1,0 +1,10 @@
+^D:\AI\LLAMA.CPP\EXPERT-STREAM\STEP1\BUILD\CMAKEFILES\35FDC30B29DBB15ECAFC3BF76FE7AF8D\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SD:/AI/llama.cpp/expert-stream/step1 -BD:/AI/llama.cpp/expert-stream/step1/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file D:/AI/llama.cpp/expert-stream/step1/build/head184_replay.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

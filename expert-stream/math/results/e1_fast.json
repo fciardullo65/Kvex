@@ -1,0 +1,115 @@
+{
+ "X2_three_way_T0": {
+  "rho_0": {
+   "dp_canonical": 9.0,
+   "brute_unrestricted": 9.0,
+   "cpsat_canonical": 9.0,
+   "cpsat_unrestricted": 9.0,
+   "cpsat_status": "OPTIMAL",
+   "all_equal": true
+  },
+  "rho_1": {
+   "dp_canonical": 15.0,
+   "brute_unrestricted": 15.0,
+   "cpsat_canonical": 15.0,
+   "cpsat_unrestricted": 15.0,
+   "cpsat_status": "OPTIMAL",
+   "all_equal": true
+  }
+ },
+ "X3_belady_min": {
+  "T0": {
+   "dp_rho0": 9.0,
+   "cpsat_rho0": 9.0,
+   "belady_min": 9,
+   "agree": true
+  }
+ },
+ "X4_t3_counterexample": {
+  "rho_0": {
+   "opt_cost": 103.0,
+   "opt_misses": 4,
+   "opt_P": 103.0,
+   "opt_Q": 102.0,
+   "cpsat_cost": 103.0,
+   "cpsat_status": "OPTIMAL",
+   "cpsat_agree": true,
+   "hand_formula_opt_102_1rho_1": 103.0,
+   "min_cost_sim": 202.0,
+   "min_cost_formula_202_1rho": 202.0,
+   "gap_min_minus_opt": 99.0,
+   "strictly_worse": true
+  },
+  "rho_1": {
+   "opt_cost": 205.0,
+   "opt_misses": 4,
+   "opt_P": 205.0,
+   "opt_Q": 102.0,
+   "cpsat_cost": 205.0,
+   "cpsat_status": "OPTIMAL",
+   "cpsat_agree": true,
+   "hand_formula_opt_102_1rho_1": 205.0,
+   "min_cost_sim": 404.0,
+   "min_cost_formula_202_1rho": 404.0,
+   "gap_min_minus_opt": 199.0,
+   "strictly_worse": true
+  },
+  "rho_75": {
+   "opt_cost": 7753.0,
+   "opt_misses": 4,
+   "opt_P": 7753.0,
+   "opt_Q": 102.0,
+   "cpsat_cost": 7753.0,
+   "cpsat_status": "OPTIMAL",
+   "cpsat_agree": true,
+   "hand_formula_opt_102_1rho_1": 7753.0,
+   "min_cost_sim": 15352.0,
+   "min_cost_formula_202_1rho": 15352.0,
+   "gap_min_minus_opt": 7599.0,
+   "strictly_worse": true
+  },
+  "rho_1000": {
+   "opt_cost": 102103.0,
+   "opt_misses": 4,
+   "opt_P": 102103.0,
+   "opt_Q": 102.0,
+   "cpsat_cost": 102103.0,
+   "cpsat_status": "OPTIMAL",
+   "cpsat_agree": true,
+   "hand_formula_opt_102_1rho_1": 102103.0,
+   "min_cost_sim": 202202.0,
+   "min_cost_formula_202_1rho": 202202.0,
+   "gap_min_minus_opt": 100099.0,
+   "strictly_worse": true
+  },
+  "rho_2500": {
+   "opt_cost": 255103.0,
+   "opt_misses": 4,
+   "opt_P": 255103.0,
+   "opt_Q": 102.0,
+   "cpsat_cost": 255103.0,
+   "cpsat_status": "OPTIMAL",
+   "cpsat_agree": true,
+   "hand_formula_opt_102_1rho_1": 255103.0,
+   "min_cost_sim": 505202.0,
+   "min_cost_formula_202_1rho": 505202.0,
+   "gap_min_minus_opt": 250099.0,
+   "strictly_worse": true
+  }
+ },
+ "X5_overlap": {
+  "AB": {
+   "canonical": 0.12000000000000001,
+   "prefetch": 0.11000000000000001,
+   "gain": 0.009999999999999995,
+   "strict": true
+  },
+  "ABA": {
+   "canonical": 0.18000000000000002,
+   "prefetch": 0.16000000000000003,
+   "gain": 0.01999999999999999,
+   "strict": true
+  }
+ },
+ "runtime_s": 0.4
+}

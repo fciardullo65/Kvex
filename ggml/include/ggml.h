@@ -576,6 +576,7 @@ extern "C" {
         GGML_OP_FLASH_ATTN_BACK,
         GGML_OP_KV_HOST_ATTN,
         GGML_OP_KV_HOST_ATTN_FILL,
+        GGML_OP_MOE_FILL,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
         GGML_OP_WIN_PART,
@@ -2564,6 +2565,25 @@ extern "C" {
     typedef void (*ggml_kv_host_attn_handler_t)(struct ggml_tensor * dst, void * comp_stream);
     GGML_API void ggml_kv_host_attn_set_handler(ggml_kv_host_attn_handler_t handler);
     GGML_API ggml_kv_host_attn_handler_t ggml_kv_host_attn_get_handler(void);
+
+    // Expert-stream S2: explicit MoE expert fill op, replaces the scheduler
+    // split-boundary copy callback. the op runs after the router (src[0] = the
+    // selected experts); its dst is the slot map the slot lookup reads, so the
+    // lookup and the expert matmul depend on it explicitly (no split invariant).
+    // the backend hook forwards the op to a handler registered by the MoE cache,
+    // which uploads the selected experts and publishes the slot map.
+    // handle: per-cache handle from the application registry; il: the layer;
+    // n_expert: the routed expert count (the dst is I32 [1, n_expert])
+    GGML_API struct ggml_tensor * ggml_moe_fill(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sel,
+            int32_t               handle,
+            int32_t               il,
+            int32_t               n_expert);
+
+    typedef void (*ggml_moe_fill_handler_t)(struct ggml_tensor * dst, void * comp_stream);
+    GGML_API void ggml_moe_fill_set_handler(ggml_moe_fill_handler_t handler);
+    GGML_API ggml_moe_fill_handler_t ggml_moe_fill_get_handler(void);
 
     // Kvex: in-kernel q8_0 dequant for the native FA (off by default)
     GGML_API void ggml_kvex_fa_q8_set(bool enabled);

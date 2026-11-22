@@ -32,11 +32,19 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // expert-stream S2: the explicit fill op. handle and n_expert identify the cache and the layer
+    // in the op params; fill is the compute handler: it uploads the experts selected by sel and
+    // publishes the slot map of layer il to op_dst on the compute stream
+    int32_t handle() const;
+    int32_t n_expert(int32_t il) const;
+    void fill(ggml_tensor * op_dst, const ggml_tensor * sel, int32_t il);
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
+    int32_t fill_handle = -1;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;

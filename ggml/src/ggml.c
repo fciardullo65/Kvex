@@ -1087,6 +1087,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FLASH_ATTN_BACK",
     "KV_HOST_ATTN",
     "KV_HOST_ATTN_FILL",
+    "MOE_FILL",
     "SSM_CONV",
     "SSM_SCAN",
     "WIN_PART",
@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1205,6 +1206,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "flash_attn_back(x)",
     "kv_host_attn(q)",
     "kv_host_attn_fill(q, k, v)",
+    "moe_fill(sel)",
     "ssm_conv(x)",
     "ssm_scan(x)",
     "win_part(x)",
@@ -1238,7 +1240,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5721,6 +5723,41 @@ struct ggml_tensor * ggml_kv_host_attn_fill(
     result->src[0] = q;
     result->src[1] = k;
     result->src[2] = v;
+
+    return result;
+}
+
+// ggml_moe_fill
+
+// the compute handler, registered by the application (the MoE cache).
+// the CUDA backend hook forwards the op tensor and the compute stream to it.
+static ggml_moe_fill_handler_t g_ggml_moe_fill_handler = NULL;
+
+void ggml_moe_fill_set_handler(ggml_moe_fill_handler_t handler) {
+    g_ggml_moe_fill_handler = handler;
+}
+
+ggml_moe_fill_handler_t ggml_moe_fill_get_handler(void) {
+    return g_ggml_moe_fill_handler;
+}
+
+struct ggml_tensor * ggml_moe_fill(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sel,
+        int32_t               handle,
+        int32_t               il,
+        int32_t               n_expert) {
+    GGML_ASSERT(sel);
+    GGML_ASSERT(n_expert > 0);
+
+    // the dst is the slot map the slot lookup reads: I32 [1, n_expert]
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_expert);
+
+    ggml_set_op_params_i32(result, 0, handle);
+    ggml_set_op_params_i32(result, 1, il);
+
+    result->op     = GGML_OP_MOE_FILL;
+    result->src[0] = sel;
 
     return result;
 }

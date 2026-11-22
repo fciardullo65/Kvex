@@ -24,6 +24,7 @@
 param(
     [string]$Wave = 'all',
     [string]$ForceRow = '',
+    [string]$ExtraArgs = '',
     [int]$LoadTimeoutMin = 45,
     [int]$CanarySizeMB = 1024,
     [double]$CanaryMaxMBps = 1000.0,
@@ -414,6 +415,7 @@ $os0 = Get-CimInstance Win32_OperatingSystem
     start = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     wave = $Wave
     force_row = $ForceRow
+    extra_args = $ExtraArgs
     load_timeout_min = $LoadTimeoutMin
     canary_size_mb = $CanarySizeMB
     canary_max_mbps = $CanaryMaxMBps
@@ -457,6 +459,7 @@ foreach ($r in $rows) {
         '--port', "$PORT", '--host', '127.0.0.1', '--alias', $MODELNAME)
     if ($r.kv_variant -eq 'H')  { $srvArgs += '--kv-host-attn' }
     if ($r.kv_variant -eq 'HO') { $srvArgs += '--kv-host-attn', '--kvex-comp-kv', '--kvex-mat-streams', '1' }
+    if ($ExtraArgs -ne '') { $srvArgs += @($ExtraArgs -split ' ') }
     $srvArgsStr = $srvArgs -join ' '
     Write-Host "  args: $srvArgsStr"
 

@@ -1,0 +1,258 @@
+{
+ "TA": {
+  "rows": [
+   {
+    "rho": 0.0,
+    "cost": 246.0,
+    "P": 246.0,
+    "Q": 450.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 1.0,
+    "cost": 286.0,
+    "P": 252.0,
+    "Q": 34.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 75.0,
+    "cost": 2002.0,
+    "P": 277.0,
+    "Q": 23.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 317.0,
+    "cost": 7568.0,
+    "P": 277.0,
+    "Q": 23.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 1000.0,
+    "cost": 23277.0,
+    "P": 277.0,
+    "Q": 23.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 2500.0,
+    "cost": 57777.0,
+    "P": 277.0,
+    "Q": 23.0,
+    "status": "OPTIMAL"
+   }
+  ],
+  "pq_lines": [
+   {
+    "first_rho_at_or_below": 0.0,
+    "P": 246.0,
+    "Q": 450.0
+   },
+   {
+    "first_rho_at_or_below": 1.0,
+    "P": 252.0,
+    "Q": 34.0
+   },
+   {
+    "first_rho_at_or_below": 75.0,
+    "P": 277.0,
+    "Q": 23.0
+   }
+  ],
+  "crossovers": [
+   {
+    "rho_star": 0.014423076923076924,
+    "line_below": [
+     246.0,
+     450.0
+    ],
+    "line_above": [
+     252.0,
+     34.0
+    ],
+    "between_rho": [
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "rho_star": 2.272727272727273,
+    "line_below": [
+     252.0,
+     34.0
+    ],
+    "line_above": [
+     277.0,
+     23.0
+    ],
+    "between_rho": [
+     1.0,
+     75.0
+    ]
+   }
+  ],
+  "V_flips": [
+   {
+    "rho_from": 0.0,
+    "rho_to": 1.0,
+    "accesses_with_V_change": 604
+   },
+   {
+    "rho_from": 1.0,
+    "rho_to": 75.0,
+    "accesses_with_V_change": 549
+   },
+   {
+    "rho_from": 75.0,
+    "rho_to": 317.0,
+    "accesses_with_V_change": 34
+   },
+   {
+    "rho_from": 317.0,
+    "rho_to": 1000.0,
+    "accesses_with_V_change": 47
+   },
+   {
+    "rho_from": 1000.0,
+    "rho_to": 2500.0,
+    "accesses_with_V_change": 39
+   }
+  ]
+ },
+ "TB": {
+  "rows": [
+   {
+    "rho": 0.0,
+    "cost": 176.0,
+    "P": 176.0,
+    "Q": 399.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 1.0,
+    "cost": 203.0,
+    "P": 176.0,
+    "Q": 27.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 75.0,
+    "cost": 2054.0,
+    "P": 179.0,
+    "Q": 25.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 317.0,
+    "cost": 8104.0,
+    "P": 179.0,
+    "Q": 25.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 1000.0,
+    "cost": 25179.0,
+    "P": 179.0,
+    "Q": 25.0,
+    "status": "OPTIMAL"
+   },
+   {
+    "rho": 2500.0,
+    "cost": 62679.0,
+    "P": 179.0,
+    "Q": 25.0,
+    "status": "OPTIMAL"
+   }
+  ],
+  "pq_lines": [
+   {
+    "first_rho_at_or_below": 0.0,
+    "P": 176.0,
+    "Q": 399.0
+   },
+   {
+    "first_rho_at_or_below": 1.0,
+    "P": 176.0,
+    "Q": 27.0
+   },
+   {
+    "first_rho_at_or_below": 75.0,
+    "P": 179.0,
+    "Q": 25.0
+   }
+  ],
+  "crossovers": [
+   {
+    "rho_star": 0.0,
+    "line_below": [
+     176.0,
+     399.0
+    ],
+    "line_above": [
+     176.0,
+     27.0
+    ],
+    "between_rho": [
+     0.0,
+     1.0
+    ]
+   },
+   {
+    "rho_star": 1.5,
+    "line_below": [
+     176.0,
+     27.0
+    ],
+    "line_above": [
+     179.0,
+     25.0
+    ],
+    "between_rho": [
+     1.0,
+     75.0
+    ]
+   }
+  ],
+  "V_flips": [
+   {
+    "rho_from": 0.0,
+    "rho_to": 1.0,
+    "accesses_with_V_change": 561
+   },
+   {
+    "rho_from": 1.0,
+    "rho_to": 75.0,
+    "accesses_with_V_change": 331
+   },
+   {
+    "rho_from": 75.0,
+    "rho_to": 317.0,
+    "accesses_with_V_change": 297
+   },
+   {
+    "rho_from": 317.0,
+    "rho_to": 1000.0,
+    "accesses_with_V_change": 70
+   },
+   {
+    "rho_from": 1000.0,
+    "rho_to": 2500.0,
+    "accesses_with_V_change": 56
+   }
+  ]
+ },
+ "X3_belady_min_rho0": {
+  "TA": {
+   "belady_min_misses": 246,
+   "optimal_cost_rho0": 246.0,
+   "agree": true
+  },
+  "TB": {
+   "belady_min_misses": 176,
+   "optimal_cost_rho0": 176.0,
+   "agree": true
+  }
+ }
+}

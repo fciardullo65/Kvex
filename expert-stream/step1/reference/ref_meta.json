@@ -1,0 +1,27 @@
+{
+ "rows": 1000,
+ "n_rows": 256,
+ "gamma": 4,
+ "L": 48,
+ "E": 512,
+ "n_keys": 24576,
+ "cfg": {
+  "d": 512,
+  "n_layers": 3,
+  "n_heads": 8,
+  "M": 1,
+  "gamma": 4,
+  "use_id": true,
+  "d_ff": 2048,
+  "taps": [
+   0,
+   1,
+   2,
+   3,
+   4
+  ],
+  "route_groups": 0,
+  "use_stats": true,
+  "use_ctx_ids": true
+ }
+}

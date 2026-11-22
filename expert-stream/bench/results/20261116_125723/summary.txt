@@ -1,0 +1,77 @@
+=== baseline run 20261116_125723 === 
+start: 12:57:23 
+index, name, memory.total [MiB], memory.used [MiB], memory.free [MiB]
+0, NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 984 MiB, 15126 MiB
+1, NVIDIA GeForce RTX 3060, 12288 MiB, 9 MiB, 12102 MiB
+ 
+pid, process_name, used_gpu_memory [MiB]
+8712, C:\Windows\explorer.exe, [N/A]
+10544, C:\Program Files\WindowsApps\Microsoft.MicrosoftStickyNotes_6.1.4.0_x64__8wekyb3d8bbwe\Microsoft.Notes.exe, [N/A]
+8208, C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe, [N/A]
+9528, C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe, [N/A]
+1768, C:\Program Files\OpenVPN Connect\OpenVPNConnect.exe, [N/A]
+9420, C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.2644.101.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe, [N/A]
+14084, C:\Users\Utente\AppData\Local\Programs\bluestacks-services\BlueStacksServices.exe, [N/A]
+14304, C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe, [N/A]
+15004, C:\Program Files (x86)\Microsoft\EdgeWebView\Application\157.0.4341.46\msedgewebview2.exe, [N/A]
+21248, C:\Users\Utente\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe, [N/A]
+15468, C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2607.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe, [N/A]
+18524, C:\Program Files\Mozilla Firefox\firefox.exe, [N/A]
+5204, C:\Program Files\Mozilla Firefox\firefox.exe, [N/A]
+17260, C:\Program Files\GridCraft\gridcraft.exe, [N/A]
+3648, C:\Program Files\WindowsApps\Microsoft.ZuneVideo_10.26091.10011.0_x64__8wekyb3d8bbwe\Video.UI.exe, [N/A]
+19988, C:\Windows\ImmersiveControlPanel\SystemSettings.exe, [N/A]
+17260, C:\Program Files\GridCraft\gridcraft.exe, [N/A]
+ 
+config: -ngl 99 -ncmoe 48 --moe-cache-mib 20480 -lzm on -st -lv 4 -b 512 -ub 512 --temp 0 --repeat-penalty 1.0 -s 42 -c 8192 
+--- cold evict --- 
+evicted: 70.00 GB in 154.3 s (454 MB/s)
+ 
+--- COLD p1_tech (n=256) --- 
+3.51.959.400 I llama_moe_cache: ubatch <= 8: hits = 113806, misses = 11256, hit rate = 91.00%, uploaded = 26084.33 MiB
+3.51.959.405 I llama_moe_cache: large batches: 2538 experts copied from the cache, 1934.38 MiB
+[ Prompt: 2.0 t/s | Generation: 5.5 t/s ]
+--- COLD p2_code (n=256) --- 
+2.01.763.065 I llama_moe_cache: ubatch <= 8: hits = 113582, misses = 11369, hit rate = 90.90%, uploaded = 26553.86 MiB
+2.01.763.071 I llama_moe_cache: ubatch  > 8: hits = 2427, misses = 4938, hit rate = 32.95%, uploaded = 11288.13 MiB
+2.01.763.072 I llama_moe_cache: large batches: 8631 experts copied from the cache, 6571.51 MiB
+[ Prompt: 6.3 t/s | Generation: 8.3 t/s ]
+--- COLD p3_ita (n=256) --- 
+1.00.221.955 I llama_moe_cache: ubatch <= 8: hits = 109179, misses = 15865, hit rate = 87.31%, uploaded = 36672.07 MiB
+1.00.221.964 I llama_moe_cache: large batches: 2592 experts copied from the cache, 1972.49 MiB
+[ Prompt: 13.9 t/s | Generation: 7.8 t/s ]
+--- WARM p1_tech (n=256) --- 
+0.45.206.790 I llama_moe_cache: ubatch <= 8: hits = 113806, misses = 11256, hit rate = 91.00%, uploaded = 26084.33 MiB
+0.45.206.795 I llama_moe_cache: large batches: 2538 experts copied from the cache, 1934.38 MiB
+[ Prompt: 15.6 t/s | Generation: 12.6 t/s ]
+--- WARM p2_code (n=256) --- 
+1.36.795.824 I llama_moe_cache: ubatch <= 8: hits = 113582, misses = 11369, hit rate = 90.90%, uploaded = 26553.86 MiB
+1.36.795.830 I llama_moe_cache: ubatch  > 8: hits = 2427, misses = 4938, hit rate = 32.95%, uploaded = 11288.13 MiB
+1.36.795.833 I llama_moe_cache: large batches: 8631 experts copied from the cache, 6571.51 MiB
+[ Prompt: 7.8 t/s | Generation: 10.8 t/s ]
+--- WARM p3_ita (n=256) --- 
+1.00.099.250 I llama_moe_cache: ubatch <= 8: hits = 109179, misses = 15865, hit rate = 87.31%, uploaded = 36672.07 MiB
+1.00.099.255 I llama_moe_cache: large batches: 2592 experts copied from the cache, 1972.49 MiB
+[ Prompt: 14.0 t/s | Generation: 7.9 t/s ]
+--- REGIME p1_tech (n=2048) --- 
+3.00.787.395 I llama_moe_cache: ubatch <= 8: hits = 926596, misses = 58626, hit rate = 94.05%, uploaded = 137048.49 MiB
+3.00.787.400 I llama_moe_cache: large batches: 2538 experts copied from the cache, 1934.38 MiB
+[ Prompt: 16.1 t/s | Generation: 13.1 t/s ]
+--- reference p1_tech --- 
+0.30.136.809 I llama_moe_cache: ubatch <= 8: hits = 55476, misses = 8146, hit rate = 87.20%, uploaded = 18862.04 MiB
+0.30.136.814 I llama_moe_cache: large batches: 2538 experts copied from the cache, 1934.38 MiB
+--- reference p2_code --- 
+1.14.029.463 I llama_moe_cache: ubatch <= 8: hits = 55716, misses = 7795, hit rate = 87.73%, uploaded = 18144.19 MiB
+1.14.029.468 I llama_moe_cache: ubatch  > 8: hits = 2427, misses = 4938, hit rate = 32.95%, uploaded = 11288.13 MiB
+1.14.029.469 I llama_moe_cache: large batches: 8631 experts copied from the cache, 6571.51 MiB
+--- reference p3_ita --- 
+0.44.171.483 I llama_moe_cache: ubatch <= 8: hits = 52356, misses = 11248, hit rate = 82.32%, uploaded = 26012.62 MiB
+0.44.171.488 I llama_moe_cache: large batches: 2592 experts copied from the cache, 1972.49 MiB
+--- perplexity --- 
+0.00.797.098 I llama_model_loader: Dumping metadata keys/values. Note: KV overrides do not apply in this output.
+ 
+index, name, memory.total [MiB], memory.used [MiB], memory.free [MiB]
+0, NVIDIA GeForce RTX 4060 Ti, 16380 MiB, 396 MiB, 15714 MiB
+1, NVIDIA GeForce RTX 3060, 12288 MiB, 9 MiB, 12102 MiB
+ 
+done: 20261116_125723 

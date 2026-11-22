@@ -1785,6 +1785,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
 
     cparams.moe_cache_size = params.moe_cache_size;
+    cparams.moe_fill_op    = params.moe_fill_op;
+    cparams.moe_predict    = params.moe_predict;
+    cparams.moe_stream     = params.moe_stream;
+    cparams.moe_window     = params.moe_window;
+    cparams.moe_ram_cap    = params.moe_ram_cap;
+    cparams.moe_cooldown   = params.moe_cooldown;
 
     cparams.kv_host_block_size = params.kv_host_block_size;
     cparams.kv_host_attn       = params.kv_host_attn;

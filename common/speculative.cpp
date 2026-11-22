@@ -2675,6 +2675,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_fill_op    = false;
+    result.moe_predict    = false;
+    result.moe_stream     = false;
+    result.moe_window     = 256;
+    result.moe_ram_cap    = 0;
+    result.moe_cooldown   = 16;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types

@@ -58,20 +58,19 @@ static void assert_ranking_exact(const llama_uerm & u) {
     }
 }
 
-static llama_uerm make_uerm(int n_layer, int n_expert, int k, int n_dev, int W, int Tc,
-                            int64_t expert_bytes, int64_t vram_budget, int64_t ram_budget) {
-    llama_uerm u(n_layer, n_expert, k, n_dev, W, Tc);
-    for (int l = 0; l < n_layer; ++l) {
-        u.set_layer_device(l, l % n_dev);
+// the object is not copyable (the critical-section mutex): the budgets are
+// set in place after the constructor at the call site
+static void make_uerm(llama_uerm & u, int64_t expert_bytes, int64_t vram_budget, int64_t ram_budget) {
+    for (int l = 0; l < u.n_layer(); ++l) {
+        u.set_layer_device(l, l % u.n_device());
     }
-    for (uint32_t e = 0; e < (uint32_t) n_layer * n_expert; ++e) {
+    for (uint32_t e = 0; e < (uint32_t) u.n_layer() * u.n_expert(); ++e) {
         u.set_expert_size(e, expert_bytes);
     }
-    for (int d = 0; d < n_dev; ++d) {
+    for (int d = 0; d < u.n_device(); ++d) {
         u.set_vram_budget(d, vram_budget);
     }
     u.set_ram_budget(ram_budget);
-    return u;
 }
 
 static void cycle(llama_uerm & u, int32_t layer, uint64_t token, const std::initializer_list<int32_t> & sel) {
@@ -135,7 +134,8 @@ static int count_events(const llama_uerm & u, llama_uerm::ev type, uint32_t key)
 // 7.1: the hit counters, the oldest-cycle expiration, the cold cache, the
 // per-layer isolation
 static void t1_score_window() {
-    auto u = make_uerm(2, 8, 2, 1, 4, 0, 100, 1000000, 1000000);
+    llama_uerm u(2, 8, 2, 1, 4, 0);
+    make_uerm(u, 100, 1000000, 1000000);
     const int L = 0;
     // cold: no expiration below W cycles, the denominator stays W
     for (int t = 0; t < 3; ++t) {
@@ -165,7 +165,8 @@ static void t1_score_window() {
 
 // D3: the exact ordering after every event of a scripted sequence
 static void t2_exact_ordering() {
-    auto u = make_uerm(3, 16, 3, 2, 32, 0, 100, 1000000, 1000000);
+    llama_uerm u(3, 16, 3, 2, 32, 0);
+    make_uerm(u, 100, 1000000, 1000000);
     uint64_t seed = 1234;
     for (uint64_t t = 0; t < 500; ++t) {
         seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -183,7 +184,8 @@ static void t2_exact_ordering() {
 // the equal scores order by the (layer, expert) index; a new expert sits at
 // the low end (7.8)
 static void t3_tie_break() {
-    auto u = make_uerm(2, 8, 1, 1, 16, 0, 100, 1000000, 1000000);
+    llama_uerm u(2, 8, 1, 1, 16, 0);
+    make_uerm(u, 100, 1000000, 1000000);
     auto r0 = u.ranking();
     for (size_t i = 0; i + 1 < r0.size(); ++i) {
         CHECK(r0[i] < r0[i + 1]);
@@ -200,7 +202,8 @@ static void t3_tie_break() {
 // 7.3/8.2/8.3: the per-GPU greedy fill, the stop-at-first-that-does-not-fit,
 // the adjacency, the per-device independence
 static void t4_windows() {
-    auto u = make_uerm(2, 6, 2, 2, 16, 0, 100, 0, 1000000);
+    llama_uerm u(2, 6, 2, 2, 16, 0);
+    make_uerm(u, 100, 0, 1000000);
     u.set_layer_device(0, 0);
     u.set_layer_device(1, 1);
     u.set_vram_budget(0, 550);
@@ -242,7 +245,8 @@ static void t4_windows() {
 // zero-transfer steady state, no victim selection, no VRAM membership by
 // prediction
 static void t5_promo_demo() {
-    auto u = make_uerm(1, 6, 2, 1, 8, 0, 100, 200, 1000000);
+    llama_uerm u(1, 6, 2, 1, 8, 0);
+    make_uerm(u, 100, 200, 1000000);
     // t0: E0, E1 enter the window (the budget holds the top 2)
     cycle(u, 0, 0, {0, 1});
     assert_ranking_exact(u);
@@ -322,7 +326,8 @@ static void t5_promo_demo() {
 // 7.6: the mandatory precedence, the minimum-score rule for the predicted
 // admission, the protected skip, the event-driven wait
 static void t6_admission() {
-    auto u = make_uerm(1, 6, 2, 1, 8, 0, 100, 0, 300); // the RAM budget holds 3
+    llama_uerm u(1, 6, 2, 1, 8, 0);
+    make_uerm(u, 100, 0, 300); // the RAM budget holds 3
     cycle(u, 0, 0, {0, 1});
     cycle(u, 0, 1, {0, 2});
     cycle(u, 0, 2, {0, 1});
@@ -382,7 +387,8 @@ static void t6_admission() {
 // 7.7: the cooldown gates the predicted re-admission and the score-driven
 // re-promotion, never the router-selected P0 load; the coalescing
 static void t7_cooldown() {
-    auto u = make_uerm(1, 2, 1, 1, 8, 4, 100, 100, 1000000);
+    llama_uerm u(1, 2, 1, 1, 8, 4);
+    make_uerm(u, 100, 100, 1000000);
     // the window holds the top 1
     cycle(u, 0, 0, {0});
     assert_ranking_exact(u);
@@ -450,7 +456,8 @@ static void t7_cooldown() {
 // chosen), the zero-expert budget
 static void t8_edge() {
     // the all-protected demotion: the promotion defers until the release
-    auto u = make_uerm(1, 2, 1, 1, 8, 0, 100, 100, 1000000);
+    llama_uerm u(1, 2, 1, 1, 8, 0);
+    make_uerm(u, 100, 100, 1000000);
     cycle(u, 0, 0, {0});
     worker_step(u);
     cycle(u, 0, 1, {0});
@@ -482,7 +489,8 @@ static void t8_edge() {
     complete_transfers(u);
     CHECK(u.residency(1) == llama_uerm::phys::VRAM);
     // the zero-expert budget: the window is empty, FLOW 1 is idle
-    auto v = make_uerm(1, 2, 1, 1, 8, 0, 100, 0, 1000000);
+    llama_uerm v(1, 2, 1, 1, 8, 0);
+    make_uerm(v, 100, 0, 1000000);
     cycle(v, 0, 0, {0});
     CHECK_EQ((int) v.window(0).size(), 0);
     worker_step(v);
@@ -497,7 +505,8 @@ static void t8_edge() {
 // 7.9: two runs on the same input sequence produce identical state traces
 static void t9_determinism() {
     auto run = [](std::vector<uint64_t> & trace) {
-        auto u = make_uerm(4, 32, 4, 2, 64, 8, 100, 2500, 5000);
+        llama_uerm u(4, 32, 4, 2, 64, 8);
+        make_uerm(u, 100, 2500, 5000);
         uint64_t seed = 42;
         for (uint64_t t = 0; t < 3000; ++t) {
             seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;

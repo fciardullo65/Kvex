@@ -34,6 +34,10 @@ set(LLAMA_CORE_SOURCES
     llama-memory-hybrid-idx.cpp
     llama-memory-recurrent.cpp
     llama-mmap.cpp
+    llama-moe-flow1.cpp
+    llama-moe-flow2.cpp
+    llama-moe-index.cpp
+    llama-moe-ram.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp

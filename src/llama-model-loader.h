@@ -115,6 +115,13 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    // MoE streaming engine: tensors that FLOW 2 reads on demand. They are not
+    // allocated or loaded at create_tensor time; the weight metadata (file
+    // index, offset, dims, type) stays in weights_map for the expert location
+    // index (design section 12)
+    std::set<std::string> streamed_tensors;
+    void register_streamed_tensor(const char * name);
+
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;

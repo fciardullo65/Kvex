@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 
 llama_uerm::llama_uerm(int32_t n_layer, int32_t n_expert, int32_t n_expert_used, int32_t n_device,
@@ -52,6 +53,7 @@ void llama_uerm::set_expert_size(uint32_t key, int64_t bytes) {
 
 std::vector<llama_uerm::unit_partition> llama_uerm::observe_routing(int32_t layer, uint64_t token, int32_t seq,
                                                                     const int32_t * selected) {
+    std::lock_guard<std::mutex> lock(mu_);
     (void) seq; // the cycles of all sequences pool into the per-layer window (N6)
     assert(layer >= 0 && layer < n_layer_);
     assert(token >= token_);
@@ -109,18 +111,20 @@ std::vector<llama_uerm::unit_partition> llama_uerm::observe_routing(int32_t laye
             // the expert from the tail release while it waits (18.2, trace I)
             partition[i] = unit_partition::MISSING;
             ex_[key].refs.execution += 1;
-            request_load(key, load_class::P0);
+            request_load_locked(key, load_class::P0); // the lock is held
         }
     }
     return partition;
 }
 
 llama_uerm::phys llama_uerm::residency(uint32_t key) const {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     return ex_[key].p;
 }
 
 void llama_uerm::notify_loaded(uint32_t key) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     assert(ex_[key].p == phys::RAM_READING || ex_[key].p == phys::RAM_PARTIAL);
     assert(ex_[key].refs.reservation > 0);
@@ -145,9 +149,27 @@ void llama_uerm::notify_loaded(uint32_t key) {
     if (ex_[key].refs.execution > 0) {
         loaded_notifications_.push_back(key);
     }
+    notify_release_locked();
+}
+
+void llama_uerm::notify_ram_corrupt(uint32_t key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    assert(key < ex_.size());
+    assert(ex_[key].p == phys::RAM);
+    const bool was_member = population_.count(key) > 0;
+    population_.erase(key);
+    if (was_member) {
+        population_bytes_ -= ex_[key].bytes;
+    }
+    ex_[key].p = phys::SSD;
+    ex_[key].vram_dev = -1;
+    // the mandatory reload; the cooldown never gates it (7.7)
+    request_load_locked(key, load_class::P0);
+    notify_release_locked();
 }
 
 void llama_uerm::notify_transferred(uint32_t key, int32_t dev, bool ok) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     assert(ex_[key].p == phys::TRANSFERRING && ex_[key].vram_dev == dev);
     assert(ex_[key].refs.transfer > 0);
@@ -170,27 +192,40 @@ void llama_uerm::notify_transferred(uint32_t key, int32_t dev, bool ok) {
         ex_[key].vram_dev = -1;
         events_.push_back({token_, ev::ROLLBACK, key, dev, load_class::P0});
     }
+    if (ok) {
+        notify_release_locked(); // the RAM allocation returns to the free list
+    }
 }
 
 void llama_uerm::release_computation(uint32_t key, int32_t dev) {
+    std::lock_guard<std::mutex> lock(mu_);
     (void) dev; // the retry drain is global at the next observe_routing
     assert(key < ex_.size());
     assert(ex_[key].refs.compute > 0);
     ex_[key].refs.compute -= 1;
+    notify_release_locked();
 }
 
 void llama_uerm::acquire_computation(uint32_t key) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     ex_[key].refs.compute += 1;
 }
 
 void llama_uerm::release_execution(uint32_t key) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     assert(ex_[key].refs.execution > 0);
     ex_[key].refs.execution -= 1;
+    notify_release_locked();
 }
 
 void llama_uerm::request_load(uint32_t key, load_class cls) {
+    std::lock_guard<std::mutex> lock(mu_);
+    request_load_locked(key, cls);
+}
+
+void llama_uerm::request_load_locked(uint32_t key, load_class cls) {
     assert(key < ex_.size());
     if (cls != load_class::P0 && !cooldown_allows(key)) {
         return; // the cooldown (7.7): a mandatory request is never gated
@@ -215,12 +250,14 @@ void llama_uerm::request_load(uint32_t key, load_class cls) {
 }
 
 std::vector<llama_uerm::load_request> llama_uerm::take_load_requests() {
+    std::lock_guard<std::mutex> lock(mu_);
     std::vector<load_request> out;
     out.swap(pending_loads_);
     return out;
 }
 
 llama_uerm::grant llama_uerm::admit_ram(uint32_t key, load_class cls) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     if (population_bytes_ + ex_[key].bytes <= ram_budget_) {
         return grant::GRANTED;
@@ -238,7 +275,18 @@ llama_uerm::grant llama_uerm::admit_ram(uint32_t key, load_class cls) {
     return grant::GRANTED;
 }
 
+uint32_t llama_uerm::pressure_release() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const uint32_t victim = tail_candidate(0, false);
+    if (victim == UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    release_tail(victim);
+    return victim;
+}
+
 void llama_uerm::begin_load(uint32_t key) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     assert(ex_[key].p == phys::SSD || ex_[key].p == phys::RAM_PARTIAL);
     ex_[key].p = phys::RAM_READING;
@@ -246,14 +294,18 @@ void llama_uerm::begin_load(uint32_t key) {
 }
 
 void llama_uerm::abort_load(uint32_t key, bool partial) {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
-    assert(ex_[key].p == phys::RAM_READING);
-    assert(ex_[key].refs.reservation > 0);
-    ex_[key].refs.reservation -= 1;
+    assert(ex_[key].p == phys::RAM_READING || ex_[key].p == phys::RAM_PARTIAL);
+    if (ex_[key].p == phys::RAM_READING) {
+        assert(ex_[key].refs.reservation > 0);
+        ex_[key].refs.reservation -= 1;
+    }
     ex_[key].p = partial ? phys::RAM_PARTIAL : phys::SSD;
 }
 
 std::vector<uint32_t> llama_uerm::take_loaded_notifications() {
+    std::lock_guard<std::mutex> lock(mu_);
     std::vector<uint32_t> out;
     out.swap(loaded_notifications_);
     return out;
@@ -268,30 +320,39 @@ int32_t llama_uerm::cooldown_tokens() const { return T_c_; }
 int64_t llama_uerm::vram_budget(int32_t dev) const { return vram_budget_[dev]; }
 int64_t llama_uerm::ram_budget() const { return ram_budget_; }
 int32_t llama_uerm::layer_device(int32_t layer) const { return layer_device_[layer]; }
-uint64_t llama_uerm::token() const { return token_; }
+uint64_t llama_uerm::token() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return token_;
+}
 
 int32_t llama_uerm::hits(int32_t layer, int32_t expert) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return (int32_t) ex_[key_of(layer, expert)].hits;
 }
 
 std::vector<uint32_t> llama_uerm::ranking() const {
+    std::lock_guard<std::mutex> lock(mu_);
     return ranking_;
 }
 
 uint32_t llama_uerm::rank(uint32_t key) const {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     return rank_[key];
 }
 
 std::vector<uint32_t> llama_uerm::window(int32_t dev) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return std::vector<uint32_t>(window_[dev].begin(), window_[dev].end());
 }
 
 std::vector<uint32_t> llama_uerm::vram_resident(int32_t dev) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return std::vector<uint32_t>(vram_resident_[dev].begin(), vram_resident_[dev].end());
 }
 
 std::vector<uint32_t> llama_uerm::population() const {
+    std::lock_guard<std::mutex> lock(mu_);
     std::vector<uint32_t> out(population_.begin(), population_.end());
     std::sort(out.begin(), out.end(), [this](uint32_t a, uint32_t b) {
         return rank_[a] < rank_[b];
@@ -300,40 +361,79 @@ std::vector<uint32_t> llama_uerm::population() const {
 }
 
 llama_uerm::expert_refs llama_uerm::refs(uint32_t key) const {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     return ex_[key].refs;
 }
 
 uint64_t llama_uerm::cooldown(uint32_t key) const {
+    std::lock_guard<std::mutex> lock(mu_);
     assert(key < ex_.size());
     return ex_[key].cooldown_token;
 }
 
 std::vector<uint32_t> llama_uerm::pending_promotions(int32_t dev) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return std::vector<uint32_t>(pending_promotions_[dev].begin(), pending_promotions_[dev].end());
 }
 
 std::vector<uint32_t> llama_uerm::pending_demotions(int32_t dev) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return std::vector<uint32_t>(pending_demotions_[dev].begin(), pending_demotions_[dev].end());
 }
 
 std::vector<llama_uerm::load_request> llama_uerm::pending_loads() const {
+    std::lock_guard<std::mutex> lock(mu_);
     return pending_loads_;
 }
 
 int64_t llama_uerm::vram_used(int32_t dev) const {
+    std::lock_guard<std::mutex> lock(mu_);
     return vram_used_[dev];
 }
 
 int64_t llama_uerm::population_bytes() const {
+    std::lock_guard<std::mutex> lock(mu_);
     return population_bytes_;
 }
 
-const std::vector<llama_uerm::event> & llama_uerm::events() const {
+// a copy: the events are appended by the flow callbacks concurrently
+std::vector<llama_uerm::event> llama_uerm::events() const {
+    std::lock_guard<std::mutex> lock(mu_);
     return events_;
 }
 
+uint64_t llama_uerm::release_seq() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return release_seq_;
+}
+
+void llama_uerm::wait_release(uint64_t seq) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_release_.wait(lock, [this, seq] {
+        return release_seq_ > seq;
+    });
+}
+
+bool llama_uerm::wait_release_for(uint64_t seq, int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_release_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this, seq] {
+        return release_seq_ > seq;
+    });
+}
+
+void llama_uerm::notify_release() {
+    std::lock_guard<std::mutex> lock(mu_);
+    notify_release_locked();
+}
+
+void llama_uerm::notify_release_locked() {
+    ++release_seq_;
+    cv_release_.notify_all();
+}
+
 uint64_t llama_uerm::state_hash() const {
+    std::lock_guard<std::mutex> lock(mu_);
     uint64_t h = 1469598103934665603ULL;
     auto mix = [&h](uint64_t v) {
         for (int i = 0; i < 8; ++i) {
@@ -450,7 +550,7 @@ void llama_uerm::reconcile() {
                 // recently demoted expert (18.2); a router-selected expert is
                 // loaded by the partition path, never gated (7.7)
                 if (cooldown_allows(key)) {
-                    request_load(key, load_class::P0);
+                    request_load_locked(key, load_class::P0); // the lock is held
                 }
             }
             // RAM_READING / RAM_PARTIAL / TRANSFERRING: the completion

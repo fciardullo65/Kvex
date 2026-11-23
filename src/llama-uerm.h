@@ -1,6 +1,8 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -8,6 +10,9 @@
 // sections 4, 5, 7, 8). Pure logic: no I/O, no GPU, no expert-weight
 // allocation; the physical residency is modeled as data and the transfers
 // are applied as state transitions, not executed (implementation step 2).
+// The mutex is the short critical section of section 4 (step 3 wiring):
+// observe_routing on the main thread and the flow callbacks (the FLOW 2
+// worker, the FLOW 1 host callbacks) run concurrently.
 class llama_uerm {
 public:
     // the physical residency of the expert copy (section 5)
@@ -75,6 +80,9 @@ public:
     void notify_loaded(uint32_t key);
     // the FLOW 1 H2D completed: publish (ok) or roll back the VRAM residency
     void notify_transferred(uint32_t key, int32_t dev, bool ok);
+    // the FLOW 1 re-validation found the RAM copy corrupt (18.5): the expert
+    // is SSD-backed again and a mandatory reload is enqueued (invariant 6)
+    void notify_ram_corrupt(uint32_t key);
     // a unit finished executing from the copy: the allocation becomes eligible
     // for release; never triggers an immediate removal; dev is not used by the
     // core (the retry drain is global at the next observe_routing)
@@ -96,6 +104,11 @@ public:
     // the predicted releases only the experts with a score not greater than
     // the admitted expert's
     grant admit_ram(uint32_t key, load_class cls);
+    // the physical pressure release (section 11): the substrate cannot commit
+    // (the user cap or the OS) and no exact-size free-list block fits;
+    // releases the lowest-rank releaseable victim regardless of the population
+    // budget; UINT32_MAX when all are protected
+    uint32_t pressure_release();
     // the read starts (the worker holds the reserved allocation)
     void begin_load(uint32_t key);
     // the read failed or was preempted; partial keeps the completed ranges
@@ -104,6 +117,16 @@ public:
     // the experts whose MISSING units can start (the load completed while the
     // execution reference was held)
     std::vector<uint32_t> take_loaded_notifications();
+
+    // the resource-release event (7.6): the FLOW 2 worker's WAIT grant waits
+    // on it; fired on a reference release, a tail release and a transfer
+    // publish
+    uint64_t release_seq() const;
+    void wait_release(uint64_t seq); // blocks until the seq advances
+    // the bounded wait: the FLOW 2 cooperative shutdown (step 3); true when
+    // the seq advanced before the timeout
+    bool wait_release_for(uint64_t seq, int timeout_ms);
+    void notify_release();
 
     // the state, exposed for the unit tests (7.9) and the step 3 wiring
     int32_t n_layer() const;
@@ -139,7 +162,8 @@ public:
         int32_t dev;
         load_class cls;
     };
-    const std::vector<event> & events() const;
+    // a copy: the events are appended by the flow callbacks concurrently
+    std::vector<event> events() const;
 
     // the full state fingerprint (7.9: identical state traces on identical
     // input sequences)
@@ -170,6 +194,14 @@ private:
     uint32_t key_of(int32_t layer, int32_t expert) const;
     // the lowest-rank releaseable population member; UINT32_MAX if none
     uint32_t tail_candidate(uint32_t min_hits, bool min_score) const;
+    void request_load_locked(uint32_t key, load_class cls);
+    void notify_release_locked();
+
+    // the critical section (step 3); held across the public methods, never
+    // across storage operations
+    mutable std::mutex mu_;
+    std::condition_variable cv_release_;
+    uint64_t release_seq_ = 0;
 
     int32_t n_layer_;
     int32_t n_expert_;

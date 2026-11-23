@@ -883,6 +883,10 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string &
     return tensor;
 }
 
+void llama_model_loader::register_streamed_tensor(const char * name) {
+    streamed_tensors.insert(name);
+}
+
 const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::string & name,
         const std::vector<int64_t> & ne,
@@ -1350,6 +1354,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
     if (cur == NULL) {
         return NULL;
+    }
+
+    if (streamed_tensors.count(tn.str()) > 0) {
+        // streamed tensor (MoE engine): no allocation and no load, the weight
+        // metadata stays in weights_map for the expert location index
+        n_created++;
+        return nullptr;
     }
 
     if (flags & TENSOR_READ_LAZY) {

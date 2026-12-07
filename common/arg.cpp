@@ -2826,16 +2826,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_STREAM"));
     add_opt(common_arg(
-        {"--moe-window"}, "N",
-        "sliding window in tokens for the expert popularity ranking (default: 256)",
-        [](common_params & params, int value) {
-            if (value <= 0) {
-                throw std::invalid_argument("invalid value");
-            }
-            params.moe_window = value;
-        }
-    ).set_env("LLAMA_ARG_MOE_WINDOW"));
-    add_opt(common_arg(
         {"--moe-ram-cap"}, "N",
         "RAM capacity limit in bytes for the resident expert population (default: 0, unset, dynamic)",
         [](common_params & params, const std::string & value) {
@@ -2843,15 +2833,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_RAM_CAP"));
     add_opt(common_arg(
-        {"--moe-cooldown"}, "N",
-        "transfer cooldown in tokens for the re-admission of a recently released expert (default: 16, 0 disables)",
+        {"--moe-vram-mib"}, "N",
+        "VRAM budget in MiB per device for the streaming MoE resident expert window (default: 0, auto from free VRAM)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.moe_cooldown = value;
+            params.moe_vram_mib = (size_t) value;
         }
-    ).set_env("LLAMA_ARG_MOE_COOLDOWN"));
+    ).set_env("LLAMA_ARG_MOE_VRAM_MIB"));
+    add_opt(common_arg(
+        {"--moe-score-window"}, "N",
+        "score decay window in seconds for the tiered expert ranking (default: 300)",
+        [](common_params & params, const std::string & value) {
+            const double window = std::stod(value);
+            if (!std::isfinite(window) || window <= 0.0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_score_window = window;
+        }
+    ).set_env("LLAMA_ARG_MOE_SCORE_WINDOW"));
+    add_opt(common_arg(
+        {"--moe-hyst"}, "N",
+        "hysteresis in manager ticks for the tier boundary crossing (default: 3)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_hyst_ticks = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_HYST"));
+    add_opt(common_arg(
+        {"--moe-cooldown-s"}, "N",
+        "cooldown in seconds between the moves of one expert between tiers (default: 30, 0 disables)",
+        [](common_params & params, const std::string & value) {
+            const double cooldown = std::stod(value);
+            if (!std::isfinite(cooldown) || cooldown < 0.0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cooldown_s = cooldown;
+        }
+    ).set_env("LLAMA_ARG_MOE_COOLDOWN_S"));
+    add_opt(common_arg(
+        {"--moe-no-vram"},
+        "the no-VRAM mode: the pool and the regions are off, the experts compute on the CPU (default: false)",
+        [](common_params & params) {
+            params.moe_no_vram = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_NO_VRAM"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

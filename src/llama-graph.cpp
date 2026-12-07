@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1542,6 +1543,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_stream       (params.moe_stream),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
     samplers         (params.samplers),
@@ -2349,6 +2351,92 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
         cur = ggml_mul(ctx0, repeated, weights);
         cb(cur, "ffn_moe_weighted", il);
+    }
+
+    // the dual async streaming MoE engine: the fill handler computes the MoE
+    // region on the device backend, the router above stays in the main graph
+    if (moe_stream != nullptr && moe_stream->handles_layer(il)) {
+        if (up_exps_b != nullptr || gate_exps_b != nullptr || down_exps_b != nullptr || exp_probs_b != nullptr) {
+            throw std::runtime_error("llama_moe_stream: the expert biases are not supported");
+        }
+        if (up_exps_s != nullptr || gate_exps_s != nullptr || down_exps_s != nullptr) {
+            throw std::runtime_error("llama_moe_stream: the per-expert scales are not supported");
+        }
+        if (post_exp_norm != nullptr) {
+            throw std::runtime_error("llama_moe_stream: post_exp_norm is not supported");
+        }
+        if (type_op != LLM_FFN_SILU) {
+            throw std::runtime_error("llama_moe_stream: only the SILU FFN op is supported");
+        }
+        if (weight_before_ffn) {
+            throw std::runtime_error("llama_moe_stream: weight_before_ffn is not supported");
+        }
+        if (loras != nullptr && !loras->empty()) {
+            throw std::runtime_error("llama_moe_stream: the lora adapters are not supported");
+        }
+        if (arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_LAGUNA) {
+            throw std::runtime_error("llama_moe_stream: the amax archs are not supported");
+        }
+        // the top-k view of the full argsort is strided (the column stride is the
+        // full expert count); materialize it, the same idiom as the S2 slot lookup
+        if (!ggml_is_contiguous(selected_experts)) {
+            selected_experts = ggml_cont(ctx0, selected_experts);
+            cb(selected_experts, "ffn_moe_topk_cont", il);
+        }
+        if (selected_experts->type != GGML_TYPE_I32 || !ggml_is_contiguous(selected_experts) ||
+            selected_experts->ne[0] != n_expert_used || selected_experts->ne[1] != n_tokens || selected_experts->ne[2] != 1) {
+            throw std::runtime_error("llama_moe_stream: the selected_experts tensor is not contiguous I32 [n_expert_used, n_tokens]");
+        }
+        if (weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) ||
+            weights->ne[0] != 1 || weights->ne[1] != n_expert_used || weights->ne[2] != n_tokens) {
+            throw std::runtime_error("llama_moe_stream: the weights tensor is not contiguous F32 [1, n_expert_used, n_tokens]");
+        }
+        if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) ||
+            cur->ne[0] != n_embd || cur->ne[1] != 1 || cur->ne[2] != n_tokens) {
+            throw std::runtime_error("llama_moe_stream: the cur tensor is not contiguous F32 [n_embd, 1, n_tokens]");
+        }
+
+        ggml_tensor * moe_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        moe_out->op = GGML_OP_MOE_FILL;
+        moe_out->op_params[0] = moe_stream->handle();
+        moe_out->op_params[1] = il;
+        moe_out->src[0] = selected_experts;
+        moe_out->src[1] = weights;
+        moe_out->src[2] = cur;
+        cb(moe_out, "ffn_moe_out", il);
+        ggml_build_forward_expand(gf, moe_out);
+        // the fill op runs only on the device backend (it would abort on CPU)
+        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_stream->backend(il));
+
+        // TEMP debug (removed before the final acceptance): the first
+        // creations only (the graph is rebuilt every step)
+        static int n_moe_fill = 0;
+        if (n_moe_fill < 96) {
+            std::fprintf(stderr, "MOE_NODE fill il=%d n_tokens=%ld\n", il, (long) n_tokens);
+            n_moe_fill++;
+        }
+
+        return moe_out;
+    }
+
+    // streamed expert weights have no tensor in the model (the loader skips
+    // them); in a context without the engine (the no_alloc fit context, the
+    // MTP draft context) there is nothing to multiply, so emit a placeholder
+    // of the final shape, the same allocation the MOE_FILL op produces
+    if (up_exps == nullptr && gate_exps == nullptr && down_exps == nullptr && gate_up_exps == nullptr) {
+        ggml_tensor * moe_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        cb(moe_out, "ffn_moe_out", il);
+        ggml_build_forward_expand(gf, moe_out);
+
+        // TEMP debug (removed before the final acceptance): the placeholder
+        // runs in the contexts without the engine (fit, MTP)
+        static int n_moe_ph = 0;
+        if (n_moe_ph < 48) {
+            std::fprintf(stderr, "MOE_NODE placeholder il=%d n_tokens=%ld\n", il, (long) n_tokens);
+            n_moe_ph++;
+        }
+
+        return moe_out;
     }
 
     ggml_tensor * up = nullptr;

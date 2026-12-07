@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -376,9 +377,12 @@ llama_context::llama_context(
     cparams.moe_fill_op    = params.moe_fill_op;
     cparams.moe_predict    = params.moe_predict;
     cparams.moe_stream     = params.moe_stream;
-    cparams.moe_window     = params.moe_window;
     cparams.moe_ram_cap    = params.moe_ram_cap;
-    cparams.moe_cooldown   = params.moe_cooldown;
+    cparams.moe_vram_cap   = params.moe_vram_mib*1024*1024;
+    cparams.moe_score_window = params.moe_score_window;
+    cparams.moe_hyst_ticks   = params.moe_hyst_ticks;
+    cparams.moe_cooldown_s   = params.moe_cooldown_s;
+    cparams.moe_no_vram      = params.moe_no_vram;
 
     cparams.kv_host_attn       = params.kv_host_attn;
     cparams.kv_host_block_size = params.kv_host_block_size;
@@ -579,6 +583,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
+            !cparams.moe_stream && // the streaming engine owns the MoE layers
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
@@ -609,6 +614,38 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size);
+        }
+
+        // the streaming engine is only built for the target context; the MTP
+        // draft context keeps the standard MoE path (its graph then carries
+        // no MOE_FILL op); the no_alloc fit context never transfers, the
+        // engine there would only waste its VRAM banks
+        if (cparams.moe_stream && !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            if (!model.moe_expert_index) {
+                throw std::runtime_error("llama_context: --moe-stream requires a model with streamed MoE expert weights (the expert index)");
+            }
+            moe_stream = std::make_unique<llama_moe_stream>(model, cparams, backend_ptrs, backend_buft);
+
+            // TEMP (expert-stream debug): the census extra - the context
+            // allocations (the KV, the compute graph) per buffer type. Built
+            // once, deferred: the first census calls run before the KV is
+            // allocated (the context is still being built), so the snapshot is
+            // taken on a later call (the init has settled by then) and cached
+            auto census_str = std::make_shared<std::string>();
+            auto census_n   = std::make_shared<int>(0);
+            moe_stream->dbg_set_census_extra([this, census_str, census_n]() {
+                if (census_str->empty() && ++(*census_n) >= 6) {
+                    for (const auto & [buft, mb] : memory_breakdown()) {
+                        char buf[192];
+                        std::snprintf(buf, sizeof(buf), " cb[%s]=%llu/%llu",
+                                      ggml_backend_buft_name(buft),
+                                      (unsigned long long) mb.context,
+                                      (unsigned long long) mb.compute);
+                        *census_str += buf;
+                    }
+                }
+                return *census_str;
+            });
         }
 
         sched_reserve();
@@ -2741,6 +2778,36 @@ int llama_context::n_last_graph_nodes() {
     return gf_res_prev_active ? ggml_graph_size(gf_res_prev_active->get_gf()) : 0;
 }
 
+// TEMP (expert-stream step 4, removed before the final acceptance): the op list
+// of the last computed graph, one line per node, for the off/on graph diff
+bool llama_context::dump_last_graph(const char * path) {
+    if (!gf_res_prev_active) {
+        return false;
+    }
+
+    ggml_cgraph * gf = gf_res_prev_active->get_gf();
+    const int n_nodes = ggml_graph_n_nodes(gf);
+
+    std::FILE * f = std::fopen(path, "w");
+    if (!f) {
+        return false;
+    }
+
+    // size = the reserved graph capacity, n_nodes = the built node count
+    std::fprintf(f, "size=%d n_nodes=%d\n", ggml_graph_size(gf), n_nodes);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        std::fprintf(f, "%d op=%s name=%s", i, ggml_op_name(t->op), ggml_get_name(t));
+        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+            std::fprintf(f, " src%d=%s", s, ggml_get_name(t->src[s]));
+        }
+        std::fprintf(f, "\n");
+    }
+
+    std::fclose(f);
+    return true;
+}
+
 llm_graph_result * llama_context::get_gf_res_prev() {
     auto & res = gf_res_prev[n_outputs > 0];
     if (!res) {
@@ -2888,6 +2955,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_stream  =*/ moe_stream.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.samplers    =*/ sampling.samplers,
@@ -4238,9 +4306,12 @@ llama_context_params llama_context_default_params() {
         /*.moe_fill_op                 =*/ false,
         /*.moe_predict                 =*/ false,
         /*.moe_stream                  =*/ false,
-        /*.moe_window                  =*/ 256,
         /*.moe_ram_cap                 =*/ 0,
-        /*.moe_cooldown                =*/ 16,
+        /*.moe_vram_mib                =*/ 0,
+        /*.moe_score_window            =*/ 300.0,
+        /*.moe_hyst_ticks              =*/ 3,
+        /*.moe_cooldown_s              =*/ 30.0,
+        /*.moe_no_vram                 =*/ false,
         /*.kv_host_block_size          =*/ 1024,
         /*.kv_host_attn                =*/ false,
         /*.kvex_comp_kv                =*/ false,
@@ -4556,6 +4627,22 @@ float * llama_get_moe_predict_stats(llama_context * ctx, uint32_t lid) {
 
 int llama_n_last_graph_nodes(llama_context * ctx) {
     return ctx->n_last_graph_nodes();
+}
+
+bool llama_dump_last_graph(llama_context * ctx, const char * path) {
+    return ctx->dump_last_graph(path);
+}
+
+bool llama_context::dump_moe_debug(const char * path) {
+    if (moe_stream == nullptr) {
+        return false;
+    }
+    moe_stream->dbg_dump(path);
+    return true;
+}
+
+bool llama_dump_moe_debug(llama_context * ctx, const char * path) {
+    return ctx->dump_moe_debug(path);
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

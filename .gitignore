@@ -155,3 +155,13 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# expert-stream generated build trees (cmake/VS artifacts)
+/expert-stream/**/build/
+
+# crash dumps and preprocessed sources
+*.dmp
+*.i
+
+# runtime server logs (console captures, not source)
+/docs/log-*.txt

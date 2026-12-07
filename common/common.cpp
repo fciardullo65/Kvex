@@ -1744,6 +1744,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.stream_moe_experts          = params.moe_stream;
 
     return mparams;
 }
@@ -1788,9 +1789,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_fill_op    = params.moe_fill_op;
     cparams.moe_predict    = params.moe_predict;
     cparams.moe_stream     = params.moe_stream;
-    cparams.moe_window     = params.moe_window;
     cparams.moe_ram_cap    = params.moe_ram_cap;
-    cparams.moe_cooldown   = params.moe_cooldown;
+    cparams.moe_vram_mib   = params.moe_vram_mib;
+    cparams.moe_score_window = params.moe_score_window;
+    cparams.moe_hyst_ticks   = params.moe_hyst_ticks;
+    cparams.moe_cooldown_s   = params.moe_cooldown_s;
+    cparams.moe_no_vram      = params.moe_no_vram;
 
     cparams.kv_host_block_size = params.kv_host_block_size;
     cparams.kv_host_attn       = params.kv_host_attn;

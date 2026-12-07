@@ -34,16 +34,18 @@ set(LLAMA_CORE_SOURCES
     llama-memory-hybrid-idx.cpp
     llama-memory-recurrent.cpp
     llama-mmap.cpp
-    llama-moe-flow1.cpp
-    llama-moe-flow2.cpp
     llama-moe-index.cpp
+    llama-moe-loader.cpp
     llama-moe-ram.cpp
+    llama-moe-score.cpp
+    llama-moe-stream.cpp
+    llama-moe-tier.cpp
+    llama-moe-vram.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
     llama-quant.cpp
     llama-sampler.cpp
-    llama-uerm.cpp
     llama-vocab.cpp
     unicode-data.cpp
     unicode.cpp
@@ -75,6 +77,12 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml PRIVATE vendor::hash)
+
+# TEMP (expert-stream debug): the per-process memory in the tier tick (the
+# non-pool overhead diagnosis). Removed before the final acceptance.
+if (WIN32)
+    target_link_libraries(llama PRIVATE psapi)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

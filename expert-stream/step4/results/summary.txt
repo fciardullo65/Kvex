@@ -1,0 +1,26 @@
+step 4 section 20.6 verification - 2026-12-07 12:54:35
+harness: D:\AI\llama.cpp\expert-stream\step4\harness\build\Release\step4_dump.exe
+model:   D:\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
+prompt:  p1_tech (n_gen=256)
+vram_mib: on-all=0 (0=auto) on-mixed=1536
+[off] rows=506 ttft=6.853,9 ms decode=5,04 t/s moe_stream=False vram_mib=0
+[on-all] rows=506 ttft=5.933,2 ms decode=4,67 t/s moe_stream=True vram_mib=0
+[on-mixed] rows=506 ttft=7.517,9 ms decode=2,72 t/s moe_stream=True vram_mib=1536
+
+== checks ==
+[ALL-RESIDENT] FAIL
+== 20.6 check: off (base) vs on-all (test) ==
+rows=506 n_vocab=248320
+tokens: identical=False agree=0.516 first_div={'row': 251, 'kind': 'output', 'base': 369, 'test': 27980}
+logits: bit-identical=250/506 first_non_identical=250 suffix=0
+metrics: max_abs=28.569 (row 303) min_cosine=-0.14209508 (row 465) measured=256 nan_rows=0 (first None)
+  [PASS] config_identity
+  [FAIL] token_chain
+  [FAIL] bit_suffix
+  [PASS] max_abs
+  [FAIL] min_cosine
+  [PASS] no_nan
+RESULT: FAIL
+wrote D:\AI\llama.cpp\expert-stream\step4\results\check_all.json
+
+OVERALL: FAIL

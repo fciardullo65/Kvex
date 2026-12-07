@@ -16,11 +16,14 @@ struct llama_moe_expert_region {
 };
 
 // per-(layer, expert) descriptor: the regions that reconstruct the expert
-// weights, packed in a fixed order into one exact-size allocation
+// weights, packed in a fixed order into the padded row. Each dest is a
+// multiple of its type block size, and the total is a multiple of the block
+// sizes of all the types and of 256 (the GPU kernels index the rows in
+// quantized-block units)
 struct llama_moe_expert_desc {
     uint32_t key; // layer * n_expert + expert
     std::vector<llama_moe_expert_region> regions;
-    size_t alloc_bytes; // sum of the region lengths, no padding
+    size_t alloc_bytes; // the padded row size
 };
 
 // the expert location index (design section 12). Built from the loader

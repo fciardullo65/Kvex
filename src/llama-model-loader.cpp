@@ -1130,6 +1130,13 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// the routed MoE expert weight slabs (the expert axis is the slowest dim); the
+// shared-expert and scale tensors are excluded
+static bool is_streamed_moe_expert(const std::string & name) {
+    static const char * suffix = "_exps.weight";
+    return name.size() > strlen(suffix) && name.compare(name.size() - strlen(suffix), strlen(suffix), suffix) == 0;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1356,9 +1363,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (streamed_tensors.count(tn.str()) > 0) {
+    if (stream_moe_experts && is_streamed_moe_expert(tn.str())) {
         // streamed tensor (MoE engine): no allocation and no load, the weight
         // metadata stays in weights_map for the expert location index
+        streamed_tensors.insert(tn.str());
+        n_created++;
+        return nullptr;
+    }
+
+    if (streamed_tensors.count(tn.str()) > 0) {
         n_created++;
         return nullptr;
     }

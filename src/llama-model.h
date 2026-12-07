@@ -1,10 +1,13 @@
 #pragma once
 
+#include "ggml.h"
 #include "llama.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-mmap.h"
+#include "llama-moe-index.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -879,6 +882,17 @@ struct llama_model {
 
     // list of devices used in this model
     std::vector<llama_device> devices;
+
+    // the GGUF files, retained for the streaming MoE engine (FLOW 2 reads the
+    // on-demand expert weight regions after the loader is gone); empty otherwise
+    llama_files files;
+
+    // the streaming MoE engine data, built at load time when the routed expert
+    // weights are streamed; the index maps each (layer, expert) to its GGUF
+    // regions and moe_expert_layer_tensors keeps the per-layer tensor names and
+    // types in the index pack order (gate_up before down)
+    std::unique_ptr<llama_moe_expert_index> moe_expert_index;
+    std::vector<std::vector<std::pair<std::string, ggml_type>>> moe_expert_layer_tensors;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

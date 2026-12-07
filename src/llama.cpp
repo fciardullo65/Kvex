@@ -320,6 +320,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
+        ml.stream_moe_experts = params.stream_moe_experts;
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
@@ -367,6 +368,67 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
+        }
+
+        if (params.stream_moe_experts && !ml.streamed_tensors.empty()) {
+            // group the streamed tensor names per trunk layer, gate_up before down; the
+            // index packs the regions in this order and the VRAM bank layout mirrors it
+            const int32_t n_layer = (int32_t) model_ptr->hparams.n_layer();
+            auto rank = [](const std::string & s) -> int {
+                if (s.find("ffn_gate_up_exps") != std::string::npos) {
+                    return 0;
+                }
+                if (s.find("ffn_gate_exps") != std::string::npos) {
+                    return 0;
+                }
+                if (s.find("ffn_up_exps") != std::string::npos) {
+                    return 1;
+                }
+                return 2; // ffn_down_exps
+            };
+            std::map<int32_t, std::vector<std::pair<std::string, ggml_type>>> per_layer;
+            for (const auto & name : ml.streamed_tensors) {
+                int32_t il = -1;
+                if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= n_layer) {
+                    continue; // not a trunk MoE layer (the MTP layers are not routed)
+                }
+                const auto * w = ml.get_weight(name.c_str());
+                if (w == nullptr || w->tensor == nullptr) {
+                    continue;
+                }
+                per_layer[il].emplace_back(name, w->tensor->type);
+            }
+
+            model_ptr->moe_expert_layer_tensors.resize(n_layer);
+            for (auto & kv : per_layer) {
+                auto & v = kv.second;
+                std::sort(v.begin(), v.end(), [&](const auto & a, const auto & b) {
+                    const int ra = rank(a.first), rb = rank(b.first);
+                    if (ra != rb) {
+                        return ra < rb;
+                    }
+                    return a.first < b.first;
+                });
+                model_ptr->moe_expert_layer_tensors[kv.first] = std::move(v);
+            }
+
+            std::vector<std::vector<std::string>> layer_names(n_layer);
+            for (int32_t il = 0; il < n_layer; ++il) {
+                for (const auto & p : model_ptr->moe_expert_layer_tensors[il]) {
+                    layer_names[il].push_back(p.first);
+                }
+            }
+            model_ptr->moe_expert_index = std::make_unique<llama_moe_expert_index>();
+            if (!model_ptr->moe_expert_index->build(ml, n_layer, (int32_t) model_ptr->hparams.n_expert, layer_names)) {
+                throw std::runtime_error("failed to build the MoE expert location index");
+            }
+            LLAMA_LOG_INFO("%s: MoE expert index: %zu layers, %d experts, max expert %zu B\n", __func__,
+                    per_layer.size(), (int) model_ptr->hparams.n_expert, model_ptr->moe_expert_index->max_expert_bytes());
+
+            // the streaming MoE engine reads the on-demand expert weight regions after
+            // the loader is gone; retain the GGUF files only when such tensors exist.
+            // build() above checked the region bounds against ml.files, so move them now
+            model_ptr->files = std::move(ml.files);
         }
 
         return {0, model_ptr.release()};

@@ -603,9 +603,12 @@ struct common_params {
     bool moe_fill_op = false;  // fill the MoE cache with an explicit graph op instead of the scheduler copy callback
     bool moe_predict = false;  // capture the MoE router inputs and statistics for the per-layer enabled layers
     bool moe_stream = false;   // enable the dual async streaming MoE engine
-    int32_t moe_window = 256;  // sliding window in tokens for the expert popularity ranking
     size_t moe_ram_cap = 0;    // RAM capacity limit in bytes for the resident expert population (0 = unset, dynamic)
-    int32_t moe_cooldown = 16; // transfer cooldown in tokens for the re-admission of a recently released expert (0 disables)
+    size_t moe_vram_mib = 0;   // VRAM budget in MiB per device for the resident expert window (0 = auto from free VRAM)
+    double moe_score_window = 300.0; // score decay window in seconds for the tiered expert ranking
+    int32_t moe_hyst_ticks = 3;      // hysteresis in manager ticks for the tier boundary crossing
+    double moe_cooldown_s = 30.0;    // cooldown in seconds between the moves of one expert between tiers
+    bool moe_no_vram = false;        // the no-VRAM mode: the pool and the regions are off
 
     // Kvex Module B: host-resident KV streaming attention (off by default)
     int32_t kv_host_block_size = 1024; // KV block size (tokens) streamed per H2D copy

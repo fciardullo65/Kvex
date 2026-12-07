@@ -4,6 +4,8 @@
 #include "mmid.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <vector>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {

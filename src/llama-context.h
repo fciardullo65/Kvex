@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_moe_stream;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -263,6 +264,14 @@ public:
     // number of nodes of the graph of the last computed ubatch, 0 before the first decode
     int n_last_graph_nodes();
 
+    // TEMP (expert-stream step 4, removed before the final acceptance): dump the
+    // op list of the graph of the last computed ubatch to a text file
+    bool dump_last_graph(const char * path);
+
+    // TEMP (expert-stream debug): dump the MoE decode hit histogram and the
+    // tier move counters to a text file
+    bool dump_moe_debug(const char * path);
+
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
@@ -318,6 +327,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_moe_stream> moe_stream;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

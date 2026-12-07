@@ -132,6 +132,9 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+        # T1 byte counter (fork-local): ggml-cuda hooks the PCIe transfer chokepoints
+    target_include_directories(ggml-cuda PRIVATE ${CMAKE_SOURCE_DIR}/src/kvex)
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()

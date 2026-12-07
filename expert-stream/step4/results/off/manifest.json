@@ -1,0 +1,30 @@
+{
+  "tool": "step4_dump",
+  "date": "2026-12-05T19:09:47",
+  "run_tag": "step4/off",
+  "argv": ["D:\\AI\\llama.cpp\\expert-stream\\step4\\harness\\build\\Release\\step4_dump.exe", "-m", "D:\\models\\unsloth-UD-IQ4_XS\\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf", "-ngl", "99", "-lzm", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-c", "8192", "-b", "512", "-ub", "512", "--temp", "0", "--repeat-penalty", "1.0", "-s", "42", "-ncmoe", "48", "--moe-cache-mib", "20480", "--moe-fill-op", "--dump-out", "D:\\AI\\llama.cpp\\expert-stream\\step4\\results\\off", "--prompt-file", "D:\\AI\\llama.cpp\\expert-stream\\bench\\prompts\\p1_tech.txt", "--n-gen", "256", "--run-tag", "step4/off"],
+  "model": "D:\\models\\unsloth-UD-IQ4_XS\\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+  "n_vocab": 248320,
+  "n_ctx": 8192,
+  "n_layer": 48,
+  "n_embd": 2560,
+  "moe_stream": false,
+  "moe_vram_mib": 0,
+  "moe_ram_cap": 0,
+  "moe_score_window": 300,
+  "moe_hyst_ticks": 3,
+  "moe_cooldown_s": 30,
+  "prompt_file": "D:\\AI\\llama.cpp\\expert-stream\\bench\\prompts\\p1_tech.txt",
+  "n_prompt_tokens": 250,
+  "n_gen": 256,
+  "n_rows": 506,
+  "warmup": true,
+  "ttft_ms": 6853.93,
+  "decode_ms": 50829.8,
+  "decode_tps": 5.03642,
+  "node_counts": { "prefill": 39168, "decode_last": 39168 },
+  "files": [
+    { "name": "logits.bin",    "size": 502599680, "sha256": "17852e5a8128409247bed4a9891b4ba163f111d40339501e4c9ef0754b22d790" },
+    { "name": "token_ids.bin", "size": 4048, "sha256": "3e853eedadd9f3856157f07b5d504f9b5611c155a5665506df3286e18180b4e6" }
+  ]
+}

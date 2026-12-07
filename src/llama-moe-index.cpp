@@ -5,6 +5,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <numeric>
+
+namespace {
+    size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+}
 
 bool llama_moe_expert_index::build(llama_model_loader & ml, int32_t n_layer, int32_t n_expert,
                                    const std::vector<std::vector<std::string>> & layer_tensors) {
@@ -47,21 +52,39 @@ bool llama_moe_expert_index::build(llama_model_loader & ml, int32_t n_layer, int
             }
         }
 
+        // the dest alignment: the GPU kernels index the region rows in
+        // quantized-block units (the byte strides divided by the type block
+        // size), so every dest offset and the row stride must be exact
+        // multiples of the type block sizes
+        size_t align = 256;
+        for (size_t t = 0; t < layer_tensors[l].size(); ++t) {
+            const size_t ts = ggml_type_size(w[t]->tensor->type);
+            if (ts > 1) {
+                align = std::lcm(align, ts);
+            }
+        }
+
         for (int32_t e = 0; e < n_expert; ++e) {
             const uint32_t key = (uint32_t) (l * n_expert + e);
             llama_moe_expert_desc & d = desc_[key];
             d.key = key;
             d.regions.clear();
-            d.alloc_bytes = 0;
+            size_t dest = 0;
             for (size_t t = 0; t < layer_tensors[l].size(); ++t) {
+                const size_t ts = ggml_type_size(w[t]->tensor->type);
+                dest = align_up(dest, ts); // the region base on its own block boundary
                 llama_moe_expert_region r;
                 r.file_idx = w[t]->idx;
                 r.offset   = w[t]->offs + (size_t) e * slab[t];
                 r.length   = slab[t];
-                r.dest     = d.alloc_bytes; // the regions pack in a fixed order
-                d.alloc_bytes += r.length;
+                r.dest     = dest; // the regions pack in a fixed order
                 d.regions.push_back(r);
+                dest += slab[t];
             }
+            // the guard tail (one align unit past the last region): the MMQ
+            // k-loop reads a phantom K past the down section and must hit
+            // zero, not the next row's gate
+            d.alloc_bytes = align_up(dest, align) + align;
             max_bytes_ = std::max(max_bytes_, d.alloc_bytes);
         }
     }

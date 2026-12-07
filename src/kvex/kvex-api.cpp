@@ -5,6 +5,11 @@
 #include "kvex-api.h"
 
 #include "kv_stream_manager.h"
+#include "kvex_byte_counter.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -13,11 +18,36 @@ kvex::kv_stream_manager & manager() {
     return mgr;
 }
 
+// T1 measurement runs: with KVEX_COUNT_FILE set, the counter is reset here
+// (after the weights are loaded, at cache init) and dumped to the file at
+// process exit. the bytes then cover the prefill + decode phases
+static const char * kvex_count_path = nullptr;
+
+static void kvex_count_dump_exit(void) {
+    if (kvex_count_path) {
+        (void) kvex_byte_counter_dump(kvex_count_path);
+    }
+}
+
+void kvex_count_setup(const char * path) {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    kvex_count_path = path;
+    kvex::get_byte_counter().reset();
+    atexit(kvex_count_dump_exit);
+}
+
 } // namespace
 
 extern "C" {
 
 bool kvex_kv_host_attn_init(int block_size, bool comp, double comp_vram_mib, int mat_streams) {
+    if (const char * count_file = std::getenv("KVEX_COUNT_FILE")) {
+        kvex_count_setup(count_file);
+    }
     kvex::kv_host_params p;
     p.block_size      = block_size;
     p.comp            = comp;
@@ -114,6 +144,21 @@ void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj) {
 
 void * kvex_kv_host_attn_cache_obj(int32_t handle) {
     return manager().cache_obj(handle);
+}
+
+void kvex_byte_counter_reset(void) {
+    kvex::get_byte_counter().reset();
+}
+
+bool kvex_byte_counter_dump(const char * path) {
+    const std::string json = kvex::get_byte_counter().to_json();
+    FILE * f = fopen(path, "w");
+    if (!f) {
+        return false;
+    }
+    fputs(json.c_str(), f);
+    fclose(f);
+    return true;
 }
 
 } // extern "C"

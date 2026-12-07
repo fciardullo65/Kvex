@@ -181,6 +181,14 @@ LLAMA_API float * llama_get_moe_predict_stats(struct llama_context * ctx, uint32
 // number of nodes of the graph of the last computed ubatch, 0 before the first decode
 LLAMA_API int llama_n_last_graph_nodes(struct llama_context * ctx);
 
+// TEMP (expert-stream step 4): dump the op list of the graph of the last computed
+// ubatch to a text file, one line per node (op, name, src names); true on success
+LLAMA_API bool llama_dump_last_graph(struct llama_context * ctx, const char * path);
+
+// TEMP (expert-stream debug): dump the MoE decode hit histogram and the tier
+// move counters to a text file; false when the context has no MoE stream
+LLAMA_API bool llama_dump_moe_debug(struct llama_context * ctx, const char * path);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

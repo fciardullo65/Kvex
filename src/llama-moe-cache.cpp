@@ -14,36 +14,60 @@
 
 namespace {
 
-// expert-stream S2: the fill ops of the graph resolve their MoE cache from a per-instance handle
-// unique per instance, so concurrent contexts do not share a cache
+// expert-stream: the fill ops of the graph resolve their owning instance (the
+// S2 MoE cache or the streaming engine) from a per-instance handle unique per
+// instance, so concurrent contexts do not share an instance
 struct moe_fill_registry {
     std::mutex mutex;
-    std::map<int32_t, llama_moe_cache *> caches;
+    std::map<int32_t, std::function<void(ggml_tensor * dst, void * stream)>> fills;
     int32_t next_handle = 0;
 };
 
 static moe_fill_registry g_moe_fill_registry;
 
-// the compute handler of GGML_OP_MOE_FILL, registered with ggml
-static void moe_fill_handler(ggml_tensor * dst, void * comp_stream) {
-    (void) comp_stream; // the tensor API below enqueues on the compute stream of the split
+// the compute handler of GGML_OP_MOE_FILL, registered with ggml; it dispatches
+// to the fill function of the instance that owns the handle
+static void moe_fill_handler(ggml_tensor * dst, void * stream) {
     const int32_t handle = (int32_t) dst->op_params[0];
-    const int32_t il     = (int32_t) dst->op_params[1];
-
-    llama_moe_cache * cache = nullptr;
+    std::function<void(ggml_tensor *, void *)> fn;
     {
         std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
-        const auto it = g_moe_fill_registry.caches.find(handle);
-        if (it != g_moe_fill_registry.caches.end()) {
-            cache = it->second;
+        const auto it = g_moe_fill_registry.fills.find(handle);
+        if (it == g_moe_fill_registry.fills.end()) {
+            GGML_ABORT("GGML_OP_MOE_FILL: no fill for handle %d (destroyed or never registered)", handle);
         }
+        fn = it->second;
     }
-    if (!cache) {
-        GGML_ABORT("GGML_OP_MOE_FILL: no MoE cache for handle %d (destroyed or never registered)", handle);
-    }
-
-    cache->fill(dst, dst->src[0], il);
+    fn(dst, stream);
 }
+
+}
+
+// expert-stream: the shared registration of the GGML_OP_MOE_FILL dispatch (the
+// declarations are in llama-moe-cache.h); the registry and the handler above
+// stay file-local
+namespace llama_moe_fill {
+
+int32_t register_fill(std::function<void(ggml_tensor * dst, void * stream)> fn) {
+    std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
+    const int32_t handle = g_moe_fill_registry.next_handle++;
+    g_moe_fill_registry.fills[handle] = std::move(fn);
+    return handle;
+}
+
+void unregister_fill(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
+    g_moe_fill_registry.fills.erase(handle);
+}
+
+// install the dispatcher as the global ggml handler; idempotent
+void install() {
+    ggml_moe_fill_set_handler(moe_fill_handler);
+}
+
+}
+
+namespace {
 
 // SLRU of the experts of a group of layers, the slot of each expert is kept in the slot map of its layer
 struct moe_cache_slru {
@@ -700,18 +724,17 @@ struct llama_moe_cache::impl {
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
     pimpl(new impl(model, no_alloc, backends, bufts, size)) {
-    {
-        std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
-        fill_handle = g_moe_fill_registry.next_handle++;
-        g_moe_fill_registry.caches[fill_handle] = this;
-    }
-    ggml_moe_fill_set_handler(moe_fill_handler);
+    fill_handle = llama_moe_fill::register_fill([this](ggml_tensor * dst, void * stream) {
+        (void) stream; // the tensor API of fill enqueues on the compute stream of the split
+        const int32_t il = (int32_t) dst->op_params[1];
+        this->fill(dst, dst->src[0], il);
+    });
+    llama_moe_fill::install();
 }
 
 llama_moe_cache::~llama_moe_cache() {
     // unregister before the impl is destroyed, so a fill op in flight resolves to a live cache
-    std::lock_guard<std::mutex> lock(g_moe_fill_registry.mutex);
-    g_moe_fill_registry.caches.erase(fill_handle);
+    llama_moe_fill::unregister_fill(fill_handle);
 }
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {

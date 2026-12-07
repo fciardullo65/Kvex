@@ -2,11 +2,13 @@
 
 #include "ggml-backend.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
 
 struct llama_model;
+struct ggml_tensor;
 
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -48,3 +50,13 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// expert-stream: the shared registration of the GGML_OP_MOE_FILL dispatch. The
+// S2 cache and the streaming engine both register their per-instance fill
+// function here; the dispatcher is installed as the global ggml handler once
+namespace llama_moe_fill {
+    // register a fill function, returns the handle to store in the op params
+    int32_t  register_fill(std::function<void(ggml_tensor * dst, void * stream)> fn);
+    void     unregister_fill(int32_t handle);
+    void     install(); // idempotent; registers the dispatcher with ggml
+}

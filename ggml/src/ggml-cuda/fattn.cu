@@ -556,48 +556,6 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-// [FA-DBG] Kvex debugging: one line per distinct FA op shape, showing the picked
-// kernel, the shapes that drive the decision, and whether the in-kernel q8_0
-// dequant guard fires. Remove once the path is confirmed.
-static void ggml_cuda_fattn_dbg_log_selection(const ggml_tensor * dst, best_fattn_kernel kernel) {
-    static uint64_t last_sig = 0;
-    static int n_logs = 0;
-
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
-
-    const int gqa = K->ne[2] > 0 ? (int) (Q->ne[2] / K->ne[2]) : 0;
-    const int64_t q1b = Q->ne[1] > 64 ? 64 : Q->ne[1];
-
-    uint64_t sig = (uint64_t) (Q->ne[0] & 0x3FF);
-    sig |= (uint64_t) (q1b & 0x3F) << 10;
-    sig |= (uint64_t) (K->ne[0] & 0x3FF) << 16;
-    sig |= (uint64_t) ((K->ne[1] % 256) & 0xFF) << 26;
-    sig |= (uint64_t) (K->type & 0x7F) << 34;
-    sig |= (uint64_t) (V->type & 0x7F) << 41;
-    sig |= (uint64_t) (gqa & 0x3F) << 48;
-    sig |= (uint64_t) (mask ? 1 : 0) << 54;
-    if (sig == last_sig || n_logs >= 64) {
-        return;
-    }
-    last_sig = sig;
-    n_logs++;
-
-    const char * kname = kernel == BEST_FATTN_KERNEL_NONE ? "NONE" :
-                         kernel == BEST_FATTN_KERNEL_TILE ? "TILE" :
-                         kernel == BEST_FATTN_KERNEL_VEC  ? "VEC"  : "MMA_F16";
-    fprintf(stderr, "[FA-DBG] #%d select kernel=%s Q(ne0=%lld ne1=%lld ne2=%lld) K(ne0=%lld ne1=%lld ne2=%lld type=%s) V(ne0=%lld type=%s) gqa=%d mask=%s k1%%256=%lld q8_guard=%d\n",
-            n_logs, kname,
-            (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2],
-            (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], ggml_type_name(K->type),
-            (long long) V->ne[0], ggml_type_name(V->type),
-            gqa, mask ? "yes" : "no",
-            (long long) (K->ne[1] % 256),
-            (int) ggml_cuda_fattn_mma_f16_q8_dequant(dst));
-}
-
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -709,7 +667,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             } else {
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
-                        ggml_cuda_fattn_dbg_log_selection(dst, BEST_FATTN_KERNEL_VEC);
                         return BEST_FATTN_KERNEL_VEC;
                     }
                 } else {
@@ -722,7 +679,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-        ggml_cuda_fattn_dbg_log_selection(dst, BEST_FATTN_KERNEL_MMA_F16);
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 

@@ -138,6 +138,11 @@ KVEX_API bool kvex_kv_host_attn_gather_pool(int32_t handle,
 KVEX_API void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj);
 KVEX_API void * kvex_kv_host_attn_cache_obj(int32_t handle);
 
+// T1 byte accounting (kvex_byte_counter.h): reset the counters between the
+// measurement phases and dump the per-class / per-direction bytes as JSON
+KVEX_API void kvex_byte_counter_reset(void);
+KVEX_API bool kvex_byte_counter_dump(const char * path);
+
 #ifdef __cplusplus
 }
 #endif

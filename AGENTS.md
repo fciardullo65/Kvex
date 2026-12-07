@@ -9,6 +9,21 @@
 > [!NOTE]
 > These apply to ggml-org/llama.cpp, ignore these if you are operating in a different repository or fork.
 
+## Session start: expert-stream / MoE stream work (this fork)
+
+If the task touches the expert-stream / MoE stream work (`src/llama-moe-stream.*`,
+`src/llama-moe-tier.*`, `expert-stream/`), READ `expert-stream/design/CHECKPOINT.md`
+FIRST, before writing any code. The LAST section is the most recent; its "Next steps"
+/ "where the investigation stopped" is the starting point. The checkpoint is the memory
+of the work across sessions - do not ask the user to re-explain the state. The
+constraint reminders in the last section are binding: the USER runs the GPU tests (the
+GPUs are shared with a Qwen server, the agent must NOT start GPU inference);
+`run_20_6.ps1` is canonical and USER-owned (do NOT modify); reply in ITALIAN, docs and
+code comments in English ASCII; NO commit without explicit approval; after ANY
+llama.dll rebuild ALSO rebuild the harness (the POST_BUILD hash-check, both SHA256 must
+match); the tier tests (`expert-stream/tier`, 246 checks) are the CPU-only safety net
+and must stay green.
+
 ---
 
 ## Guidelines for Contributors

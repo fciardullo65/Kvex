@@ -355,6 +355,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool stream_moe_experts; // skip loading the routed MoE expert weights; the streaming engine reads them on demand [EXPERIMENTAL]
     };
 
     struct llama_sampler_seq_config {
@@ -401,9 +402,12 @@ extern "C" {
         bool moe_fill_op;     // fill the MoE cache with an explicit graph op instead of the scheduler copy callback (requires moe_cache_size > 0) [EXPERIMENTAL]
         bool moe_predict;     // capture the MoE router inputs and statistics of the per-layer enabled layers (see llama_set_moe_predict_layer) [EXPERIMENTAL]
         bool moe_stream;      // enable the dual async streaming MoE engine (off: the original execution path) [EXPERIMENTAL]
-        int32_t moe_window;   // sliding window in tokens for the expert popularity ranking [EXPERIMENTAL]
         size_t moe_ram_cap;   // RAM capacity limit in bytes for the resident expert population (0 = unset, dynamic) [EXPERIMENTAL]
-        int32_t moe_cooldown; // transfer cooldown in tokens for the re-admission of a recently released expert (0 disables) [EXPERIMENTAL]
+        size_t moe_vram_mib;  // VRAM budget in MiB per device for the resident expert window (0 = auto from free VRAM) [EXPERIMENTAL]
+        double moe_score_window; // score decay window in seconds for the tiered expert ranking [EXPERIMENTAL]
+        int32_t moe_hyst_ticks; // hysteresis in manager ticks for the tier boundary crossing [EXPERIMENTAL]
+        double moe_cooldown_s; // cooldown in seconds between the moves of one expert between tiers [EXPERIMENTAL]
+        bool moe_no_vram;      // the no-VRAM mode: the pool and the regions are off, the experts compute on the CPU [EXPERIMENTAL]
 
         // Kvex Module B: host-resident KV streaming attention. When enabled, the
         // K/V cache is kept in host memory and streamed to the GPU in blocks during

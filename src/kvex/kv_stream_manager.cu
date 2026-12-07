@@ -1,5 +1,6 @@
 #include "kv_stream_manager.h"
 
+#include "kvex_byte_counter.h"
 #include "kvex_fa_kernel.cuh"
 
 #include <cuda_runtime.h>
@@ -21,6 +22,15 @@ namespace {
 
 // chunks staged per H2D batch for the RAM-tier fill (see mat_fill_tensor)
 static const int MAT_RAM_BATCH = 128;
+
+// T1 byte accounting: tag the copy with its class, then issue it
+static inline bool kvex_counted_copy(TransferClass cls, void * dst, const void * src, size_t nb, cudaMemcpyKind kind, cudaStream_t s) {
+    const TransferDir dir = kind == cudaMemcpyHostToDevice ? TransferDir::H2D
+                                 : kind == cudaMemcpyDeviceToHost ? TransferDir::D2H
+                                                                  : TransferDir::D2D;
+    kvex::on_copy(cls, dir, (uint64_t) nb);
+    return cudaMemcpyAsync(dst, src, nb, kind, s) == cudaSuccess;
+}
 
 // log a CUDA error and return the given value; the manager must not abort the host app
 #define KVEX_CUDA_CHECK(expr, ret) \
@@ -80,6 +90,7 @@ bool kv_stream_manager::vram_alloc(device_comp & dc, entry_vram & ev, size_t nb,
         return false;
     }
     ev.used += nb;
+    kvex::track_alloc(dc.dev == 0 ? AllocTier::VRAM0 : AllocTier::VRAM1, (int64_t) nb);
     return true;
 }
 
@@ -90,6 +101,7 @@ void kv_stream_manager::vram_free(device_comp & dc, entry_vram & ev, void * ptr,
     }
     cudaFreeAsync(ptr, (cudaStream_t) stream);
     ev.used -= nb;
+    kvex::track_alloc(dc.dev == 0 ? AllocTier::VRAM0 : AllocTier::VRAM1, -(int64_t) nb);
     dc.pool_exhausted = false; // a free made room: the pool may allocate again
     dc.pool_exhausted_logged = false;
 }
@@ -139,6 +151,7 @@ int64_t kv_stream_manager::pool_append_ram(ram_pool & p, size_t nb) {
         p.slabs.push_back({ base, sz, off0 });
     }
     p.used = off + nb;
+    kvex::track_alloc(AllocTier::RAM, (int64_t) nb);
     return (int64_t) off;
 }
 
@@ -784,12 +797,12 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
     auto ring_copy = [&](const char * ring, void * dst, int p0, int n_tok, cudaMemcpyKind kind) -> bool {
         const int phys0 = p0 % ring_sz;
         const int first = std::min(n_tok, ring_sz - phys0);
-        if (cudaMemcpyAsync(dst, ring + (size_t) phys0 * bpt, (size_t) first * bpt, kind, s) != cudaSuccess) {
+        if (!kvex_counted_copy(TransferClass::KV_POOL, dst, ring + (size_t) phys0 * bpt, (size_t) first * bpt, kind, s)) {
             return false;
         }
         if (first < n_tok) {
             const int second = n_tok - first;
-            if (cudaMemcpyAsync((char *) dst + (size_t) first * bpt, ring, (size_t) second * bpt, kind, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) dst + (size_t) first * bpt, ring, (size_t) second * bpt, kind, s)) {
                 return false;
             }
         }
@@ -807,7 +820,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             if (is_ring) {
                 ok = ring_copy(h_base, (void *) dst, (c0 + j) * cblk, cblk, cudaMemcpyDeviceToDevice);
             } else {
-                ok = cudaMemcpyAsync((void *) dst, src + (size_t) j * chunk_raw, chunk_raw, cudaMemcpyHostToDevice, s) == cudaSuccess;
+                ok = kvex_counted_copy(TransferClass::KV_POOL, (void *) dst, src + (size_t) j * chunk_raw, chunk_raw, cudaMemcpyHostToDevice, s);
             }
             if (!ok) {
                 fprintf(stderr, "[KVEX] dense pool write failed (chunk %d)\n", c0 + j);
@@ -868,7 +881,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             }
         } else {
             const char * rawp = src + (size_t) base * chunk_raw;
-            if (cudaMemcpyAsync(dc.d_comp_in, rawp, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::KV_POOL, dc.d_comp_in, rawp, (size_t) m * chunk_raw, cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D of the raw chunks failed (nb %zu, err %s)\n",
                         (size_t) m * chunk_raw, cudaGetErrorString(cudaGetLastError()));
                 return false;
@@ -881,9 +894,9 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
                 c.h_csz[j]   = chunk_raw;
                 c.h_optrs[j] = (char *) dc.d_comp_out + (size_t) j * dc.comp_max_out;
             }
-            if (cudaMemcpyAsync(dc.d_cptrs, c.h_cptrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(dc.d_csz,   c.h_csz,   (size_t) m * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(dc.d_optrs, c.h_optrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::METADATA, dc.d_cptrs, c.h_cptrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, dc.d_csz,   c.h_csz,   (size_t) m * sizeof(size_t), cudaMemcpyHostToDevice, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, dc.d_optrs, c.h_optrs, (size_t) m * sizeof(void *), cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D of the compress arrays failed\n");
                 return false;
             }
@@ -906,8 +919,8 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
                 break;
             }
             // the sizes and the statuses land on the device: read them back
-            if (cudaMemcpyAsync(c.h_osz, dc.d_osz, (size_t) m * sizeof(size_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-                cudaMemcpyAsync(c.h_status, dc.d_status, m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::METADATA, c.h_osz, dc.d_osz, (size_t) m * sizeof(size_t), cudaMemcpyDeviceToHost, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, c.h_status, dc.d_status, m * sizeof(uint32_t), cudaMemcpyDeviceToHost, s)) {
                 fprintf(stderr, "[KVEX] D2H of the compress results failed\n");
                 return false;
             }
@@ -929,7 +942,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             uint8_t tier = 0;
             if (vram_alloc(dc, ev, nb, stream, &ptr)) {
                 off = (uint64_t) (uintptr_t) ptr;
-                if (cudaMemcpyAsync(ptr, csrc, nb, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                if (!kvex_counted_copy(TransferClass::KV_POOL, ptr, csrc, nb, cudaMemcpyDeviceToDevice, s)) {
                     fprintf(stderr, "[KVEX] D2D of the pool chunk failed (nb %zu, err %s)\n",
                             nb, cudaGetErrorString(cudaGetLastError()));
                     vram_free(dc, ev, ptr, nb, stream);
@@ -938,7 +951,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             } else {
                 // the pool is full or OOM: degrade the chunk to the RAM tier
                 // (copy the chunk bytes back to the host)
-                if (cudaMemcpyAsync(c.h_comp, csrc, nb, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                if (!kvex_counted_copy(TransferClass::KV_POOL, c.h_comp, csrc, nb, cudaMemcpyDeviceToHost, s)) {
                     fprintf(stderr, "[KVEX] D2H of the pool chunk failed\n");
                     return false;
                 }
@@ -1108,8 +1121,8 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
                 while (pos < b) {
                     const uint64_t s_end = ram_slab_end(rp, pos);
                     const uint64_t n = std::min(b, s_end) - pos;
-                    if (cudaMemcpyAsync((char *) dc.ram_scratch + (pos - a), pool_at_ram(rp, pos), n,
-                                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) dc.ram_scratch + (pos - a), pool_at_ram(rp, pos), n,
+                                            cudaMemcpyHostToDevice, s)) {
                         fprintf(stderr, "[KVEX] H2D of the RAM-tier chunks failed (block %d)\n", b_idx);
                         return false;
                     }
@@ -1127,10 +1140,10 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
                 c.h_osz[i]   = chunk_raw;
                 c.h_optrs[i] = (char *) out + (size_t) i * chunk_raw;
             }
-            if (cudaMemcpyAsync(dc.d_cptrs, c.h_cptrs, (size_t) n_ch * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(dc.d_optrs, c.h_optrs, (size_t) n_ch * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(dc.d_csz,   c.h_csz,   (size_t) n_ch * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(dc.d_osz,   c.h_osz,   (size_t) n_ch * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::METADATA, dc.d_cptrs, c.h_cptrs, (size_t) n_ch * sizeof(void *), cudaMemcpyHostToDevice, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, dc.d_optrs, c.h_optrs, (size_t) n_ch * sizeof(void *), cudaMemcpyHostToDevice, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, dc.d_csz,   c.h_csz,   (size_t) n_ch * sizeof(size_t), cudaMemcpyHostToDevice, s) ||
+                !kvex_counted_copy(TransferClass::METADATA, dc.d_osz,   c.h_osz,   (size_t) n_ch * sizeof(size_t), cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D of the nvCOMP arrays failed\n");
                 return false;
             }
@@ -1157,19 +1170,19 @@ bool kv_stream_manager::load_block_comp(cache_entry & c, int dev, const device_s
                 // the tail is the most recent tokens, held in the device ring
                 const int phys0 = (tok0 + n_full_in) % ring_sz;
                 const int first = std::min(n_tail, ring_sz - phys0);
-                if (cudaMemcpyAsync((char *) out + (size_t) n_full_in * bpt, h + (size_t) phys0 * bpt,
-                                    (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) out + (size_t) n_full_in * bpt, h + (size_t) phys0 * bpt,
+                                        (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) ||
                     (first < n_tail &&
-                     cudaMemcpyAsync((char *) out + (size_t) (n_full_in + first) * bpt, h,
-                                     (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess)) {
+                     !kvex_counted_copy(TransferClass::KV_POOL, (char *) out + (size_t) (n_full_in + first) * bpt, h,
+                                        (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s))) {
                     fprintf(stderr, "[KVEX] D2D of the ring tail failed (block %d)\n", b_idx);
                     return false;
                 }
             } else {
                 const size_t off = (size_t) (tok0 + n_full_in) * bpt;
                 const size_t nb  = (size_t) n_tail * bpt;
-                if (cudaMemcpyAsync((char *) out + (size_t) n_full_in * bpt, h + off, nb,
-                                    cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) out + (size_t) n_full_in * bpt, h + off, nb,
+                                       cudaMemcpyHostToDevice, s)) {
                     fprintf(stderr, "[KVEX] H2D of the KV tail failed (block %d)\n", b_idx);
                     return false;
                 }
@@ -1363,8 +1376,8 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
                 while (pos < b) {
                     const uint64_t s_end = ram_slab_end(pool_ram, pos);
                     const uint64_t n = std::min(b, s_end) - pos;
-                    if (cudaMemcpyAsync((char *) dc.mat_ram_scratch + (pos - a), pool_at_ram(pool_ram, pos), n,
-                                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) dc.mat_ram_scratch + (pos - a), pool_at_ram(pool_ram, pos), n,
+                                            cudaMemcpyHostToDevice, s)) {
                         fprintf(stderr, "[KVEX] H2D of the RAM-tier chunks failed\n");
                         return false;
                     }
@@ -1388,10 +1401,10 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
                         dc.h_fill_optrs[i] = out + (size_t) i * chunk_raw;
                     }
                 }
-                if (cudaMemcpyAsync((char *) dc.d_fill_cptrs + (size_t) i0 * sizeof(void *), dc.h_fill_cptrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                    (!raw && (cudaMemcpyAsync((char *) dc.d_fill_optrs + (size_t) i0 * sizeof(void *), dc.h_fill_optrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                             cudaMemcpyAsync((char *) dc.d_fill_csz + (size_t) i0 * sizeof(size_t), dc.h_fill_csz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                             cudaMemcpyAsync((char *) dc.d_fill_osz + (size_t) i0 * sizeof(size_t), dc.h_fill_osz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s) != cudaSuccess))) {
+                if (!kvex_counted_copy(TransferClass::METADATA, (char *) dc.d_fill_cptrs + (size_t) i0 * sizeof(void *), dc.h_fill_cptrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) ||
+                    (!raw && (!kvex_counted_copy(TransferClass::METADATA, (char *) dc.d_fill_optrs + (size_t) i0 * sizeof(void *), dc.h_fill_optrs + i0, (size_t) n_b * sizeof(void *), cudaMemcpyHostToDevice, s) ||
+                             !kvex_counted_copy(TransferClass::METADATA, (char *) dc.d_fill_csz + (size_t) i0 * sizeof(size_t), dc.h_fill_csz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s) ||
+                             !kvex_counted_copy(TransferClass::METADATA, (char *) dc.d_fill_osz + (size_t) i0 * sizeof(size_t), dc.h_fill_osz + i0, (size_t) n_b * sizeof(size_t), cudaMemcpyHostToDevice, s)))) {
                     fprintf(stderr, "[KVEX] H2D of the nvCOMP arrays failed\n");
                     return false;
                 }
@@ -1437,8 +1450,8 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
         // d_fill_* arrays, so a rebuild happens every fill). the raw gather has
         // no per-chunk status (the copies are enqueued on the stream)
         if (cs.mat_dirty && !raw) {
-            if (cudaMemcpyAsync(dc.h_fill_status, dc.d_fill_status, (size_t) n_ch * sizeof(uint32_t),
-                                cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::METADATA, dc.h_fill_status, dc.d_fill_status, (size_t) n_ch * sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, s)) {
                 fprintf(stderr, "[KVEX] D2H of the fill status failed\n");
                 return false;
             }
@@ -1463,17 +1476,17 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
             // the tail is the most recent tokens, held in the device ring
             const int phys0 = n_full % ring_sz;
             const int first = std::min(n_tail, ring_sz - phys0);
-            if (cudaMemcpyAsync(out + (size_t) n_full * bpt, store + (size_t) phys0 * bpt,
-                                (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+            if (!kvex_counted_copy(TransferClass::KV_POOL, out + (size_t) n_full * bpt, store + (size_t) phys0 * bpt,
+                                    (size_t) first * bpt, cudaMemcpyDeviceToDevice, s) ||
                 (first < n_tail &&
-                 cudaMemcpyAsync(out + (size_t) (n_full + first) * bpt, store,
-                                 (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s) != cudaSuccess)) {
+                 !kvex_counted_copy(TransferClass::KV_POOL, out + (size_t) (n_full + first) * bpt, store,
+                                    (size_t) (n_tail - first) * bpt, cudaMemcpyDeviceToDevice, s))) {
                 fprintf(stderr, "[KVEX] D2D of the ring tail failed\n");
                 return false;
             }
         } else {
-            if (cudaMemcpyAsync(out + (size_t) n_full * bpt, store + (size_t) n_full * bpt, (size_t) n_tail * bpt,
-                                cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::KV_POOL, out + (size_t) n_full * bpt, store + (size_t) n_full * bpt, (size_t) n_tail * bpt,
+                                   cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D of the KV tail failed\n");
                 return false;
             }
@@ -1966,13 +1979,13 @@ bool kv_stream_manager::attn(int32_t handle, void * comp_stream,
         const size_t off = (size_t) b_idx * block * bytes_per_token;
         const size_t nb  = (size_t) n_act * bytes_per_token;
         if (is_q8) {
-            if (cudaMemcpyAsync(q8_slot, hp + off, nb, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::KV_POOL, q8_slot, hp + off, nb, cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D copy failed (q8_0 block %d)\n", b_idx);
                 return false;
             }
             kvex_fa_launch_dequant_q8(q8_slot, (half *) f16_slot, n_act * (int) elems_per_token, s);
         } else {
-            if (cudaMemcpyAsync(f16_slot, hp + off, nb, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            if (!kvex_counted_copy(TransferClass::KV_POOL, f16_slot, hp + off, nb, cudaMemcpyHostToDevice, s)) {
                 fprintf(stderr, "[KVEX] H2D copy failed (F16 block %d)\n", b_idx);
                 return false;
             }

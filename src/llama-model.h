@@ -887,6 +887,10 @@ struct llama_model {
     // on-demand expert weight regions after the loader is gone); empty otherwise
     llama_files files;
 
+    // the main GGUF path (the streaming engine locates head184.gguf next to
+    // it); empty when loaded from memory or a FILE handle
+    std::string path;
+
     // the streaming MoE engine data, built at load time when the routed expert
     // weights are streamed; the index maps each (layer, expert) to its GGUF
     // regions and moe_expert_layer_tensors keeps the per-layer tensor names and

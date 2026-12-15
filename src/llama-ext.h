@@ -189,6 +189,32 @@ LLAMA_API bool llama_dump_last_graph(struct llama_context * ctx, const char * pa
 // move counters to a text file; false when the context has no MoE stream
 LLAMA_API bool llama_dump_moe_debug(struct llama_context * ctx, const char * path);
 
+// the MoE streaming stats for the monitor endpoint: the decode selection
+// counters, the residency snapshot and the move ops
+typedef struct llama_moe_stats {
+    uint64_t pairs;         // the (layer, expert) selections
+    uint64_t miss;          // the selections the VRAM did not serve
+    uint64_t ssd;           // the on-demand SSD loads of the miss path
+    int32_t  vram_used;     // the occupied expert rows in the VRAM regions
+    int32_t  vram_rows;     // the total expert rows in the VRAM regions
+    int64_t  ram_committed; // the bytes committed by the RAM pool
+    int64_t  ram_avail;     // the free bytes of the RAM pool
+    int64_t  dup_tier;      // the invariant: the experts in BOTH RAM and VRAM
+    uint64_t promote;       // the RAM -> VRAM moves
+    uint64_t demote;        // the VRAM -> RAM moves
+    uint64_t swap;          // the VRAM <-> VRAM moves
+    uint64_t compact;       // the region hole recoveries
+    uint64_t fill_enq;      // the proactive fill requests enqueued
+    uint64_t fill_blocked;  // the proactive fill requests blocked by the gate
+    uint64_t layers;        // the decode layer-visits measured
+    uint64_t t_layer_ns;    // the cumulative run_layer time
+    uint64_t t_fetch_ns;    // the cumulative RAM/SSD fetch time inside the layer
+    int32_t  layer_count;   // the MoE layers the engine handles
+} llama_moe_stats;
+
+// fill out from the context's MoE stream; false when the context has none
+LLAMA_API bool llama_get_moe_stats(struct llama_context * ctx, struct llama_moe_stats * out);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

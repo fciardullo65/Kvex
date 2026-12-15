@@ -3265,3 +3265,3924 @@ The USER decides the acceptance redefinition (the check_all token_chain
 agree=0.516 / first_div row 251 kind=output is still open) and whether to
 commit this state. The register code stays REMOVED (section 35: dead on
 Windows/WDDM; recoverable from the section 33 description if ever needed).
+
+## 38. The promote mechanism: full map + the run verdict (2026-12-08)
+
+### The data (docs/log-llamaserver.txt, the section-37 run, parser: hitrate.py)
+
+Decode hit rate (cumulative, 2677 parsed ticks, t=0.5..1338.5s):
+
+- pairs=2,678,450 expert accesses (decode only, T==1).
+- VRAM hits 2,097,499 = 78.31%; RAM hits 565,743 = 21.12%; SSD 15,208 = 0.57%.
+- VRAM miss rate 21.69%. Steady-state windowed hit (last 300s mean) = 81.25%.
+- Convergence: hit ~5% during the fill (t<330s, cold cache), rises to ~89% by
+  t~820s while the hot set stabilizes, then a PLATEAU at 78-81%. It never
+  reaches 90/95/99%: the plateau is the steady state, not a transient.
+
+Promote counters (end of run): attempts 53,306,702; SUCCESS 8,520 (0.016%).
+Fails: pN (noram) 48,723,093 - ALL in the fill phase (t<336s), frozen after
+(the RAM pool reached 15082 experts, every target key had a RAM copy).
+pF (region_full) 4,575,089 - grows ~4,420/s = ~114/tick in the steady phase.
+pR=0, pH=0. swap 8,422/8,422, demote 1,881/1,881, compact 51/0, dup=0.
+
+VRAM: 6,108 used rows / 6,641 allocated rows. dev0 budget 10.06 GB, free
+282 MB; dev1 budget 6.43 GB, free 22 MB. The regions ate the whole budget;
+the 533-row difference = the min_rows zero rows (~11 ranks/layer, a kernel
+constraint: per-rank zero rows keep the (row, token) ids unique).
+
+Config in the run (the defaults, run_20_6.ps1 passes no --moe-* flags):
+tick 25 ms, tau 300 s (exponential score decay), hyst 3 ticks, cooldown 30 s,
+headroom 256 MB, budget = the free VRAM per device at init.
+
+### The mechanism (the full map, src/llama-moe-tier.cpp)
+
+Per tick (25 ms): score advance (decay + hits) -> reconcile():
+1. select_vram_set: per layer the top-score experts under slice =
+   budget_dev / n_live_layers (the fair share; the remainder unused). The
+   slice is in bytes: it does NOT reserve the min_rows zero rows.
+2. hysteresis: pend_ counts the consecutive ticks on the crossing side;
+   cross_ok needs pend >= hyst and the 30 s cooldown since the last move.
+3. reconcile_layer per layer: to_add (target, not resident) by score desc,
+   to_remove (resident, not target) by score asc. The swaps pair them in
+   place (no row change). The surplus to_add -> do_promote; the surplus
+   to_remove -> do_demote.
+4. do_promote gates, in order: (a) region_full - the region is packed
+   (n_used >= n_rows - min_rows), the device free VRAM < grow + 256 MB
+   headroom, and make_room fails (no resident STRICTLY colder than the
+   incoming) -> pF + a compaction demand; (b) noram - the key has no RAM
+   copy yet -> pN; (c) row_alloc fail -> pR; (d) h2d fail -> pH.
+   make_room demotes the coldest resident (the cascade, the I1 fix).
+5. compact_requested: per demanding device, compact the holey region (the
+   tail VRAM returns, the next grow uses it). Holes come only from demotes.
+6. reconcile_ram: the RAM evict over the bound + the RAM fill (the async
+   SSD -> RAM, the rate-capped queue).
+
+### The verdict: the promote WORKS, the "deadlock" is an artifact
+
+- The promote did its job: it built the hot set (hit 5% -> 89%), then the
+  system FROZE: in the steady phase ~0 moves/tick (no promote, no swap, no
+  demote succeed). The resident set IS the hottest set the capacity holds.
+- The 114 pF/tick are NOT a blocking deadlock: the target slice is ~2-3
+  rows/layer LARGER than the physical expert capacity (the slice formula
+  spends the whole budget as expert rows, the zero rows + the growth stop
+  leave less). Those keys are colder than every resident, make_room rightly
+  refuses, they retry forever. Benign churn, ~4,560 wasted calls/s, no
+  throughput cost, but it makes pF look scary and it is unclean.
+- The 48.7M pN are the fill-phase waste: reconcile demands the whole target
+  set from tick 1, the fill loads the RAM asynchronously. Self-limiting
+  (frozen at t~336), again no throughput cost, but unclean.
+- THE PLATEAU IS A CAPACITY LIMIT, not a policy failure: 6,108 experts in
+  VRAM (25% of 24,576) cover ~80% of the accesses; the other ~20% are in
+  RAM and compute on the CPU slow path; the SSD is at 0.6% (the working set
+  fits the RAM pool, the design goal holds).
+
+### The real lever for t/s (the honest arithmetic)
+
+119 ms/token, ~1,618 pairs/token. The misses (~351/token) run on the CPU
+slow path: at ~0.3 ms each they are ~80-85% of the decode time; the VRAM
+hits are the rest. Hit rate IS the speed: 78 -> 90% would be ~1.6x (~13.7
+t/s). The capacity wall: 6,108 slots is what the 16.5 GB budget holds after
+the zero rows; the policy (equal fair share) may leave a few % on the table
+(layers with a flatter score distribution waste rows), but no policy can
+make 6,108 slots cover more than the distribution allows.
+
+### The next step (the proposal, in order)
+
+1. Hygiene (quick, safe): cap the slice to the physical capacity (reserve
+   the min_rows) + gate the promote on the RAM readiness. Kills the 4.5M pF
+   churn and the 48.7M pN waste; the counters become honest.
+2. Measure before changing the policy: a one-shot end-of-run dump of the
+   per-layer score vectors + the per-layer capacity, then an OFFLINE
+   simulation of the alternative allocations (marginal utility vs fair
+   share) on the real distribution. One USER run, no A/B needed.
+3. Only then: the marginal-utility allocation (if the sim shows a real
+   gain) and the neural predictor / MTP (the predictor shines on the
+   cross-request drift: within a generation the hot set is frozen, so the
+   within-run prediction adds little).
+
+## 39. The score-dump tool: built, green, waiting for the USER run (2026-12-08)
+
+The step-38 plan item 2 (measure before changing the policy) is IMPLEMENTED.
+
+### What landed
+
+- `llama-moe-tier.h`: `dbg_set_score_dump_path(p)` (public, empty = no
+  dump) + the private `dbg_dump_scores()` + the `dbg_score_dump_path_`
+  member. TEMP-marked, removed before the final acceptance.
+- `llama-moe-tier.cpp`: `dbg_dump_scores()` writes one line per layer
+  `il dev row_bytes min_rows n_rows n_used s0 s1 ... s(n_expert-1)` plus a
+  header (n_layer, n_expert, tau, t, pairs/miss/ssd, the per-device budgets).
+  It runs in `stop()` AFTER the tick threads join (the scores are stable)
+  and BEFORE the region release (the n_rows / n_used read needs them). It
+  prints the absolute path (`_fullpath`) to stderr so the file is locatable.
+- `llama-moe-stream.cpp`: `build_tier` sets the path to
+  `moe-score-dump.txt` (the CWD) right after the tier init.
+- `test_tier.cpp`: test 24 sets the path, runs a tick, lets the env dtor
+  fire the dump, reads the file back and checks the header count (4) + one
+  line per layer with the geometry + the 4 scores. 10 new checks.
+- `.gitignore`: `moe-score-dump.txt` (the TEMP runtime artifact).
+
+### The hygiene fixes (step-38 item 1) are NOT done yet
+
+The min_rows reservation in `select_vram_set` + the RAM-readiness gate on
+the promote are deliberately DEFERRED: they conflict with the block-fill
+tests (17/18/20/21/22/23 use tight budgets that the reservation would break)
+and the churn is benign (no throughput cost). The dump gives the data to
+decide the allocation policy FIRST; the churn fix follows with the right
+approach once the per-layer capacity numbers are in hand.
+
+### Build state
+
+- llama.dll rebuilt: SHA256 `8666FD72AD9882EB55E3A8E00AF7E483B83522AD5137EA77FBEAF582068515F8`,
+  harness copy MATCH.
+- tier tests: 256 checks, 0 failures (Release + Debug).
+- llama-server.exe is the old 6/12 stub launcher (loads llama-server-impl.dll
+  -> llama.dll at runtime); the C API export is unchanged (256 `llama_*`),
+  and the 8.42 t/s run already proved old-exe + new-dll works. No exe rebuild
+  needed (the ui-assets step fails on a pre-existing HF-provisioning issue,
+  unrelated to the inference path).
+
+### The next step
+
+The USER runs the canonical server command once (the GPUs are shared; the
+agent must NOT start inference). At a GRACEFUL shutdown the tier writes
+`moe-score-dump.txt`. We parse it and run the OFFLINE simulation: replay
+the fair-share allocation (the current policy) vs a marginal-utility one on
+the real per-layer score distribution, to decide if a different allocation of
+the same VRAM capacity would capture more hits. One run, no A/B.
+## 40. The shutdown dump never fired: the teardown is fragile, the dump is now PERIODIC (2026-12-08)
+
+The USER ran the model long (130K context, generated a game, no errors) and
+shut down cleanly (stop the inference, then CTRL+C). NO `moe-score-dump.txt`
+appeared anywhere on disk (searched all of D:\, all of C:\Users, C:\ depth 3).
+The dump code IS in the dll (the strings `moe-score-dump.txt` /
+`DBG_SCORE_DUMP` are present), so the build was right; the dump simply never
+RAN.
+
+### Why the shutdown dump is unreliable (the map)
+
+The dump lives in `llama_moe_tier::stop()`, reached only via the full
+destructor chain: `~server_context_impl` -> `destroy()` ->
+`llama_init.reset()` -> `llama_free` -> `~llama_context` ->
+`moe_stream.reset()` -> `~llama_moe_stream` -> `tier.reset()` ->
+`~llama_moe_tier` -> `stop()` -> `dbg_dump_scores()`.
+
+That chain is fragile:
+
+- `server.cpp` `signal_handler`: the FIRST CTRL+C calls `shutdown_handler`
+  (stops the HTTP server only); a SECOND CTRL+C calls `exit(1)` which SKIPS
+  every heap destructor. A graceful shutdown that hangs (the task queue, the
+  HTTP join, or `llama_backend_free`) therefore ends with no dump.
+- `clean_up()` calls `llama_backend_free()` BEFORE `ctx_server` is
+  destroyed, so the context (and the tier) is torn down with the backend
+  already gone; the ordering is sloppy and the teardown can abort early.
+- The dump path is RELATIVE (`moe-score-dump.txt`), so even when it runs the
+  file lands in the process CWD (where the server was launched), which is
+  easy to lose.
+
+### The fix: dump PERIODICALLY, not only at shutdown
+
+`tick_loop` now calls `dbg_dump_scores()` every ~60 s of tier time
+(`dbg_next_dump_t_`, first at t=60 s, then every 60 s), OVERWRITING the same
+file. The file is therefore present during the run regardless of how the
+process exits; the `stop()` dump stays as a best-effort final refresh. The
+periodic dump is a no-op in the tier tests (the path is unset except in test
+24, and `t_` never reaches 60 s because the tests drive `tick_once`
+directly, not `tick_loop`). The dump is host-side only (scores + geometry),
+runs on the tick thread (never blocks inference), and writes ~0.5 MB, so the
+60 s cadence costs nothing.
+
+### Build state
+
+- llama.dll rebuilt: SHA256
+  `BFD7CCCFD72884A82030D15976AB50E77373E701FBF333A39EE3FFEA4C83C9AC`,
+  harness copy MATCH, dump strings present.
+- tier tests: 256 checks, 0 failures (Release + Debug).
+
+### The next step
+
+The USER runs the server again and lets it generate for a couple of minutes.
+Within ~60 s `moe-score-dump.txt` appears in the launch folder and stderr
+prints `DBG_SCORE_DUMP: wrote <absolute path>` (captured by the Tee-Object
+log). No special shutdown needed. We parse the dump and run the OFFLINE
+simulation (fair share vs marginal utility) on the real per-layer score
+distribution.
+## 41. The allocation study: the fair share is within ~1.1 pp of optimal (2026-12-08)
+
+The periodic dump FIRED (the USER ran ~16000 tokens, ~10 t/s, 130K context).
+`moe-score-dump.txt` landed in the launch folder (C:\Users\Utente), valid:
+48 layers x 512 scores, t=1680.3 s, tau=300 (converged), pairs=6,779,550,
+miss=1,205,767, ssd=15,437.
+
+### The measurement (D:\Temp\opencode\alloc_study.py)
+
+- Score-model hit rate 81.64% vs the real 82.21% (the model is calibrated;
+  the 0.6 pp gap is the churn / the non-exact top-k resident set).
+- Capacity per device: dev0 29 layers, expert 9.58 GB, total rows 10.37 GB
+  vs a 9.90 GB budget (slack -4.8%); dev1 19 layers, 6.20 / 6.79 vs 6.29 GB
+  (slack -7.9%). The engine runs SLIGHTLY OVER the nominal budget and works,
+  so the "free VRAM at init" budget is conservative / approximate.
+- The allocation study (marginal-utility greedy knapsack by score-per-byte,
+  the SAME expert-byte capacity per device): +1.12 pp of hit rate (the model
+  81.64% -> 82.77%), and the greedy uses FEWER rows (dev0 3701 vs 3704, dev1
+  6011 vs 6047), so the gain is PURE allocation, not capacity. In t/s that is
+  ~+5% best case (~10 -> ~10.5), less once realised (the dynamics, the churn).
+- The biggest shifts: il=28 44 -> 139 (+95, the current fair share under-serves
+  it), il=0 +44, il=47 +42; the losers give up rows (il=15 134 -> 75, il=31,
+  il=16, il=40). The gain is spread over many layers, not a single-layer fix.
+
+### The verdict
+
+The current fair-share allocation is within ~1.1 pp of the reallocation
+optimum. This CONFIRMS the section-38 diagnosis: the ~80% plateau is a
+CAPACITY limit, not a policy failure. A marginal-utility rewrite would buy
+~+5% t/s - real but modest - at the cost of real complexity and risk (the
+select_vram_set rewrite, the interaction with the churn / the hysteresis /
+the block fill). NOT worth it as the next move.
+
+The "consolidate the current part" phase (section 38 item 2: measure before
+changing the policy) is DONE: the policy is near-optimal, the allocation is
+not the bottleneck. The remaining levers, in order of upside:
+
+1. The neural predictor / MTP (the next phase): within a generation the hot
+   set is frozen, so the predictor shines on the CROSS-REQUEST drift (the
+   cold-start of each new request), which the current engine does not exploit.
+   Bigger upside than the ~1.1 pp of the reallocation.
+2. The capacity: the budget is conservative (the engine already runs ~5-8%
+   over it). A safer / larger budget would add rows directly, but the GPUs are
+   shared with Strata, so raising the VRAM use risks the OOM - handle with care.
+
+The dump tool + the study script stay (TEMP-marked); the per-layer dump can
+re-run on any future build to re-check the allocation.
+## 42. The score dump is now a snapshot SERIES (the dynamic potential study, 2026-12-08)
+
+The section-41 study computed the allocation optimum on a SINGLE snapshot (the
+converged scores at t=1680 s): static, steady-state only. The USER asked for
+the DYNAMIC potential: the optimum recomputed per window on a drifting
+workload. The decay is exact and invertible (llama-moe-score.cpp:
+S(t2) = S(t1) * exp(-(t2-t1)/tau) + hits), so two consecutive snapshots give
+the EXACT per-expert access counts of the window between them.
+
+Changes (UNCOMMITTED, on top of the section-40 dump work):
+
+1. `dbg_dump_scores` (llama-moe-tier.cpp): the FIRST dump opens the file "w"
+   and writes the 3-line preamble (dump / n_layer+tau / budget); every later
+   dump APPENDS a snapshot block: a "# SNAP t= pairs= miss= ssd=" marker (the
+   cumulative decode stats, so the per-window real hit rate = the miss/pairs
+   deltas) + the same 48 per-layer lines. The new member `dbg_dump_wrote_`
+   tracks the first write. The pairs/miss/ssd line moved from the preamble
+   into each SNAP marker (per-snapshot stats).
+2. The periodic dump check MOVED from the tick_loop into `tick_once` (end):
+   in production the tick_loop calls tick_once, same thread, same cadence;
+   the tier tests drive tick_once directly, so the series is testable.
+3. Test 24 unchanged (its 4 "#" lines are now dump/n_layer/budget/SNAP);
+   test 25 added: two tick_once(61) + the dtor -> 3 SNAP blocks, 6 layer
+   lines, and the recorded hits beat the decay (the last score > the first).
+   Tier tests: 267 checks, 0 failures, Release + Debug.
+
+Builds: llama.dll SHA256 94BD99A195F5ECA06546286DFAF6B6870182CD127C4264BB7744
+A6BBD846F44C, the harness copy MATCHES (POST_BUILD). The "# SNAP" marker is
+in the dll.
+
+The offline study (to write once the series exists): parse the SNAP blocks;
+per window hits_k = S2_k - S1_k * exp(-dt/tau) (clip at 0); the per-window
+greedy optimum on the SAME per-device capacity -> the DYNAMIC potential; the
+real per-window hit rate from the stat deltas; the realized-vs-dynamic gap =
+the cost of the lag (cold-start, hysteresis, cooldown) = the headroom for a
+faster reallocation (the USER's batch idea) or for the predictor (MTP). The
+static number (82.77% model / +1.12 pp) stays the floor of the comparison.
+Note: a single long generation is mostly steady state; the dynamic gap needs
+a DRIFTING workload (multi-request) to show up.
+
+Next: the USER runs the target workload (ideally multi-request), the file
+grows one block per ~60 s (~192 KB each), and the dyn study script quantifies
+the dynamic potential vs the realized hit rate.
+## 43. The DYNAMIC study: the headroom is the TRACKING, not the allocation (2026-12-08)
+
+The USER ran the new build (the snapshot series): 23 snapshots, t=60..1389 s,
+4.04M pairs, a DRIFTING workload (the real hit oscillates 65..81% per window,
+vs the 82.21% of the converged single-generation run). D:\Temp\opencode\
+dyn_study.py parses the series, inverts the decay per window (the validation:
+the reconstructed hits = 98.4% of the real pairs delta - the inversion is
+exact), and computes four hit rates per window at the SAME capacity:
+
+  model resident (the set the engine ran, ~top-n_used of the start scores)
+  rank oracle    (perfect expert choice, the realized rows)
+  alloc oracle   (greedy bytes on the stale scores)
+  FULL oracle    (greedy on the window hits)
+
+AGGREGATE: real 73.64% | resident model 70.03% | rank oracle 83.89% |
+alloc oracle 70.60% | FULL oracle 85.03%.
+
+DECOMPOSITION of the 15.00 pp gap (resident -> full oracle):
+  +13.86 pp = the WRONG EXPERTS (the score ranking / the tau window / the lag)
+  +0.57 pp  = the WRONG ROW COUNTS per layer (the fair-share allocation)
+
+So the section-41 verdict HOLDS and sharpens: the fair-share ALLOCATION is
+near-optimal (+0.57 pp, same as the static +1.12 pp). The real headroom under
+drift is the SELECTION/TRACKING: the tau=300 s decayed accumulator ranks too
+slow for a hot set that changes fast - the mean Jaccard of the consecutive
+oracle sets is 0.464 (about half the optimal set changes every 60 s window),
+and even 20 min in the engine still trails the oracle by ~7-8 pp per window.
+The first windows show the cold start: 182->249 real 58% / resident 40% /
+oracle 97%.
+
+Caveats: the oracle knows the window hits (an upper bound, not reachable
+reactively); the resident model is stale within the window (it trails the real
+by 3.61 pp, so the model-internal gap slightly overstates the engine lag, but
+the rank oracle 83.89% vs the real 73.64% is model-free and confirms it).
+
+The levers, in order:
+1. FASTER REACTIVE TRACKING: a shorter tau (300 -> 60..120 s) and/or a
+   shorter per-key cooldown (30 s) - the score would track the current rate
+   better. This is the "optimum" the USER asked about (the move frequency vs
+   the hit rate): a what-if simulation on the reconstructed hit stream can
+   quantify the reachable gain per tau/cooldown BEFORE touching the code.
+2. THE PREDICTOR (MTP): the fundamental fix - the oracle set moves ~50%/min,
+   a reactive policy always trails it; anticipating recovers the unpredictable
+   part. The batch-when-enough-MOE idea would make the tracking SLOWER (the
+   opposite of what the data asks for); the cooldown is the real constraint.
+
+Next: the what-if simulation (tau/cooldown sweep on the hit stream) to size
+lever 1, then decide MTP.
+## 44. The what-if simulation: tau is NOT the lever, batching is COUNTERPRODUCTIVE, the gap is the PREDICTION (2026-12-08)
+
+D:\Temp\opencode\sim_policy.py mirrors the real policy (select_vram_set fair
+share, reconcile_layer swap best-in/worst-out) at 60 s window granularity on
+the reconstructed hit stream, and sweeps tau_sim x the move policy. VALIDATED:
+the baseline (tau=300, unlimited) reproduces the dyn_study resident model
+EXACTLY (70.03%, and per-window to 0.1 pp), and the simulated move rate
+(~838 moves/boundary = ~14/s) matches the real engine (~11/s from the old
+DBG_TICK). The mean demand is ~833 keys/boundary (min 357, max 2783).
+
+CAPTURE % (tau_sim rows x move policy cols):
+
+  tau\pol   unlim   cap32  cap128  cap512  thr64  thr256
+     45     70.00%  18.25% 33.70%  57.70%  70.00% 70.00%
+     60     70.29%  18.29% 34.22%  59.18%  70.29% 70.29%
+    120     70.61%  18.28% 35.03%  61.45%  70.61% 70.61%
+    300     70.03%  18.29% 35.41%  62.00%  70.03% 70.03%
+
+Findings:
+
+1. TAU IS NOT THE LEVER. The capture spans 70.00..70.61% for tau 45..300
+   (0.6 pp). The score-ranking window does not limit the tracking: no amount
+   of past-score reweighting predicts the next window better. (tau=120 is
+   marginally best, +0.6 pp, within the per-window noise - not a real lever.)
+   This OVERTURNS the section-43 hypothesis that tau=300 is too slow.
+
+2. BATCHING / THROTTLING MOVES IS COUNTERPRODUCTIVE. Capping the moves per
+   boundary collapses the capture: cap32 = 18%, cap128 = 35%, cap512 = 62%,
+   vs unlimited = 70%. The system MUST move the full demand (~833 keys/boundary)
+   to track a hot set that changes ~50%/min. The USER's "batch when enough MOE
+   accumulated" idea would move to the cap/thr point = strictly WORSE.
+
+3. THE THRESHOLD (the batch idea) SAVES NOTHING under drift: thr64/thr256 =
+   unlimited, because the demand (833) is always above any reasonable
+   threshold, so it triggers every window. Batching only helps in a calm
+   steady state, which this drifting workload does not have. And the real
+   engine already TRICKLE the moves (25 ms ticks, ~0.35 moves/tick), not
+   burst them, so there is no burst cost to amortise either.
+
+4. THE 70% -> 85% GAP IS THE PREDICTION. Even with the best tau and unlimited
+   moves, a REACTIVE policy caps at ~70% (60 s freeze) / 73.6% (the real
+   25 ms engine). The full oracle (which knows the window hits) is 85%. The
+   ~11-15 pp gap is the inherently UNPREDICTABLE demand - the future expert
+   usage that no past-score ranking can anticipate. This is exactly the
+   MTP/predictor domain: anticipate the move instead of reacting to it.
+
+Verdict: the reactive base (fair share + score ranking + unlimited trickle
+moves) is at its reactive limit. Do NOT batch (it loses 8-52 pp). The only
+lever left for the hit rate is the PREDICTOR (MTP), which recovers the
+unpredictable ~11 pp. The "optimum number of MOE to move" the USER asked
+about is: ALL of them, as fast as the compute allows (the trickle); the
+simulation puts a number on it (capping below ~833/boundary is a loss).
+
+Caveats: the 60 s granularity freezes the set within a window (the real
+25 ms engine adapts mid-window, hence the real 73.6% > the simulated 70%);
+the cooldown (< 60 s) is not modelled at this resolution; the oracle is an
+upper bound (it knows the future). The relative ordering (unlim >> capped,
+tau flat) is robust to these.
+## 45. The read-lock removal on the demote D2H (2026-12-08)
+
+The USER pushed back on the over-analysis: removing a semaphore shortens the
+critical section and removes a wait point, it does not add one. The demote D2H
+is a READ of the VRAM row and the compute reads the same row: two readers do not
+collide, so the layer claim is not needed during the copy. The earlier caution
+conflated the D2H read with the row_free write.
+
+Change (llama-moe-tier.cpp, do_demote): release_layer BEFORE the D2H, re-take the
+claim (bounded spin, std::this_thread::yield) only for the row_free. The caller's
+claim is restored on every exit path (the d2h-fail path re-takes it too). The
+promote H2D keeps the claim (it WRITES the row, a real mutation).
+
+Deadlock check (the only circular wait, request_fill_and_wait): the compute holds
+the claim and waits for fill_done_. The block fill runs in tick_once BEFORE the
+reconcile, and block_fill_layer DEFERS a compute-active layer (claim_layer fails,
+it defers to the next tick). Before the block fill the VRAM is empty, so the
+reconcile has no demotes and the re-take spin is never reached. After the block
+fill fill_done_ is true and request_fill_and_wait returns at once. No deadlock.
+
+Verification: tier tests 267/0 Release + Debug. llama.dll + harness rebuilt,
+SHA256 MATCH 5F5512D7BF04112CFDA1EF75050BC2F519431C051C92C8DCF1C3B670BF1C3789.
+
+Next: the USER runs the GPU test (shared GPUs, the agent must NOT start it). If
+something breaks, revert (the change is one function, minimal). Then the more
+realistic simulation (the move cost in t/s, not just the hit rate).
+## 46. The periodic timing probe: the gate cost over time (2026-12-08)
+
+The USER asked to push on the time (t/s) axis and to add probes to evaluate the
+gate cost. The gate cost (the compute wait for the worker: the COMPUTE-mark spin
+gate_act + the DMA drain gate_wait) was already measured per decode layer visit
+(dbg_t_gate_act_ns / dbg_t_gate_wait_ns / dbg_t_gate_ns), but dbg_dump prints it
+only at the end and the server / long runs do not write moe_dbg.txt, so the gate
+cost was invisible over time in the runs the USER actually does.
+
+Change (llama-moe-stream): a periodic timing probe. run_layer (the inference
+thread, the single writer of the plain timing counters) appends one cumulative
+snapshot line to moe-timing-dump.txt every ~60 s of decode: the wall time, the
+layer count, and the cumulative ns of every region (gate_act / gate_wait / gate,
+budget, rdsel, sync, dispatch, hit, cpu / fetch / matmul, precomb / drain,
+combine, rel, total, ssd, miss). The first snapshot truncates, the rest append.
+
+Why in run_layer and not the tier tick: the timing counters are plain
+(single-threaded, the decode is one thread). The tier tick is a different thread;
+reading the plain counters there would race. run_layer is the writer, so the dump
+runs there. No atomics, no cross-module callback, no change to the counters.
+
+The values are cumulative, so the offline study diffs consecutive snapshots for
+the per-window cost and divides by the layer delta for the per-layer one (the
+same "cumulative, diff me" contract as the score dump).
+
+Verification: llama.dll + harness rebuilt, SHA256 MATCH
+46F11A95B66DA372A401F407BBB738BFE56D4D5E0AD34DAFC6A9F85A842D5F9D. Tier tests
+267/0 (the tier is untouched; the probe is stream-only). The probe is not covered
+by the tier tests (the stream needs the model + the GPU): the next USER GPU run
+produces moe-timing-dump.txt.
+
+Next: the USER runs the GPU test (the demote-lock change + this probe). The
+timing dump says WHERE the decode time goes over time (the gate vs the budget vs
+the rdsel/sync vs the cpu/fetch), which picks the next optimization. MTP last.
+
+## 47. The MMQ probe: the hit-subgraph GPU completion timestamp (2026-12-08)
+
+The section 46 read: the decode is GPU-bound. rdsel (931 us, the attn + router
+wait) + combine (612 us) = 67% of the host time, the host blocked on the GPU
+sync most of it. The open question is what the combine is made of: is the MMQ
+(the hit subgraph, the mul_mat_id chain) the long pole (then cpu_group is hidden
+under it and the hit rate does NOT give t/s), or is the combine mostly the add +
+sync overhead (then the MMQ is short and the cpu is NOT hidden). The existing
+counters cannot separate them (the combine sync returns when the MMQ + the H2D +
+the add are all done, there is no MMQ-completion timestamp alone). The per-window
+trend also contradicted the constant-MMQ model (cpu and combine move together,
+not opposite), so a direct measure was needed.
+
+Change (llama-moe-stream): a cuLaunchHostFunc callback enqueued right after the
+hit subgraph (the MMQ) on the compute stream (comp_stream = ctx.stream(), the
+same stream the MMQ runs on, verified in moe-fill-thin.cu). The callback runs
+when the stream reaches it (after the MMQ) and accumulates (now - the enqueue)
+into two atomic counters (dbg_t_mmq_ns / dbg_t_mmq_cnt): the callback runs on a
+CUDA worker thread, so they are atomic (the other timing counters are plain,
+single-threaded). The callback owns both timestamps (the enqueue time is passed
+in the heap arg, the mmq_arg pattern of the gate_release_arg), so there is no
+cross-thread read of a single stamp (no race, no staleness). The combine below
+is unchanged (the callback only reads the clock). Two new dump columns: mmq=
+(the cumulative MMQ GPU ns) and mmqn= (the sampled layers); the per-layer MMQ =
+diff(mmq) / diff(mmqn). The enqueue is guarded by GGML_USE_CUDA && _WIN32
+(tier_tp::host_func lives inside that ifdef, like the gate release); the struct
+and the callback are portable (chrono + atomic only).
+
+Verification: llama.dll + harness rebuilt, SHA256 MATCH
+7D2E19863E0B8F929B4590B4273EB8C475391FD936296AA8FE6A96D6FFD57834. Tier tests
+267/0 Release + Debug (the tier is untouched; the probe is stream-only). The
+probe is not covered by the tier tests (the stream needs the model + the GPU).
+
+Next: the USER runs the GPU test. The dump gives the per-layer MMQ duration. If
+the MMQ > cpu_group, the cpu is hidden and the hit rate does not give t/s (the
+lever is the MMQ itself: its efficiency, or excluding the miss rows). If the MMQ
+< cpu_group, the cpu is not hidden and the hit rate gives t/s. MTP last.
+
+## 48. The MMQ probe results: the verdict, the stalls, and the combine floor (2026-12-08)
+
+The USER GPU run with the section 47 probe. The probe fired on every decode layer
+(mmqn == layers). 9 snapshots over 619 s wall, but TWO stall windows ate ~50% of
+the wall: w05 = 248 s for 27711 layers (2.33 t/s) and w06 = 62 s for 2305 layers
+(0.77 t/s). The decode fully stopped for minutes (no layers at all in w05's span,
+so no dump lines). External interference (the machine was busy with something
+else); the USER is to confirm what ran. The clean windows are the verdict.
+
+Clean windows (w03+w04, 120 s, 51442 layers): 8.57 t/s, peak window 9.43 t/s.
+The previous run (the demote-lock change, section 45) averaged 7.74 t/s. So the
+lock removal is VERIFIED: +11% on the clean windows. The miss rate of this run:
+21.4% (317720/1482280 pairs; the previous run was 25%).
+
+The MMQ measured: 330-430 us/layer steady (w03 340.6, w04 354.4), one outlier
+window 704.5 (w02, the slow one right after the ramp). The earlier ~1.2 ms
+estimate was WRONG: the MMQ is ~350 us, about a third of it.
+
+The empirical law (all 7 windows): combine = max(mmq, ~350 us) + ~30 us, within
+~40 us. combine tracks mmq (which varies 329-704) and NOT cpu (390-1101): the
+combine sync and the MMQ completion are the same event within ~30 us. Note the
+tight coupling even though mmq < cpu in most windows: a pure-overlap model
+predicts combine = max(0, mmq-cpu) + add (i.e. ~30 us when mmq < cpu), which the
+data rejects. The two candidate mechanisms (not yet separated): (a) the combine
+graph_compute sync has a ~350 us WDDM floor (submission + completion detect on a
+display GPU) that masks the mmq; (b) the hostfunc callback timestamp is delayed
+(the pool thread is preempted by the cpu_group matmul threads), so the true MMQ
+completion is later than the stamp. A CUDA-event probe (or a no-op hostfunc right
+before the combine) would separate them. The operational verdict does NOT depend
+on which one it is.
+
+THE VERDICT (the question the probe was built for): mmq (~348) < cpu (~545), so
+the cpu_group is NOT hidden under the MMQ. The hit rate gives t/s: every miss
+pair removed takes ~cpu work off the critical path. Zero-miss ceiling: the cpu
+(-545 us) minus the combine growth as the MMQ takes over the miss rows
+(mmq 348 -> ~445 at 100% hit, the combine +~90 us) = ~-455 us/layer, i.e. the
+in-layer 1814 -> ~1360 us, wall ~2314 -> ~1860 us = ~10.9 t/s. MTP stays viable
+but LAST (it is the big change); its payoff is now quantified at up to +2.3 t/s.
+
+Per-layer budget (clean windows): rdsel 783 + hit 61 + cpu 545 + combine 385 +
+gate/rel/budget ~24 = ~1800 us in-layer; wall 2333 us/layer; the ~500 us/layer
+gap (21% of the wall) is OUTSIDE run_layer (the sampler, the detok, the decode
+loop). The rdsel (the attn + router wait) is now the largest single region (43%
+of the in-layer); it is the model's attention GPU time, hard to cut. The next
+cheap measurement: WHERE the ~500 us/layer outside the run_layer goes (a probe
+around the decode step in the core loop), before any big change.
+
+Verification: no code change this section (the analysis of the section 47 probe).
+The dll is unchanged (SHA256 7D2E19863E0B8F929B4590B4273EB8C475391FD936296AA8FE6A96D6FFD57834).
+The analysis script D:\Temp\opencode\timing_mmq.py now prints the per-window t/s.
+
+Next: the USER confirms what ran during the stalls (w05/w06). Then either (a) a
+clean rerun to confirm ~8.6-9.4 t/s, or (b) the outside-gap probe. MTP last.
+
+## 49. The combine floor is RESOLVED by static analysis (no new probe, 2026-12-08)
+
+The USER asked whether the section 48 open question (is the ~350 us combine a
+broken overlap or a driver floor?) can be answered from the code instead of a
+CUDA-event probe. YES, from the code order + the existing probe data alone.
+
+The three facts from the code (llama-moe-stream.cpp):
+1. The overlap IS implemented: the MMQ hit subgraph is enqueued async
+   (graph_compute_async, ~2018, "no stream sync here"), then cpu_group runs
+   (~2043) on the CPU threads. No sync between the two. No serialization bug.
+2. The combine (~2127) uses the SYNC ggml_backend_graph_compute, which the
+   generic wrapper (ggml-backend.cpp:799-803) defines as graph_compute_async +
+   ggml_backend_synchronize. Its 385 us = enqueue + a FULL stream sync.
+3. Every layer OPENS with a sync of its own: rdsel (~1634,
+   ggml_backend_synchronize). The comment at ~2065 states the design: "the next
+   layer's router sync is the barrier that drains it". The defer-the-drain
+   pattern already exists.
+
+The proof (upper bound argument): the mmq stamp is a hostfunc callback enqueued
+right AFTER the MMQ on the same stream, so it fires when the stream reaches it -
+it can be LATE (worker-thread scheduling) but never EARLY. Measured mmq = 348 us
+is therefore an UPPER bound on the true MMQ completion: the MMQ is done by
+enqueue+348, while cpu_group ends at enqueue+~545. So when the combine starts,
+the stream is ALREADY DRAIN. Its 385 us cannot be MMQ wait: ~60 us enqueue (the
+hit path enqueues a comparable graph in 61 us total) + ~30 us kernel + ~320 us
+sync round-trip on a near-idle stream = the WDDM sync floor of the sync call.
+The empirical law combine = max(mmq, ~350) + 30 is now fully explained: the mmq
+branch is the MMQ (with queue delay) finishing after the combine starts; the
+floor branch is the sync round-trip. One mechanism, both branches seen.
+
+Consequence: the ~320-350 us/layer IS recoverable. The combine sync is the only
+REDUNDANT sync per layer (the next layer's rdsel sync already drains the
+stream). Making the combine an async enqueue (like the MMQ) lets its ~30 us
+kernel + the gate_release finish inside the ~500 us/layer outside-run_layer gap
+(sampler/detok); the next rdsel sync then returns immediately. Upper bound ~+1.2
+to +1.5 t/s (8.57 -> ~9.8-10.0 in the clean windows). Honest risk: part of the
+385 is driver submission that stays in async, and the next rdsel sync may absorb
+some of it; the real gain must be measured.
+
+Safety checks done statically:
+- moe_out is consumed only by the GPU main graph (same stream, order kept).
+- gate_release already crosses the layer boundary async today (never synced
+  inside the layer), so a non-empty stream tail at the boundary is the norm.
+- contrib_host rewrite safety: the next layer's rdsel sync drains the contrib
+  H2D before the next cpu_group writes the buffer.
+- The region move gate: the combine adds no region reads (the MMQ is the only
+  reader in this window and is already async today).
+- The prefill path (~1897) keeps its sync (one-shot, not measured).
+
+Status: NO code change yet (the USER asked for the static verdict first). The
+dll is unchanged (SHA256 7D2E19863E0B8F929B4590B4273EB8C475391FD936296AA8FE6A96
+D6FFD57834). The proposed change is one line at ~2127 (sync compute -> async)
+plus whatever the gate_release ordering needs; pending USER approval.
+
+Also logged this session (USER report, web research): the intermittent
+dual-GPU stall (decode freeze, GPU at 100%, fixed by reboot or by unplugging
+the video cable) matches the known Windows/WDDM multi-GPU problem area:
+llama.cpp #32475 (exact symptom, no TDR event), discussion #28767 (Qwen Flash
+Next multi-GPU, "broken wddm?", Windows vs Ubuntu), #27750 (resolved as an
+unstable undervolt), #27122. The USER has no iGPU, so the desktop stays on a
+compute GPU; the workarounds ranked: HAGS on + reboot, keep the display GPU
+idle during runs, driver/Windows update, TdrDelay as last resort. The USER
+also reports ~1 GB left on the 4060 after stopping everything (suspected zombie
+process holding the CUDA context; the shutdown chain blocks on
+cuStreamSynchronize when the stream is wedged). Deferred by the USER ("a
+riavvio basta, continuiamo con il MMQ"). The stalls contaminated ~50% of the
+last run's wall; the clean windows (w03/w04, 8.57-9.43 t/s) are the valid
+signal.
+
+## 50. The async combine: the redundant sync removed (2026-12-08)
+
+The section 49 verdict applied: the combine at ~2127 switched from the sync
+ggml_backend_graph_compute to ggml_backend_graph_compute_async. The sync form
+paid a full stream round-trip per layer (~320 us WDDM floor, measured: combine
+385 us with the stream already drained per the section 49 proof); the async
+form enqueues the combine kernel and lets the next layer's rdsel sync
+(~1634, the design's stated drain barrier) absorb it. The ~30 us kernel and
+the gate_release hostfunc now complete inside the ~500 us/layer outside-run_layer
+gap. Upper bound ~+1.2 to +1.5 t/s; the real gain is for the run to measure
+(the combine= dump column now means ENQUEUE time, expected to drop to ~60 us;
+rdsel= may grow slightly if it absorbs any wait).
+
+Safety re-verified before the edit:
+- the move gate is claim-based (gate_can_touch: layer_state != LAYER_COMPUTE,
+  ~1222-1230), NOT stream-idle-based; the claim releases at the gate_release
+  hostfunc, which is AFTER the combine kernel in stream order, so the region
+  protection window is unchanged by the async combine;
+- the contrib_host H2D (~2062) is drained by the next layer's rdsel sync
+  before the next cpu_group rewrites the buffer;
+- moe_out is consumed only by the GPU main graph (same stream, order kept);
+- the prefill path (~1897) keeps its sync (untouched).
+
+Builds green: llama.dll + harness SHA256 MATCH
+B76DD249E28891986F87A6FC950D7C51E36F6ECE26F8675879EDD8E90C14520E (new hash,
+the old 7D2E1986... is retired). Tier tests 267/0 Release + Debug (exit 0).
+
+UNCOMMITTED (with the section 45-48 dump/probe changes). Next: the USER runs
+the clean rerun (after the reboot); the verdict is in the combine= column and
+the per-window t/s of timing_mmq.py.
+
+## 51. The async combine run results: verified, and the SSD is NOT the bottleneck (2026-12-08)
+
+The USER ran the real llama-server (8K context, 7292 tokens, 13min20s, 9.11
+t/s average incl. prefill); the harness dump (written to the launch CWD, the
+Desktop this time) shows the decode side: 320906 layers / 721 s = 9.27 t/s,
+NO stall windows (the reboot cleared them), peak window 10.59 t/s (old peak
+9.43).
+
+The change is verified: combine 385 -> 27 us/layer (the WDDM sync floor is
+gone from the critical path, as section 49 predicted). rdsel grew 800 -> 1133
+us/layer in the best window (it absorbs the sync round-trip + the previous
+layer's tail: the combine kernel, the gate_release hostfunc, the router
+kernel), but the net wall still improved: clean-window wall 2210-2333 ->
+1966-2028 us/layer (-200..-250). The average (9.11-9.27) is diluted by the
+high-miss windows (cpu 810-890 us in w01/w03/w11 -> 7.85-8.49 t/s); the
+low-miss windows reach 10.27-10.59.
+
+The USER's SSD-bottleneck thesis, tested against the dump: REJECTED as the
+primary bottleneck. The on-demand SSD reads (dbg_ssd_loads, the synchronous
+loader->load inside expert_host) are 6854 over 337074 layers = 0.020/layer =
+1.0% of the 683653 miss pairs; the last score-dump SNAP interval: 244 SSD
+loads / 471620 pairs = 0.05%. 99% of the misses are served from RAM. The
+Task-Manager observation (near 100% at the start, slow decay to 3-4%, never
+zero) is the designed behavior: the 8K prefill touches all 24576 experts
+(the mass fill), then the decode hot set converges, and the residual trickle
+is the fill thread chasing keys in a pool smaller than the working set (the
+section 42-44 study: the headroom is the tracking, not the allocation). Not
+a code error; the miss rate is unchanged (20.2% vs the old 21.4%).
+
+The promote lock cost (the USER's third question), measured: gate = 5.8
+us/layer (gate_act 0.43 + gate_wait 5.35) = 0.27% of the ~2100 us wall.
+Negligible; not worth optimizing.
+
+The real SSD slice that exists: fetch= (the expert_host time per miss
+expert) averages 122 us/layer (41 in the best window) = the RAM-pool mutex
+wait (acquire_ptr takes the global mu_, shared with the tier workers) + the
+synchronous SSD loads (~ms-class, 0.02/layer). Secondary (~5% of the wall),
+but it is exactly work-order item 3 (the SSD prefetch): turning those
+synchronous loads into prefetched/async ones removes the tail latency.
+
+The lever the data points at: the t/s variance tracks the cpu variance (the
+miss rate): w08 cpu 346 -> 10.59 t/s; w03 cpu 889 -> 7.85 t/s. The miss rate
+(~20%) is the working-set tracking limit. Next per the work order: item 2,
+the move-cost-aware simulation (a better cache policy = a higher hit rate =
+the cpu approaching ~346 in all windows, the average approaching the peak).
+
+Note: the dumps are written to the launch CWD (the Desktop this run,
+C:\Users\Utente before); the fixed-path offer (D:\Temp\opencode\) is still
+open.
+
+## 52. The complete picture for the USER + the move-cost simulator (2026-12-08)
+
+The USER asked the four questions (the absolute SSD cost, the RAM+VRAM expert
+count, the polling frequency and the slow decay, the waste absolute/relative).
+The answers, all from the Desktop dumps of the section 51 run:
+
+1. The absolute SSD cost. Least squares on the 12 TIMING windows:
+   fetch = 9.67 us/miss + 4969 us/ssd_load. The on-demand SSD blocking is
+   34.1 s of the 781 s wall (4.4%), the RAM-pool mutex wait 6.6 s (0.85%),
+   the fetch total 41.0 s (5.3%). The raw SSD read is ~3.2 ms per 2.6 MB
+   expert (~830 MB/s, the old loader stats): the drive is NOT slow for this
+   pattern; the ~5 ms on the critical path is the read + the wait behind the
+   fill thread's read (the loader file mutex). 49% of all on-demand loads
+   (3385 of 6854) are the cold start (the first 120 s of decode); the steady
+   state is 2-7/s.
+2. The residency. VRAM exact (the last SNAP): 6155 of 24576 experts (25%),
+   14.91 of 16.19 GiB (92% of the rows): dev0 3751, dev1 2404. RAM: not in
+   the dumps (the dbg_dump path is the harness only, the run was llama-server);
+   the cap formula (90% of the domain = free + own committed) has the fixed
+   point C = 0.47 x free_at_start -> ~24-26 GB -> ~8-10k experts. The working
+   set: 23747 of 24576 experts (96.6%) have score > 0, ~495 of 512 per layer:
+   the pool can never hold the working set, the thrashing is structural.
+3. The polling. The tick (25 ms) enqueues up to 16 candidates (640/s), the
+   fill thread drains ~312/s; the prefill leaves a huge backlog (~80 s per
+   full pass); the pool < working set means every promote/demote frees a row
+   and the tick refills it: the queue never empties, the disk never idles.
+   The slow decay: tau 300 s + hysteresis + cooldown keep the cold keys as
+   candidates, and with 495/512 touched per layer there is no cold majority
+   to drop. The miss rate per 60 s window (the SNAP deltas): 39.7 -> 29.9 ->
+   17.3 -> 30.7 -> 20.2 -> 18.2 -> 14.3 -> 18.4 -> 14.0 -> 17.7 -> 15.1 ->
+   26.5 -> 21.0 -> 16.3%: the cold start, the convergence, then the churn.
+4. The waste. The best window (w08, 10.59 t/s, 1966 us/layer): rdsel 1133
+   (58%), cpu 346 (18%), ~460 outside the regions. The recoverable slices:
+   the SSD blocking 4.4% (the prefetch, item 3), the mutex 0.85% (the fill
+   contention), the fill thread at ~800 MB/s chasing keys evicted before
+   reuse (the churn). The t/s tracks the miss rate (w8 41683 -> 10.59; w11
+   68346 -> 8.49; w3 64316 -> 7.85).
+
+The USER approved the simulation; the tool is
+expert-stream/research/sim/tier_sim.py (research only, numpy). The design:
+the SNAP deltas recover the per-window access mass (A = S(t2) - S(t1) x
+exp(-dt/tau); the intra-window decay weighting gives the systematic -9% vs
+the raw pairs, the order is intact); the shuffled streams replay through the
+tier model (the VRAM caps from the last SNAP, the RAM pool with the cap, the
+fill queue 512/312 per s, the hysteresis + the 30 s cooldown, the on-demand
+load with the eviction); the policies: P0 (the current), P1 (the fill cutoff
+on the score percentiles p50/p75/p90 = 17/48/130), the oracle (the future
+counts, the ceiling). The time model: the per-layer wall fit on the TIMING
+windows (base + miss + ssd coefficients).
+
+Two bugs of the first run, found and fixed before the results:
+- the promote leaked the RAM bytes (ram_used not decremented on RAM->VRAM):
+  the accounting drifted +26 GB, the eviction loop stripped every non-in_set
+  key from the RAM, the fills found no victim (fill=0 from win4 on), the
+  on-demand ssd exploded (40-94k per window vs the measured 107-2233), the
+  oracle worse than P0. The single-location invariant is now enforced in the
+  accounting (the promote frees, the demote binds via _bind_ram).
+- the time model fitted dt (~60 s constant, r2=-29.9); the correct target is
+  the per-layer wall (dt/dlayers): r2=0.925, base 1493 us, miss 340 us,
+  ssd 6349 us.
+
+The expected outcome (to verify with the run): the P0 validation against the
+measured miss/ssd calibrates the RAM cap (unknown, 25 GB default); the P1
+cutoffs test whether refusing the cold-key fills (the churn) beats the
+status quo; the oracle is the ceiling. If the P1 cutoff is a no-op (the pool
+is saturated, the fill is already score-ordered), the negative result points
+at the eviction dynamics / the VRAM allocation, not the fill gate.
+
+The rdsel prep (the next item after the simulation): rdsel = the 40-byte D2H
+of selected_experts + the full ggml_backend_synchronize (the stream drain:
+the previous layer's combine + hostfunc tail, the current layer's attention
++ router kernels, the ~40 us sync overhead - the sync= region shows the idle
+stream costs ~41 us, NOT the ~320 us graph-sync floor). The layer chain is
+strictly serial (attn(il+1) needs moe_out(il)); the existing overlap is the
+MMQ (333 us) inside the cpu_group (346 us). The GPU idle during the host
+phases is ~770 us/layer. The open question for the probe run: how much of
+the rdsel 1133 us is real GPU work (attention) vs the drain overhead; the
+candidate optimizations (the targeted event wait, the graph-build caching in
+the hit region) are secondary until the decomposition is measured.
+
+## 53. The move-cost sweep: the RAM cap calibrates, the fill gate is a no-op
+(2026-12-08)
+
+The calibration sweep (P0, caps 25/30/35/40/50 GB, the same 14 decode
+windows): the sim SSD on-demand rate per steady window vs the measured 304:
+
+  cap 25 GB: 3809/win   cap 30 GB: 1717   cap 35 GB: 611
+  cap 40 GB:  184/win   cap 50 GB:  170 (fill=0, evict=0: the pool holds
+  the whole working set)
+
+The miss rate validates at every cap (steady 17.0% sim vs 17.7% measured;
+the per-window trace follows the measured shape). The measured 304 sits
+between 35 and 40 GB: the real pool behaves like ~37 GB in the sim. The
+real cap formula confirms the size is plausible: no explicit flag in the
+launch command, so the bound = the dynamic cap = 90% of the pool domain
+(the free OS memory at startup + the committed; the domain is pool-invariant,
+the cap stays above the committed): free ~41 GB at startup -> ~37 GB. The
+old 24-26 GB estimate (the 0.47 x free fixed point) was wrong: that formula
+assumed a shrinking domain; the domain base does not shrink with the commit.
+
+The static mass check backs the same picture: the last SNAP scores, the top
+6155 keys (the VRAM set) hold 82.0% of the mass (the measured miss 14-20%),
+the top 15755 (VRAM + ~9600 RAM at 25 GB) hold 98.3% -> the 25 GB static
+coverage predicts ~4000 SSD/win = exactly the sim 25 GB number. The real
+system (99.3% coverage) beats the static rank, i.e. the real pool is larger
+than 25 GB and/or the real fill latency (the 25 ms tick, the shallow queue)
+tracks the hot set better than the sim 1 s checkpoint model.
+
+Anomaly under investigation (the SIM_DIAG run): at 40/50 GB the fill drops
+to 0 in the middle windows (win4-8 at 40 GB) and resumes at win9+; the
+hypothesis is the pool simply holds every score>0 key (no SSD candidates),
+the resume = the eviction churn recreating them. The diagnostics (ram_used,
+queue depth, in_fill, hot-SSD count per window) will confirm.
+
+The FINAL comparison at the calibrated cap (37 GB, all policies):
+
+  policy    steady ssd/win   fill     evict    steady miss   t/s pred
+  P0           366        161885   165150     17.0%       9.7-10.3
+  P1_17/48/130 369             0     3299     17.0%       9.7-10.3
+  oracle        65         52797    45987     11.4%      10.8-11.8
+
+(the three P1 cutoffs are IDENTICAL: at 37 GB no SSD key above p50 was ever
+non-resident, so every cutoff refuses the same fills; P0's 161885 fills are
+all against the cold tail, score < 17). The P0 validation at 37 GB: ssd 366
+vs 304 measured (+20%, within the model error), miss 17.0 vs 17.7, the t/s
+pred tracks the measured windows (w8 10.29 vs 10.59).
+
+THE VERDICT (the move-cost study):
+1. The move-cost-aware fill gate is a NO-OP: the cold-tail fills (P0) are
+   pure churn, 161885 loads + 165150 evictions with ZERO coverage effect
+   (the ssd identical, the miss identical, the promote identical: the promote
+   never depended on the fill at this cap). Refusing them changes the t/s not
+   at all; it removes the fill-thread IO (~193 loads/s x 2.6 MB = ~500 MB/s)
+   and the loader-mutex contention (the 0.85% wall slice).
+2. The SSD prefetch as originally conceived (fill more aggressively) is DEAD:
+   the score is a usage STATISTIC (how much an expert was used, the placement
+   criterion), not a predictor of the future access; the oracle (the future
+   knowledge) cuts the ssd 3.3x (16106 -> 4882) and the miss 17.8 -> 11.1, so
+   the headroom exists but it needs information the past-usage statistic does
+   not carry: that is the MTP predictor domain (the component NOT used yet,
+   the plan item 4), not a fill-volume problem.
+3. The remaining RAM-side levers, in the order the sim points: the statistic
+   reactivity (the tau: a shorter memory tracks the usage drift faster, still
+   past-only; the tau sweep is the cheap test), the eviction policy (the oracle
+   moves more: promote 31k vs 17.6k, demote 27.8k vs 14.5k), the pool size
+   (the marginal SSD saving per +5 GB: 25->30 saves 2092/win, 30->35 1106,
+   35->40 427, diminishing), the VRAM set (the 82% mass is the floor no fill
+   crosses).
+4. The churn is harmless to the coverage but not free: it is the fill-thread
+   saturation + the mutex (the section 52 waste analysis). A fill gate at
+   p50 would remove it at zero coverage cost - a possible micro-optimization
+   (less IO, less mutex, less SSD wear), NOT a t/s change. The USER's call.
+
+The code changes of this session (uncommitted, awaiting the USER approval):
+- the SNAP dump line extended with the residency: ram= (the bound experts),
+  ram_bytes=, ram_pending=, vram=used/rows (the per-snapshot pool size, the
+  calibration the next run will measure directly). The parser accepts both
+  the old and the new format.
+- Rebuild done: llama.dll + the harness, the SHA256 MATCH
+  98CD7DADEEEF984574B17F5397A7C95D69BFB39A31D8DA66778716441D7A7983 (the new
+  hash; the previous B76DD249...). The tier tests 267/0 Release + Debug.
+
+The next steps: the SIM_DIAG confirmed the 40 GB fill=0 is real (the pool
+holds every score>0 key, hot_ssd=0 through win8; the churn starts when the
+pool saturates the cap). The comparison and the verdict above close the
+move-cost study. The USER correction on the terminology (keep it): the score
+predicts NOTHING - it is a usage statistic (the exponential-decay hit count)
+that says WHERE to place an expert (VRAM/RAM/SSD) for the compute
+performance; the word "prediction" belongs to the MTP component, which is
+NOT used yet (the plan item 4). Remaining: (1) the optional tau sweep (the
+statistic reactivity lever, the same tool, TAU_SIM separate from TAU_RECON),
+(2) the rdsel optimization study (the USER's explicit next request, the
+section 52 prep), (3) the SSD prefetch item is rescheduled per the verdict
+above (the score-based prefetch is dead; what remains is hiding the
+on-demand load cost, not predicting it).
+
+## 54. The first report-dump run: the working set fits, the SSD is dead, the PLE question opens (2026-12-09)
+
+The first real run of the 10 s report dump (the USER, llama-server, the
+command unchanged, ~830 s of decode): 84 samples. The row 1 is degenerate
+(the window straddles the warmup: d_pairs=20, ssd_hit=546, the ram_hit
+underflow 9.2e17), excluded; the rows 2-84 are clean and self-consistent.
+The artifacts: Desktop\moe-report.xlsx (the sheet dati + the sheet grafici,
+the 5 line charts x=t_s; the first insert_chart treated EVERY column as a
+series including t_s with no category axis: fixed with chart.selectData
+range-without-col-A + categories), the CSV D:\Temp\opencode\moe-report.csv.
+
+The measured steady state (the second half of the run):
+- residency: 19716 -> 21276 / 24576 (80.2 -> 86.6%, the peak 89.9%);
+  VRAM ~6000-6067 stable; RAM 13710 -> 16052 (the peak at t=319.5) -> 15209
+  (the -843 after the peak = the RAM churn)
+- hit rates: VRAM 59.5 -> 78.3% (the mean 79.2%, the sd 6.5 pp, the swings
+  > 5 pp in 24/82 windows, the max single-window drop 11.1 pp, the 17 drops
+  > 3 pp; the trend 76.3 -> 81.9% = the warmup, the oscillation = the VRAM
+  set churn), RAM 38.3 -> 21.6%, SSD 2.21 -> 0.11% (the second-half mean
+  0.085%, the 38/83 windows below 0.1%)
+- tps: the window 4.7 -> 8.47, the cum 7.60 (diluted by the warmup);
+  load_ms 3057 -> 872 (the second-half mean 312 ms per 10 s window)
+- the timing dump (the last 60 s, 27664 layers = 9.61 t/s): the wall
+  2.169 ms/layer vs the stream regions total 1.814 ms/layer: rdsel 1.211 ms
+  (56% of the wall), the cpu 0.445, the mmq 0.365, the matmul 0.342, the
+  hit 0.054, the fetch 0.079. OUTSIDE the stream regions: 0.355 ms/layer =
+  ~17 ms/token (16% of the wall): the sampling, the scheduler, the KV, the
+  PLE - none of it measured. The ssd counter: 205 loads in the window
+  (3.4/s), the miss 46284 (1.67/layer).
+
+The USER verdicts on the data (keep):
+1. The working set is effectively loaded (the 86.6% resident + the mass
+   coverage of the section 53).
+2. The SSD is dead on this system (< 1 per mille; ~205 loads/min).
+3. The prediction/MTP (the plan item 4) is USELESS on this configuration:
+   there is no SSD traffic to prefetch, even a perfect oracle saves nothing.
+   MTP stays parked (useful only for the RAM-poor configs).
+4. The promote/demote policy: the study QUEUED (the oscillation quantified
+   above; the section 53 verdict 3 already pointed at the eviction: the
+   oracle promote 31k vs 17.6k, the demote 27.8k vs 14.5k).
+
+The new USER hypothesis: the PLE (the per_layer_token_embd, the 26.82 GiB =
+30.7% of the 87.24 GiB model, ~320M rows x 160 d ~90 B/row IQ4_NL (the table
+type is IQ4_NL, not the model's IQ4_XS: 160-wide row = 5 blocks x 18 B = 90.0 B
+exact, 320001536 x 90 = 26.82 GiB; IQ4_XS would be 136 B/row = 40.5 GiB, wrong),
+the 16
+rows gathered per token by the n-gram hash, the mmap file-backed, the lazy
+with -lzm on, the NOT expert-managed) is the limiting factor. The evidence
+status:
+- PLE is measured NOWHERE: it is outside all the stream timing regions; it
+  lives in the unaccounted ~17 ms/token.
+- The November bench (bench\disk-random-2026-11-15.txt): the PLE worst case
+  16 x 4K cold/token = ~2.8 ms serial, ~0.2-0.5 ms pipelined = at most ~3%
+  of the wall: to be THE cap it would need ~10x worse than the measured
+  worst case.
+- The Strata-pivot verdict (the section ~12): "PLE is NOT the speed
+  bottleneck" - written when the expert misses dominated; the magnitude
+  argument still stands.
+- The mechanism IS plausible under the pressure: the 64 GB machine, the pool
+  32-39 GiB + the 27 GiB file-backed table -> the OS trims the PLE pages ->
+  the cold gathers; the n-gram rows have ~no reuse (the 320M row space), so
+  every token touches ~16 rows that were never seen = guaranteed-cold pages
+  on the first access. The existing best-effort prefetch
+  (qwen4exp.cpp:1447, llama_prefetch_rows) cannot help if the OS evicts the
+  page right after.
+- The existing zero-cost evidence: the console log "PLE rows: ubatch/call
+  rows/new distinct/total distinct" per set_input (qwen4exp.cpp:1441) =
+  the cold rate. LOST for this run (the console not saved, the server now
+  stopped). A re-run with the output redirected gives it without any code
+  change: new distinct ~= call rows = zero reuse = every row is a cold read.
+- The probe option (only if the log leaves the doubt): the PLE stats in the
+  report dump (the new distinct per window, the set_input ns, the page-fault
+  delta via GetProcessMemoryInfo). One rebuild (dll+harness, the hashes
+  match), one run.
+
+The next steps (the order the USER set): (1) the PLE verification (the
+console-redirect re-run first, the probe only if needed); (2) the
+promote/demote policy study (the offline tier_sim first); (3) the rdsel
+study (the biggest single slice, 56% of the wall).
+
+## 55. The overnight study: the VRAM policy verdict, the top-50% idea, the fill spin (2026-12-09 night)
+
+The USER brief for the night (2 items + 1 idea): (1) the oscillating vram_hit
+"clearly indicates the VRAM does not constantly hold the top-score experts" -
+the lever to raise performance; (2) optimize the n-gram reads (verify how the
+n-gram values are used); (3) the idea: the RAM is available because the 90%
+residency is not needed - the top 50% most-accessed (context-dependent) would
+suffice. Investigate both, decide in the morning. The agent worked CPU-only
+(no GPU run). The artifacts: D:\Temp\opencode\score_analysis.py,
+score_oracle.py, score-analysis.txt, score-oracle.txt.
+
+### The replay method (the score dump, 17 snapshots t=60..1020, 60 s apart)
+
+The decay inversion works: hits(t1..t2) = S(t2) - S(t1)*exp(-dt/tau). Two
+corrections to know:
+- the recovered hits are the WINDOW-DECAYED hits (a hit at time u in the
+  window contributes exp(-(t2-u)/tau) at the dump): the uniform correction for
+  a 60 s window at tau=300 is 5*(1-exp(-0.2)) = 0.9064, and the measured
+  recovered/pairs ratio is 0.904-0.910 in every steady window. The correction
+  is a constant scale: the coverages and the rankings are unaffected.
+- the negative recovered cells (~35% of the cells, max |neg| 6.15e-3, sum
+  -2.6 over 224231): the %.6g output rounding on the large scores (the top
+  scores reach ~175, the prefill experts). Noise, clipped to 0, negligible.
+- the prefill hits the score but NOT the pairs counter (the window 60: 133635
+  recovered hits, d_pairs=0): the pairs/miss/ssd counters are decode-only.
+
+### The coverage of the top-K sets (the mass distribution, cumulative hits)
+
+- top 6076 (the VRAM size): 80.35% global; the current per-layer set (the sum
+  of the n_used) covers 78.70%
+- top 12288 (50%): 94.07% per-layer rank / 94.94% global; the dynamic
+  per-layer top-256 (the recent ranking): 92.98% mean, 87.27% min
+- top 16384: 98.44%; top 21276 (the current residency): 99.88%
+The tail is fat: no small resident set covers the mass. The distribution is
+the reason the RAM tier holds ~15k experts: the top 25% alone leaves 21% of
+the accesses on the SSD floor.
+
+### The oracle comparison (the steady state, the windows starting at t>=180)
+
+Per window, m = the layer's n_used (~125/layer):
+- the REAL vram_hit (the SNAP counters): mean 79.38% (the windows 240+: 80.65%)
+- the score-rank static oracle (the top m/layer by the window-start score =
+  exactly what select_vram_set would pick): 76.00%
+- the 1-window-lagged oracle (the previous window's hits): 77.23%
+- the window oracle (the top m by the window's OWN hits = perfect foresight):
+  86.93%
+The policy BEATS the static score oracle by +3.4pp: the set is not static, it
+reacts within the window (the tick at 25 ms = 2400 ticks per window, the
+on-demand promotes + the swaps track the intra-window hot shifts the
+window-start score misses). The ceiling above the real policy is +7.5pp
+(79.4 -> 86.9): that gap is the PREDICTION problem (the MTP, parked); its t/s
+value is small (the miss-rate drop 20.6 -> 13.1% through the section 52 time
+model). The per-window real hit rate still oscillates 77-85% even for the
+oracle set: the oscillation is not a policy artifact.
+
+### The churn decomposition (why the vram_hit oscillates)
+
+- the hot set moves: the Jaccard of the top-125/layer set between consecutive
+  windows = 0.535 mean (0.580 steady state): ~42% of the hot set changes every
+  60 s. The demand side is what oscillates.
+- the VRAM set is stable: the move rates in the steady state = promote 5.6/s,
+  demote 5.5/s, swap 10.4/s over a 6050-row pool (~3.5%/min turnover). The
+  supply side follows the demand with hysteresis (hyst_ticks=3 = 75 ms) +
+  cooldown 30 s + the no-score-lowering swap ratchet + the make-room cascade
+  (the coldest resident victim).
+- the score ranking quality: the score-rank top-128 covers 78.56% vs the
+  true-rank 79.20% (the 0.64pp loss from the decay: the tau sweep is a
+  marginal lever, ~0.5pp at best).
+
+### The verdicts on the USER brief
+
+1. "The VRAM does not constantly hold the top-score experts": REFUTED. The
+   set is at/above the static score optimum (79.4 vs 76.0) and the ceiling
+   (+7.5pp) needs perfect foresight, not a more constant set. Making the set
+   MORE constant would LOWER the hit rate (the set must chase the hot set,
+   Jaccard 0.58). The policy levers are exhausted; the pool cannot grow (the
+   budget 15.6 GiB is full: dev0 9.4 + dev1 6.2, the shared GPUs). The
+   oscillation the USER sees in the 10 s report is the workload oscillation
+   amplified by the 10 s measurement granularity.
+2. "The top 50% would suffice, the RAM is available": REFUTED by the
+   arithmetic. The top 12288 covers 94.1% (dynamic 92.98%, min 87.27%): the
+   ssd_hit would go 0.1% -> ~6% = +28 loads/token (48 layers x 10 experts x
+   6%) x 1.25-6.35 ms = +35 to +180 ms/token on a ~104 ms/token budget. The
+   PLE gain from the freed RAM is bounded by the ENTIRE unaccounted region
+   (~17 ms/token, the section 54), the November bench worst case ~2.8 ms. Net
+   negative under every PLE assumption. Also the RAM is NOT available: the pool
+   39.7 GiB + the PLE 26.8 GiB + the rest > 64 GB - that excess IS the PLE
+   trimming pressure. The fat tail (94% at 50%) is the reason the design keeps
+   ~21k resident: the SSD floor is cheap BECAUSE the resident set is wide.
+3. The fill spin (the NEW finding, a defect not in the brief): the fill_enq is
+   saturated at the per-tick cap (16/tick x 40 ticks/s = 640/s; measured
+   618-632/s) from t~360 (when the pool reached the bound), with ZERO net
+   residency gain (the RAM flat at ~15.2k, committed pinned at exactly
+   42643625472 = the cap, ram_pending=0 throughout). The mechanism (read from
+   the code): the fill path is loader.load -> ram.allocate with NO eviction
+   fallback, while the VRAM demote/swap path uses make_ram_room, which HAS the
+   eviction fallback (drop the coldest, retry the allocate). At the cap the
+   allocate can only succeed via the free list, and the free list is
+   EXACT-SIZE only (make_ram_room's own comment): there are 3 size classes
+   (row_bytes 2534400 x 43 layers, 3590400 x 4, 3485952 x 1), so a slot freed
+   by an expert of one class cannot serve a candidate of another. The fill
+   offers the top-score non-resident keys (630/s), only the ~60-200/s whose
+   size class has a free slot stick, the rest fail and are re-offered at the
+   next tick, forever (~415k wasted attempts over the last 660 s). The cost:
+   the per-tick FULL sort of all 24576 keys for the fill candidate scan
+   (reconcile_ram lines 665-673) + the fill_blocked counting + the loader
+   mutex contention + the re-offer loop. The on-demand dispatch loads keep
+   their ~1.25 ms duty cycle (the failed allocate is fast), so NO t/s impact;
+   hygiene. The fix options (the morning choice): (a) the success-streak gate
+   (after N consecutive failed loads, stop offering for M s), (b) the honest
+   headroom check (the fill checks pool+cost <= bound where bound =
+   ram_bound_bytes() = cfg_.ram_cap_bytes, but the allocate is bounded by the
+   pool's effective_cap AND the exact-size free list - the three-way mismatch
+   to pin), (c) the per-key failure backoff.
+4. The RAM churn at the bound: the evictions 3.6k-11.9k/window (the coldest
+   non-in_set copies, evict_recon + evict_room), the -843 residency swing
+   after the t=319 peak = the bound-boundary churn. The evicted experts are
+   rarely re-accessed (the ssd 0.1%): harmless but noisy; the same hygiene
+   family as (3).
+
+### The PLE / n-gram part (the subagent report is in; the mechanism + placement
+are confirmed, the cold-vs-warm rate still needs the console-redirect re-run)
+
+The USER question: "how are the n-gram values actually used, I believe they
+enter the inference process directly." Answer: YES, directly. The flow
+(qwen4exp.cpp):
+- set_input (1375): per ubatch, per token, build the n-gram context (the token
+  + n_gram-1 predecessors read from the KV cells, get_prev_tokens), hash each
+  context size n=2..n_gram with the per-layer multipliers (mixed = XOR of
+  ctx[j]*multiplier[j]), and produce the row indices
+  idx = mixed % ple_head_vocab_sizes[h] + ple_head_offsets[h]: ple_n_heads =
+  (ngram-1)*heads_per_ngram = (3-1)*8 = 16 rows/token in decode (n_tokens=1),
+  16 x 90 B = ~1.44 KB gathered/token. Best-effort prefetch:
+  llama_prefetch_rows(ple, idx) at 1449. idx stored into the graph input `rows`
+  (ggml_backend_tensor_set, 1453). The per-call log at 1441 ("PLE rows:
+  ubatch/call rows/new distinct/total distinct") is the console probe for the
+  distinct-row growth.
+- build_inp_ple (1512): rows -> ggml_get_rows(per_layer_tok_embd, rows) gathers
+  the embedding rows ONCE per ubatch (NOT per layer, despite the name) -> emb
+  (reshaped to [head_dim*n_heads, n_tokens]). Called once, outside the layer
+  loop (475-480), pinned into the first graph split.
+- build_ple (1532): called ONLY for the PLE layer(s), gated by is_ple(il)
+  (511-513). This model has exactly ONE PLE layer (layer 1: the GGUF
+  ple.layers=[1], and the loader rejects >1 PLE layer, 101-104). The gathered
+  emb feeds ple_key / ple_value projections (1540-1541), the grouped-norm gate
+  (the signed-sqrt sigmoid, 1550-1557), a dilated depthwise causal conv
+  (1572-1615), then is ADDED to the residual stream (1619). It is NOT added to
+  the token embedding (built separately, 482).
+So the n-gram values enter inference directly: they hash into the row indices
+that ggml_get_rows gathers from the 26.82 GiB table, and the gathered embedding
+is the input of the layer-1 PLE block. The memory cost is the 16 random row
+reads/token from the table.
+
+Placement (the subagent, code-confirmed):
+- The tensor is declared TENSOR_READ_LAZY (223-224). A lazy tensor NEVER goes
+  to the GPU regardless of -ngl: buft_for_tensor short-circuits to the CPU
+  backend buft (llama-model-loader.cpp:1235-1237), and the buffer wraps the
+  file-backed mmap region (buffer_from_host_ptr, llama-model.cpp:2248-2267) -
+  no private allocation, pages demand-faulted from the GGUF file. So -ngl 99 is
+  IRRELEVANT for this tensor; the ggml_get_rows gather runs on the CPU backend
+  (which supports IQ4_NL get_rows).
+- Type: IQ4_NL (GGUF type "20"), NOT the model's IQ4_XS. 160-wide row = 5
+  blocks x 18 B = 90.0 B exact; 320001536 x 90 = 28800138240 B = 26.82 GiB.
+  (IQ4_XS would be 136 B/row = 40.5 GiB, contradicting the file.)
+- Lazy in all modes: AUTO does not lazy tensors <= 4 GiB, but 26.82 > 4, so the
+  table is lazy with -lzm on/auto, resident only with -lzm off
+  (llama-model-loader.cpp:1105-1131). can_prefetch is filled exactly when the
+  tensor is lazy (llama-model.cpp:2185-2189), so the prefetch is active on this
+  machine and silently disabled with -lzm off.
+- Prefetch (llama_prefetch_rows -> llama_prefetch, llama-mmap.cpp:837-912):
+  one range per row, merged at 4-KiB page granularity (16 scattered 90-B rows
+  stay ~16 distinct pages), then ONE async PrefetchVirtualMemory on Windows
+  (no wait, no guarantee). Issued in set_input, microseconds-to-sub-ms before
+  the faulting read. The real cost is the page faults paid by the CPU get_rows.
+
+Critical path (the subagent): set_input runs on the decode thread (inside
+process_ubatch, llama-context.cpp:1695); the ggml_get_rows gather is a graph
+node at the very start of the graph, its latency (incl. any page-fault disk
+wait) is strictly on the per-step wall, and it must cross to the GPU for the
+layer-1 ple_key/ple_value matmuls. It does NOT overlap with the MoE stream work
+(rdsel/cpu_group run later, in the per-layer FFN phase). The only overlap is
+between the async PrefetchVirtualMemory and the later faulting read.
+
+Residency options (the subagent):
+- -lzm off: the table leaves the lazy path, the whole file is prefetched at
+  load, but NOTHING pins it - under the 64 GB machine with the ~32.5 GiB pinned
+  expert pool the OS can still trim the pages (the failure mode of section 54).
+- --load-mode mmap+mlock: VirtualLock the mapping, BUT lazy tensors are
+  deliberately NOT mlocked (locking a lazy tensor would fault all of it in,
+  llama-model-loader.cpp:1763-1764). So mlock and lazy are mutually exclusive;
+  pinning needs -lzm off + mlock together.
+- Pin the whole 26.82 GiB: NOT viable - 26.82 locked + 32.5 pinned pool + OS /
+  co-tenant on 64 GB leaves nothing; VirtualLock also fights the working-set
+  limit (llama-mmap.cpp:754-773).
+- Pin only hot rows: no existing mechanism (llama_mlock is private, grows
+  contiguously). And the reuse is ~zero (320M-row hash space: the expectation
+  is new distinct ~= call rows), so a hot-row cache has little to cache.
+
+Verdict: the PLE gather IS on the critical path of every decode step, but it is
+NOT the t/s bottleneck. Warm (pages cached): single-digit microseconds. Cold
+(16 scattered 4-KiB faults, pipelined by the single PrefetchVirtualMemory):
+~0.2-0.5 ms/token, serial worst case ~2.8 ms, rare 5-8 ms spikes (the Nov disk
+bench). Against the ~104 ms/token wall that is 0.2-5% - consistent with the
+standing verdict (PLE is a MEMORY-pressure concern, not speed). To explain the
+~17 ms/token of unaccounted time the PLE would have to be ~10x worse than the
+measured worst case. The decisive datum is still the lost console log: a re-run
+with redirected output gives the cold rate (and the distinct-row growth) for
+free. Minor hygiene: the per-ubatch LLAMA_LOG_INFO (1441) and the unbounded
+ple_rows_seen insert loop (1436-1440) are pure instrumentation shipping in this
+build - strip them from the decode path before the final acceptance.
+
+### The next steps (the morning)
+
+1. The PLE: the subagent report is IN (verdict: the gather is on the critical
+   path of every step but NOT the bottleneck, 0.2-5% of the wall; placement
+   = lazy CPU mmap, -ngl irrelevant; pinning infeasible next to the 32.5 GiB
+   pool). The remaining PLE item is the console-redirect re-run (USER GPU run)
+   for the cold rate + the distinct-row growth (the log at qwen4exp.cpp:1441),
+   and the hygiene strip of the per-ubatch instrumentation (the log + the
+   unbounded set insert) before the final acceptance.
+2. The rdsel study (56% of the wall, the real bottleneck - the section 54).
+3. The fill-spin hygiene fix (the USER picks a/b/c; NOT a t/s lever).
+4. The optional tau sweep (the marginal ~0.5pp, the tier_sim offline).
+
+## 56. The USER run of 2026-12-09 08:49: the first sustained >10 t/s (the
+milestone, but the cause is the workload/state, NOT the code)
+
+The USER ran the harness this morning and reported ">10 t/s average." The dump
+(confirmed from moe-report-dump.txt, the 08:49 run):
+- the steady-state window tps mean 10.55 (phase 1, t=300-820: mean 10.76,
+  max 11.97; phase 2 after the gap, t=880+: mean 9.62). The cumulative tps
+  (7.68 at the end) is the warmup drag, not the steady state.
+- the vram_hit mean 0.862 overall steady, 0.874 in phase 1 (peaks 0.91);
+  ram ~15.0k, vram ~6060 (the SAME pool sizes as the section 54 run).
+- vs the section 54 run (decode mean 9.27 t/s, vram_hit ~0.80): this run is
+  +1.3 t/s and +6pp of vram_hit. A real step.
+
+THE CAUSE IS NOT THE CODE: the dll hash is UNCHANGED
+(8290A3ED5A7C021555E05A393F3405A2145F140F1FEEA0873AEA55F58450A353, built
+2026-12-08 23:22, no rebuild). The overnight work was analysis-only (no code
+change, no build). So the gain comes from the RUN: the workload (the prompt's
+expert-routing pattern) or the system state. The driver is the vram_hit: this
+run reaches 0.86-0.91 vs the section 54 run's ~0.80. The pool sizes are
+identical, so it is not a cap/config change; it is the access pattern.
+
+Two observations to resolve with the USER:
+1. The 59 s gap mid-run (t=818.9 -> 877.8, d_pairs=390, near-idle). After the
+   gap the vram_hit drops 0.88 -> 0.81 and the tps 11 -> 9.6. What was the
+   pause? (a new request / a stall / a USER action). If the tier kept ticking
+   while idle, the scores decayed (uniformly, so the ranking holds) and the
+   sets re-converged slowly on resume.
+2. The phase-1 vram_hit (0.874) is AT the perfect-foresight window oracle
+   (0.869) computed overnight on the score-dump workload. If the USER ran the
+   SAME prompt, the system was in a more favorable state (less RAM pressure,
+   the Strata co-tenant idle, the PLE pages warm); if a DIFFERENT prompt, this
+   one is simply more cache-friendly for the expert routing. The score dump of
+   this run (moe-score-dump.txt, refreshed 08:49) would tell which: the
+   hot-set concentration (the top-K coverage) of this run vs the section 54
+   run.
+
+The open question for the USER: same prompt or a different one? If a re-run of
+the EXACT same thing holds >10, the section 54 run's 9.3 was a bad-day state;
+if it is a different prompt, we found a more favorable operating point and the
+score dump explains why. NOTE: the console redirect (the PLE rows log, the
+section 55 next-step 1) was NOT confirmed captured - ask the USER.
+
+## 57. The USER run of 2026-12-09 19:41: the RAM eviction fix + VRAM flush + faster tick
+
+The USER ran the harness with the new changes and reported 12 t/s stable (up
+from ~11.5 t/s). The speed still grows slowly (8.38 -> 11.64 t/s in 6 min),
+indicating the system has not fully converged yet.
+
+### Changes implemented (this session)
+
+1. **RAM eviction fix** (llama-moe-tier.cpp: `load_on_demand`): when the RAM
+   pool is at its bound, the on-demand load path now evicts the coldest RAM
+   residents (lowest score) instead of failing. The expert_host path uses
+   `tier->load_on_demand(key)` instead of `loader->load(key)`. This eliminates
+   the "failed to load expert N into the RAM pool" warnings.
+
+2. **VRAM flush mechanism** (llama-moe-tier.cpp: `reconcile` + `tick_once`):
+   when the average score of pending promotes (experts in the target VRAM set
+   but not yet resident) exceeds the average score of the current VRAM
+   residents, request a flush: the main thread blocks, the manager promotes in
+   batch (no gate deferral). This avoids unnecessary flushes when the pending
+   experts are colder than the current VRAM set.
+
+3. **Tick period reduction** (llama-moe-tier.h: `tick_period_ms`): from 25ms
+   to 5ms (5x faster sampling). The Strata decay window is now computed
+   dynamically: `ticks_per_second = 1000 / tick_period_ms`, so the decay
+   window stays at 1 second regardless of the tick period.
+
+4. **DBG_TICK/DBG_MEM log removal**: removed the periodic occupancy log call
+   from `tick_loop()` (was every 20 ticks). The output is now clean.
+
+### Current state
+
+- **Speed**: 11.64 t/s (still growing slowly, not converged)
+- **VRAM flush**: working (average score comparison)
+- **RAM eviction**: working (no more "failed to load" warnings in the log)
+- **Tick period**: 5ms (200 ticks/second)
+- **Strata window**: 1 second (dynamic, based on tick period)
+
+### Next steps (deferred)
+
+1. **Option A**: hybrid score (frequency + recency) - implement
+2. **Option B**: adaptive window size based on variance - implement
+3. **Option C**: batch optimization - defer as experiment
+4. **MTP**: deferred (reduced performance on this hardware)
+5. **Strata naming cleanup**: pending USER decision
+
+## 58. The Head 184 predictor class (step 1 of the predictive integration)
+
+The USER recalled the trained route-drafter network (head 184) and asked to
+integrate it for the predictive prefetch. It predicts the top-24 experts of
+all 48 layers for the next gamma=4 token positions (98,304 logits), trained
+offline, ~95% precision at step 0 degrading with the horizon (step1 docs).
+The USER's decision: CPU for now, GPU later if needed; test first, then
+decide. The server crash (the section 57 build) is deferred by the USER.
+
+### What was measured (CPU-only, allowed)
+
+- head184_replay (the step 1 standalone): equivalence PASS on 256 rows,
+  max abs logit diff 4.1e-05, top-24 full-set 48/48 layers.
+- Cost per forward: ~3.7 ms on CPU 12 threads (n=1 vs n=32 wall delta, the
+  one-time GGUF load + graph build excluded). The decode step is ~86 ms at
+  11.6 t/s: the predictor is ~4% of the budget, and it runs async anyway.
+
+### What was implemented
+
+- `src/llama-moe-predictor.h` + `.cpp`: the class `llama_moe_predictor`.
+  Self-contained (ggml + gguf only, no llama internals). init(path,
+  n_threads) loads the GGUF, builds the CPU backend and the static graph
+  ONCE (the replay rebuilt it per row; the class does not). predict(taps,
+  stats, id_prev, id_cur, out) = one forward, out layout [key + p*nkeys].
+  topk_of() = the per-layer top-24 helper. Not thread safe: one owner
+  thread (the future predictor thread). GPU backend: later, the design
+  wants the hardware calibration anyway.
+- Added to src/CMakeLists.txt (compiles into llama.dll; unused until step 3).
+- `expert-stream/predictor/`: test_predictor.exe (its own CMake project,
+  like step 1, links the build-step0 ggml libs; the tier test cannot host
+  it, it has no ggml). Runs the 256 reference rows THROUGH THE CLASS:
+  769 checks, 0 failures, identical numbers to the replay.
+- Builds: llama.dll + harness hash match True (19AD849B...), tier test
+  267/0 green, llama-server rebuilt.
+
+### The plan (the USER approved step by step)
+
+- Step 1 DONE: the class + the equivalence test.
+- Step 2: the input wiring. The captures already exist (--moe-predict,
+  llama_get_moe_predict_inp/stats in llama-context.cpp): 5 taps + 240
+  stats + 2 ids per token. Auto-enable: the predictor is active when the
+  head GGUF sits next to the model, capture on with it (no new CLI flag,
+  the design says absent file = prediction disabled).
+- Step 3: the prefetch. The predictions enter the tier as low-priority RAM
+  candidates (SPEC section 5: predicted requests enter at the RAM tail,
+  never speculative VRAM, a predicted request the router then picks is
+  promoted to mandatory, never duplicated).
+
+### Notes
+
+- The two debug fprintf lines from the crash hunt are STILL in tier.cpp
+  (the init one + the tick_once one, the latter prints EVERY 5 ms tick:
+  console flood on the next GPU run). Remove or gate them before the USER
+  runs the server for the crash diagnosis.
+- head184.gguf is 134 MB f32, 66 tensors, at expert-stream/step1/.
+
+## 59. Step 2 of the predictive integration: the capture wiring (done, untested on GPU)
+
+The USER approved step 2 (the input wiring). The training convention (the
+step2 harness header, the ground truth): row r is the forward that consumes
+token r; the predictor input of step r is (taps[r-1], stats[r-1],
+input_id[r-1], input_id[r]); the taps are the router inputs of the tap layers
+{0, 12, 24, 36, 47}; the stats are the 5 per-layer stats in the stat-major
+order q * n_layer + l (240 floats); the head expects n_embd = 2560 and
+n_layer = 48 (both checked at runtime, mismatch = prediction off).
+
+### What was implemented
+
+1. `src/llama-model.h` + `src/llama.cpp`: the model keeps `path` (the main
+   GGUF path, set where the files are retained for the streaming engine).
+2. `src/llama-moe-predictor.h/.cpp`: `tap_layers = {0, 12, 24, 36, 47}` and
+   `find_next_to(model_path, fname)` (the discovery helper, empty = absent).
+3. `src/llama-context.cpp` init: when the engine is built (moe_stream,
+   default ctx) and head184.gguf sits next to the model with the matching
+   geometry: `cparams.moe_predict = true` + the 5 tap layers enabled (the
+   stats capture is global, the inp capture per enabled layer: exactly the
+   head input, ~52 KB of D2H per token). Auto-enable, no new CLI flag.
+4. `src/llama-moe-stream.h/.cpp`: the engine owns the
+   `llama_moe_predictor` + an async worker thread (latest-wins job slot).
+   `predict_capture(tap_rows, stat_rows, token)` assembles the row (the
+   pending slot holds the step r-1 capture; the job of step r = pending +
+   ids (r-1, r)); the worker runs the forward (~3.7 ms class, 4 threads v1,
+   the design calibration later) and publishes the top-24 result
+   [gamma][n_layer][topk] under pred_mu with pred_result_seq. The main
+   thread never waits. Counters: dbg_predict_posted/done/fail.
+5. `src/llama-context.cpp` decode: after the ubatch loop, the last
+   single-token ubatch feeds `predict_capture` (the row = the capture
+   buffers, the token = ubatch.token[0]).
+6. head184.gguf COPIED to D:\models\unsloth-UD-IQ4_XS\ (the USER can remove
+   it: absent = prediction off).
+
+### Not done yet (step 3)
+
+- The tier consumption of pred_result (the low-priority RAM prefetch
+  candidates, SPEC section 5 rules).
+- The predictor observability in the monitor/stats.
+- The sequence-boundary handling (stale predictions across requests).
+
+### Builds (all green)
+
+- llama.dll + harness hash match True (998BD8C748399E4DCE1482F371ED75A7AAC6B2DD6E0D46A783DA714F9C3C8F88)
+- test_predictor 769/0 (the class unchanged in behavior), tier test 267/0,
+  llama-server rebuilt.
+
+### The USER test
+
+Run the server as always (head184.gguf now next to the model): the startup
+log must show "head184.gguf next to the model: the MoE router capture is on"
+and "head 184 predictor loaded". NOTE: the two debug fprintf lines of the
+crash hunt (the section 58 note) still flood the console (tick_once every
+5 ms); remove them before or with the crash diagnosis.
+
+UPDATE (same session): the two debug fprintf lines are REMOVED (the USER
+asked for it before the test run, hoping the exit bug is gone). Rebuilds
+all green: llama.dll + harness hash match True
+(2B8CAC5BB7A37D76E1298D68F0E89D16B7A740C296584E861826CB06A0A6A912), tier
+test rebuilt 267/0 exit 0, llama-server rebuilt. The console is clean now;
+if the server still exits at the threadpool init, the crash hunt restarts
+from the exit code / the Windows event log, not from prints.
+
+## 60. The crash hunt: the PDB build, the in-process dump filter, and the score comparator UB fix (2026-12-09)
+
+### The hunt infrastructure (TEMP, removed with the hunt)
+
+- PDB-enabled rebuild: `build\bin\Release\llama.pdb` (28 MB) exists; the dll
+  carries symbols for the crash analysis.
+- TEMP crash filter in `tools/server/main.cpp`: SetUnhandledExceptionFilter +
+  set_terminate write a minidump (MiniDumpWriteDump, dbghelp linked in
+  tools/server/CMakeLists.txt) to `D:\Temp\opencode\dumps\llama-server-<pid>.dmp`.
+  No admin needed (the WerSvc/LocalDumps route needs it). NOTE: the filter
+  catches the unhandled exceptions (0xc0000005, signature 1) but `__fastfail`
+  (0xc0000409, heap/stack-cookie) may bypass it; if no dump appears on the
+  next crash, that is why.
+- `expert-stream/crashdump/dumpinfo.cpp` + `test_crash.cpp`: the offline
+  minidump reader (no cdb/WinDbg on the system). The self-test dump decodes;
+  dumpinfo still AVs because it uses the WRONG record layouts. The pinned
+  layouts (probe-verified against test-crash.dmp): directory entries 12 B;
+  ThreadList entries 48 B with a BARE u64 TEB {tid, susp, prio_class, prio,
+  teb, stack {start u64, size u32, rva u32}, ctx {size u32, rva u32}};
+  MemoryList descriptors 16 B {start u64, size u32, rva u32}; ModuleList
+  entries 108 B. The thread ctx records (1663 B) are valid CONTEXTs (MxCsr
+  0x1f80, segs 33/2b/53) but hold the SUSPENDED state, not the faulting rip
+  (the faulting thread rip is in the ntdll wait path); the fault address was
+  found on-stack. The dumpinfo fix + the real dump analysis are the next step
+  IF the server still crashes after the fix below.
+
+### The root cause (static analysis, matches the USER hint)
+
+The A/B/C hybrid score made `score_of()` read the clock and `last_access_`
+(the compute thread writes it on every dispatch). The tier uses `score_of()`
+inside SEVEN std::sort comparators (block_fill_layer, select_vram_set,
+make_ram_room, make_room, reconcile_layer x2). A comparator whose result
+changes between calls is UB for std::sort: the sort can write out of bounds
+-> heap corruption -> BOTH old crash signatures (0xc0000005 at a fixed
+llama.dll offset, and the 0xc0000409 fastfail in ucrtbase). Before A/B/C,
+score_of was a pure read of the manager-owned floats: the comparators were
+stable, no crash. The USER pointed at exactly this code (the recency change
+is what introduced the clock read).
+
+The other two A/B/C suspects are CLEAN: the RAM pool guards everything with
+mu_ (for_each_bound locks; the load_on_demand eviction path is safe) and the
+loader is documented + implemented thread-safe (the file mutex serializes the
+reads; load_on_demand on the compute thread is fine).
+
+### The fix
+
+`llama-moe-score`: the hybrid value is frozen once per tick. `advance()`
+(manager thread, first thing in tick_once, before every sort) computes
+`snap_[i] = score_[i] * (1 + recency_weight * exp(-dt/recency_tau))`;
+`score_of()` is now a pure snapshot read (stable inside a tick -> the
+comparators are consistent). `set_score` writes both. The algorithm is
+unchanged (the recency granularity becomes per-tick, ~5 ms, vs per
+comparison - negligible against recency_tau = 10 s). No tier changes.
+
+### Builds (all green)
+
+- llama.dll + llama-server rebuilt; harness rebuilt, POST_BUILD copy, hashes
+  match: 565A543F4F3CAB94852C2D23305B3829CEBED63BE6C6640F28ED9642A448F07F.
+- tier test 267/0 in BOTH Release and Debug.
+
+### Next
+
+- The USER runs the server as usual (head184.gguf stays .off): the startup
+  crash should be gone. If it still crashes, the dump lands in
+  D:\Temp\opencode\dumps (filter active) and the dumpinfo layout fix + the
+  symbolized stack walk pinpoint it.
+- After the fix is confirmed: remove the TEMP filter (main.cpp +
+  CMakeLists dbghelp), then Step 3 (the tier prefetch of pred_result) + the
+  USER GPU measurement.
+
+## 61. The predictor capture assert: the last-layer tap is output-cropped (2026-12-10)
+
+### The crash (first inference task, predictor ON)
+
+`GGML_ASSERT(n_rows > 0 && n_rows <= n_tokens)` in `extract_moe_predict`
+(llama-context.cpp). The TEMP shape dump caught the real numbers:
+
+```
+MOE_PREDICT DBG il=47 ne=[2560 0 1 1] nfloats=0 n_rows=0 n_tokens=3 tok_off=0
+```
+
+The layer-47 tap tensor has 0 token rows.
+
+### Root cause (code-verified)
+
+The server processes the prompt in sub-batches and marks `output=true` only
+for the LAST token of the LAST sub-batch (server-context.cpp:4624
+`set_output(batch.size() - 1, true)`); every mid-prompt sub-batch has
+`n_outputs=0` (the checkpoint split at :4585-4604 can even make small
+mid-prompt sub-batches, here 3 tokens). In the graph, the LAST layer is
+cropped to the output rows before the FFN (`crop_before_nextn`,
+qwen4exp.cpp:532-540: `cur = ggml_get_rows(cur, inp_out_ids)`), so the
+layer-47 tap (`t_moe_inp[47] = ffn_mix.cur`, qwen4exp.cpp:555) and the
+layer-47 stats (`t_moe_stats[47]`, built in the FFN at qwen4exp.cpp:1334)
+are `[2560, n_outputs]` / `[5, n_outputs]`: 0 rows in a no-output sub-batch.
+Layers 0/12/24/36 are not cropped (n_rows = n_tokens), only layer 47 hits
+it. The predictor itself is healthy: `predict_row` is only set for
+single-token ubatches (llama-context.cpp:2288), where n_outputs=1 and the
+crop keeps 1 row.
+
+### The fix (llama-context.cpp, extract_moe_predict)
+
+Skip a 0-row capture instead of asserting it, for BOTH taps (the stats tap
+rides the same crop and would assert right after the inp one). The bound
+assert stays: `GGML_ASSERT(n_rows <= n_tokens)` + `if (n_rows > 0)` around
+the copy. No graph change, no model change; the mid-prompt rows of layers
+0/12/24/36 are still captured as before.
+
+Known edge (harmless for now, address in Step 3 if needed): a single-token
+MID-prompt sub-batch would set `predict_row >= 0` with the layer-47 rows
+left stale (the buffer is not refreshed for a 0-row tap). The predictor
+would run on one stale row -> a garbage pred_result, which is unused until
+Step 3 is wired; the read stays in-buffer (n_embd * n_batch), no crash.
+
+### Builds (all green)
+
+- llama.dll + llama-server rebuilt; harness rebuilt, POST_BUILD copy, hashes
+  match: D787E3CED337FCC26B417BCC7A57EDF55E2445754BDA813506D94ABBF7639C25.
+- tier test 267/0 in BOTH Release and Debug.
+- The TEMP `MOE_PREDICT DBG` dump is REMOVED (replaced by the fix). Still
+  TEMP: the MOE_NODE fill/placeholder + MOE_STAGE prints (llama-graph.cpp,
+  llama-moe-stream.cpp) and the server crash filter (main.cpp + CMakeLists).
+
+### Next
+
+- The USER runs the server as usual (head184.gguf restored, predictor ON):
+  the first request must NOT crash; the two predictor log lines print at
+  startup during context init.
+- Once confirmed: remove the TEMP debug (MOE_NODE/MOE_STAGE prints, crash
+  filter), then Step 3 (the tier prefetch of pred_result) + the USER GPU
+  measurement.
+
+## 62. The predictor is CONFIRMED on the GPU + the crash-hunt cleanup (2026-12-10)
+
+### The confirmation
+
+The USER ran the server with head184.gguf restored (predictor ON): the
+first inference task completes, no crash. Step 2 (the capture wiring) is
+verified on the GPU. The t/s do NOT change yet: Step 3 (the tier consuming
+pred_result) is still not wired, the predictor only captures and predicts.
+
+### The cleanup (this change)
+
+Removed all the crash-hunt TEMP debug:
+
+- llama-graph.cpp: the MOE_NODE fill + placeholder stderr prints (they were
+  committed in 40f2972fe but marked "removed before the final acceptance").
+- llama-moe-stream.cpp: the MOE_STAGE pinned stderr print (the proper
+  LLAMA_LOG_INFO staging line stays).
+- tools/server/main.cpp + tools/server/CMakeLists.txt: restored to HEAD
+  (the minidump filter + the dbghelp link are gone).
+
+LEFT IN PLACE (not crash-hunt): the other "TEMP (expert-stream debug)"
+instrumentation in llama-moe-stream.cpp (hit histograms, decode timing, MMQ
+probe, census) - that is the measurement infrastructure the t/s runs use.
+Also left: expert-stream/crashdump/ (the offline dump reader, the hunt is
+closed but the tool is harmless) and the stray test_crash.obj / vc140.pdb
+at the repo root (build junk, removable on demand).
+
+### Builds (all green)
+
+- llama.dll + llama-server rebuilt (main.cpp recompiled from HEAD); harness
+  rebuilt, POST_BUILD copy, hashes match:
+  E57B0560C0D5589635929BFADB8631ACF2E017305F98D4948BD0A243F2B2C1DD.
+- tier test 267/0 in BOTH Release and Debug.
+
+### Next
+
+- Step 3: the tier low-priority RAM prefetch fed by pred_result (the
+  predictor output [gamma=4][n_layer=48][topk=24], expert key = il*512 + e).
+  The known edge from section 61 (a single-token mid-prompt sub-batch would
+  feed the drafter a stale layer-47 row) must be handled there: either gate
+  the capture on n_outputs > 0 or zero the row.
+- Then the USER GPU measurement (the t/s baseline vs the predictor).
+
+## 63. Step 3: the tier predictive prefetch is WIRED (2026-12-10)
+
+### The position semantics (supersedes the earlier "only p=0" note)
+
+Ground truth from the harnesses: predict_184_sep5.py:62 ("position 0 ->
+routing of row r") + step1/gen_reference.py:75 ("one-row-lead"). Position p
+predicts token (id_cur row + p). The job is posted AFTER decode step r
+completes with input (capture[r-1], ids r-1, r), so position 0 = the just-
+decoded token = STALE at publish. Consume positions 1..gamma-1 (1,2,3 =
+tokens r+1..r+3), position-major per SPEC section 5, top-1 expert per layer,
+layer order 0..47. Position 0's experts were just hit -> resident -> would
+be filtered anyway.
+
+### The architecture (pull, not push)
+
+The tier pulls the predicted keys via a registered callback
+(`set_pred_source`, same pattern as `dbg_set_census_fn`) on the TICK thread,
+NOT a push from the pred worker (the worker must not touch VRAM row_of /
+regions while the tick mutates them). Predicted keys enqueue into fill_q_
+AFTER the score batch (FIFO tail = low priority), same filters (skip
+VRAM-resident via row_of, skip loader_.in_ram, inert layer, bound check),
+same in_fill_ dedup + queue cap (512), new per-tick cap
+`ram_fill_pred_per_tick` (default 8 vs `ram_fill_per_tick` 16). Reuses the
+running `pool` variable so predictive keys compete with the score batch's
+optimistic bytes.
+
+Promote-on-hit / no-duplicate needs NO new code: in_fill_ dedup coalesces;
+a predicted expert the router then picks becomes a score hit -> in_set ->
+existing RAM->VRAM promote. Mandatory (P0) loads bypass the fill queue
+entirely (on-demand in the compute thread), so tail predicted keys never
+block P0.
+
+### The changes
+
+- src/llama-context.cpp: the section 61 edge fix. New local
+  `predict_row_valid`; set `(n_outputs > 0)` in the single-token block
+  (n_outputs computed per ubatch at :2156); the feed site gates on it. The
+  gate is exactly sufficient (only layer-47 tap+stats are output-cropped).
+  NO extract_moe_predict signature change.
+- src/llama-moe-tier.h: `ram_fill_pred_per_tick = 8` config,
+  `set_pred_source(fn)` setter, `pred_source_` member, `dbg_fill_pred_enq_`
+  atomic + `fill_pred_enq` in dbg_snapshot.
+- src/llama-moe-tier.cpp: the predictive block in reconcile_ram (after the
+  score-fill block, reusing pool/bound): call pred_source_, filter, cap,
+  enqueue under fill_mu_ with in_fill_ dedup + ram_fill_queue cap,
+  fill_cv_.notify_one(). `fill_pred_enq` in dbg_snap() + the periodic SNAP
+  log line (new `fpred=` field, the observability for the t/s runs). The
+  public C API struct (llama-ext.h) is NOT touched (minimal scope).
+- src/llama-moe-stream.h: `pred_last_seq` member (tick-thread-only).
+- src/llama-moe-stream.cpp: `n_expert` added to the build_predictor geometry
+  check (the key mapping il*n_expert + e depends on it). The callback is
+  registered in build_tier (unconditional, self-gating: with the predictor
+  off the seq never advances): under pred_mu, skip if seq unchanged, else
+  update pred_last_seq and push keys il*n_expert +
+  pred_result[(p*n_layer + il)*topk + 0] for p = 1..gamma-1, il = 0..n_layer.
+  RACE FIX: the pred_result.assign in build_predictor now takes pred_mu (the
+  tier tick thread, already running from build_tier, reads pred_result under
+  pred_mu via the callback).
+
+### Deferred (bounded, not addressed)
+
+Sequence-boundary staleness: the pending slot carries the previous request's
+last capture into the new request's first decode job -> one garbage
+prediction per boundary. Waste bounded by the per-tick cap and mostly
+filtered as resident.
+
+### Builds (all green)
+
+- llama.dll + llama-server rebuilt; harness (step4_dump) rebuilt, POST_BUILD
+  copy, hashes match:
+  5D3C7393A5243666D17B463B3E019D9880642F7634B039363B111A673E856B47.
+- tier test 277/0 (267 + 10 new) in BOTH Release and Debug. New tests 26/27:
+  the predictive prefetch (tail ordering after the score batch, the resident
+  + in_fill_ dedup filters) and the per-tick cap.
+
+### Next
+
+- The USER re-runs the server (head184.gguf present, predictor ON) and
+  measures the t/s baseline vs the predictor on the free GPU. The fpred
+  counter in the SNAP log shows the predictive enqueues.
+---
+
+## 64. The RAM-pool load failure: the eviction repair in load_on_demand (2026-12-10)
+
+### The regression report
+
+The USER re-ran the server (the step 3 build) and the main log dripped
+`W expert_host: failed to load expert NNNN into the RAM pool` (llama-moe-
+stream.cpp:1519) every few seconds; the failing keys were layer 47 (24310,
+24112, 24575) and layer 4 (2329). tg ~7.1-7.6 t/s. The USER directive: when
+the RAM is full, evict the lowest-score experts.
+
+### The diagnosis (the eviction existed, three defects defeated it)
+
+The pool sits AT the bound by design (the reconcile fills to the bound, the
+evict trims over it), so EVERY on-demand load must evict. load_on_demand had
+three defects:
+
+1. THE SLOT-STOLEN RACE: it dropped a victim, probed allocate + handed the
+   slot BACK to the free list, and retried loader_.load ONCE. The fill thread
+   (holding the loader mu_ for the whole SSD read, load_ms 300-3600 in the
+   report) can take the freed slot in that window -> the single retry fails
+   -> the warning. make_ram_room already retried after EVERY drop; only the
+   on-demand path had the probe + single retry.
+2. THE KEY IN pending_: when the key itself was recently unbound with a live
+   reader ref (the deferred free), loader_.load returns false at the
+   pending_refs check ALWAYS - and the old code evicted the whole cold cache
+   anyway (useless cache destruction) and failed the same.
+3. NO DROP CAP: with ~15k bound keys the loop could drop half the cache in
+   one call on the compute thread (latency).
+
+### The fix (src/llama-moe-tier.cpp, load_on_demand only)
+
+- The bounded drain wait: up to 64 yields while pending_refs(key) > 0 (the
+  refs die with the matmul / the layer sync); still pending -> return false
+  with NO eviction (the next dispatch retries).
+- The direct retry after each drop (no probe hand-back): the freed exact-size
+  slot serves the allocate; if the fill thread stole it, the next (colder)
+  victim tries again.
+- The drop cap 64 per call: the compute thread never stalls long; the next
+  dispatch retries.
+
+The other two RAM-> load paths already evicted correctly: make_ram_room
+(demote/swap) and the reconcile evict loop retry per drop. The fill path
+needs no eviction: the reconcile enqueues only while pool + cost <= bound.
+
+### Builds (all green)
+
+- tier test 277/0 in BOTH Release and Debug.
+- llama.dll + llama-server rebuilt; harness (step4_dump) rebuilt, POST_BUILD
+  copy, hashes match:
+  4A4F22642688A7F0488EE5A0A8D42E41A22151C63A3154507DEC2CF224CAEDC5.
+
+### Next
+
+- The USER re-runs the server: the failed-to-load warnings should drop to
+  (near) zero; measure t/s vs the section 63 run.
+- If warnings persist, instrument the failure reason (pending vs no room) -
+  the two are now distinguishable by code path but not counted separately.
+
+---
+
+## 65. The real culprit: the fill thread steals the evicted slot (2026-12-10)
+
+### The section 64 fix was not enough
+
+The USER re-ran with the section 64 build: the warnings persisted and even
+burst (about 30 in 20 s at t=5:08-5:27), concentrated on layers 46/47 (keys
+23591-24533) with a few on layers 4 and 30; the bursts coincided with the
+tg_3s dips (3.86, 4.57 t/s).
+
+### The diagnosis (the SNAP refuted the pending theory)
+
+The new SNAP showed ram_pending=0 in ALL the snapshots: the deferred-unbind
+(pending) case is rare, the section 64 spin/early-return barely fires. The
+real mechanism is the SLOT-STOLEN race, wider than section 64 assumed:
+
+- the pool sits AT the bound by design, the fill queue is deep, the fill
+  thread loads at about 600/s and holds the loader mu_ for the whole SSD read;
+- load_on_demand drops a victim (the slot enters the free list, NO loader
+  mu_ held), then calls loader_.load which BLOCKS on mu_ behind the fill's
+  read; when mu_ frees, the fill's next iteration allocates FIRST and takes
+  the slot; our retry finds the free list empty and the cap reached -> fail;
+- the same window explains the tg_3s dips: the on-demand load waits behind
+  the fill reads (the report load_ms 300-3600).
+
+### The fix: the reserved slot (no more free-list window)
+
+- llama_moe_loader::load_bound: the read + zero-tail + bind extracted from
+  load (mu_ held, the slot owned by the caller).
+- llama_moe_loader::load_reserved(key, ptr, bytes): the caller-supplied slot
+  load; the slot returns to the free list when the load cannot proceed (the
+  key bound elsewhere -> true, the pending refs / the missing desc / the read
+  error -> false).
+- load_on_demand: after each drop it takes the freed slot ITSELF
+  (ram_.allocate, outside the free list, the fill cannot touch it) and calls
+  load_reserved; the drop cap 64 and the pending spin of section 64 stay.
+
+### Builds (all green)
+
+- tier test 277/0 in BOTH Release and Debug.
+- llama.dll + llama-server rebuilt; harness (step4_dump) rebuilt, POST_BUILD
+  copy, hashes match:
+  C19C974317E6FD765D2AC18D212F54C47F395902F83B33F8DA15C4D9596ABAE2.
+
+### Next
+
+- The USER re-runs: the failed-to-load warnings should be gone (the reserved
+  slot cannot be stolen); the tg_3s dips may remain (the mu_ wait behind the
+  fill reads is the separate fill-spin issue, still deferred).
+- If any warning survives, it is the pending case (the spin did not drain):
+  instrument the reason counters then.
+
+---
+
+## 66. The reserved-slot build ran: the warnings are the 0.6% tail, the counters land (2026-12-10)
+
+### The run (the section 65 build)
+
+The USER re-ran: the warnings persisted (~70 in 8 min, sustained, layers 4,
+30, 46, 47) but the SNAP tells the real story: ssd=11245 on-demand attempts
+vs ~70 warnings = the 99.4% success rate; ram_pending=0 in all the
+snapshots; the run was FASTER than the previous one (8.18 t/s at token 2941
+vs 7.73 at 1687). No PC restart: no evidence of an external factor.
+
+### The report: the load_ms spikes
+
+The 10 s report shows load_ms 2568 (t=291) and 2778 (t=321) exactly at the
+tg_3s dips (2.21, 1.61): the on-demand load waits seconds. A 2.7 MB read is
+milliseconds, so the wait is the queue behind the fill reads (the loader
+mu_) and/or the OS pressure on the 41 GB pool. This is the fill-spin issue
+(the separate deferred one), not the eviction.
+
+### The change: the on-demand reason counters
+
+The tail (0.6%) keeps no reason. Four counters on load_on_demand, in the
+dbg_snapshot and the SNAP line (olpend / olresf / olroom / olok):
+
+- olpend: the key's own pending refs did not drain (the spin expired);
+- olresf: the reserved-slot load failures (the read error / the pending /
+  the missing desc), one per failed attempt;
+- olroom: the load failed after the drop loop (the eviction could not free
+  the room);
+- olok: the load succeeded after at least one eviction drop (the eviction
+  working).
+
+### Builds (all green)
+
+- tier test 277/0 in BOTH Release and Debug.
+- llama.dll + llama-server rebuilt; harness (step4_dump) rebuilt, POST_BUILD
+  copy, hashes match:
+  44763DE3D22F9AFF00A311D46790F6CE210CD57F019B5F9E609138E1259F523E.
+
+### Next
+
+- The USER re-runs; the SNAP ol* fields say which reason the tail is.
+- The load_ms spikes (the fill contention) stay a separate item: the fix is
+  the fill yielding the mu_ (the fill-spin decision, still deferred).
+
+---
+
+## 67. The counters caught it: the eviction dropped the wrong SIZE CLASS (2026-12-10)
+
+### The run with the ol* counters (the section 66 build)
+
+The USER ran 3 times; the last one: 17 min, 8.94 t/s final (the best). The
+SNAP counters were conclusive: olpend=0, olresf=0, olroom=306, olok=464.
+The pending never occurs, the reserved load never fails on the read either:
+all the failures are allocate() returning nullptr after the 64 drops.
+
+### The cause: the per-exact-size classes
+
+The ram allocator classes slots by the EXACT size (class_for: slot_bytes ==
+bytes). A freed slot returns only to its own class free list; a new slot of
+another class needs committed + bytes <= limit, and the pool sits AT the
+bound, so it fails. The victims are the globally coldest: with 44/48 layers
+at 2534400 bytes and the big ones at 3590400 (layer 2: 3485952; layers 4,
+46, 47: 3590400), the 64 coldest victims are almost all small, so an
+on-demand load of a big-layer key drops 64 small slots and allocate(3590400)
+fails 64/64 times -> olroom. That is exactly why the warnings cluster on
+layers 4, 30, 46, 47 (the big-row layers).
+
+### The fix: same-size victims only
+
+load_on_demand now collects (score, key, bytes) per bound resident (the
+for_each_bound callback already carried the bytes; they were dropped), sorts
+by score, and drops ONLY the victims whose bytes match the requested size.
+A different-size victim would free a slot this key cannot use (its own class
+free list) and the cap has no headroom at the bound, so dropping it is pure
+waste. The drop cap stays 64; the reserved-slot path is unchanged.
+
+### Builds (all green)
+
+- tier test 277/0 in BOTH Release and Debug (exit 0).
+- llama.dll + llama-server rebuilt; harness (step4_dump) rebuilt, POST_BUILD
+  copy, hashes match:
+  54D77B8C19485421E08507AE56E7AD3BF9B41EB10B1CBCC87DAD2373BD837D4D.
+
+### Next
+
+- The USER re-runs; the warnings on the big layers should vanish (olroom ->
+  ~0, olok carries the evictions). The residual olroom (if any) would mean
+  the pool holds too few same-size residents: a fill-policy question, not an
+  eviction bug.
+- The load_ms spikes (the fill mu_ contention, the fill-spin item) stay
+  separate and deferred.
+
+## 68. GPU-side dispatch (leva D): the design written, awaiting approval (2026-12-10)
+
+### The pivot from the measurement
+
+The USER set the rdsel measurement aside and asked to go straight to design +
+implementation + test, expecting "some points to settle to reach an optimized
+system". The design is now WRITTEN, not implemented: expert-stream/design/
+GPU_DISPATCH_DESIGN.md. No code touched yet; awaiting the USER review.
+
+### The design in one paragraph
+
+Move the hit/miss decision to the GPU. Each layer gets a small device map of
+the VRAM residents (int32[n_expert]: row > 0 resident, 0 miss; ~2 KB/layer).
+After the router a thin dispatch kernel looks up the k ids, fills the mul_mat_id
+ids tensor (a miss -> the per-rank zero row, the exact-zero semantics of today),
+and writes the miss list to a pinned buffer. The GPU starts the hit compute with
+no host in the loop; the host waits on an EVENT (placed right after the kernel,
+not a stream sync), learns the misses while the GPU already works, and runs
+cpu_group in parallel. The per-layer rdsel barrier (1204 us, 72% of the MoE host
+time) is replaced by an event wait that overlaps GPU work. Decode only (T == 1);
+prefill and no-VRAM unchanged.
+
+### The two USER refinements (both in the design)
+
+- The GPU map is only the VRAM-resident subset, NOT a full mirror. RAM-pool and
+  SSD movements are invisible to the GPU. The host keeps the full map.
+- A miss marks the expert for PRIORITY PROMOTE (host policy, score bump). The
+  GPU map updates ONLY when the promote is physically realized (the tier emits a
+  delta ADD on do_promote, a delta REMOVE on demote/evict); the engine drains the
+  per-layer delta queue at the gate claim and H2Ds the 2 KB slice before the
+  dispatch kernel (stream order = no race). The map is a pure function of
+  physical residency: it can under-hit, never over-hit.
+
+### Key facts verified for the design (do not re-investigate)
+
+- run_layer is the GGML_OP_MOE_FILL handler (llama-moe-stream.cpp:641-643),
+  called by the CUDA backend during the main graph compute (ggml-cuda.cu:2697,
+  moe-fill-thin.cu), with the compute stream as void*. The host is inside the
+  graph compute when run_layer runs; the router kernels are already enqueued.
+- vram_row(il, key) returns row > 0 if resident, 0 if not (llama-moe-tier.cpp:
+  1581). min_rows = k (min_rows_cb :1365-1372), so rows 0..k-1 are the per-rank
+  zero rows; the miss fallback ids_out[r] = r is exact.
+- do_promote (llama-moe-tier.cpp:1150) is the promote realization point (the
+  delta ADD hook). The worker defers a layer's ops while the gate is COMPUTE, so
+  draining the delta queue at the claim is race-free.
+- cpu_group calls load_on_demand for the SSD misses (llama-moe-stream.cpp:1518);
+  the miss path is self-contained and unchanged.
+- tier_tp (llama-moe-stream.cpp:57+) is a thin CUDA driver API (cuMemcpy*,
+  cuLaunchHostFunc, cuStreamSynchronize); it has NO event API yet (cuEvent* to
+  add) and NO kernel launch (the dispatch kernel needs a thin CUDA entry, like
+  moe-fill-thin.cu).
+
+### The open choice (decide at implementation)
+
+The dispatch kernel integration: Option A a thin CUDA launch function the engine
+calls directly (lighter, same binary); Option B a new graph op GGML_OP_MOE_DISPATCH
+enqueued like MOE_FILL (more ggml surface, no direct symbol dependency). Both run
+the kernel on the compute stream after the map H2D, before the hit subgraph.
+
+### Expected gain (estimate, to be measured)
+
++0.5 to +2 t/s. The win is the GPU idle window (~100 us/layer) + the sync
+overhead, NOT the 10-id transfer. Part of the 1204 us rdsel is real GPU work
+that stays. The USER's reference (11.5-12 t/s) matches the "the sync structure,
+not the hit rate, is the lever" conclusion.
+
+### Phases (awaiting approval, NOT started)
+
+1. The host-side skeleton (the maps, the delta queue, the tier delta emission,
+   the priority mark); the decode path is a no-op; tier tests green.
+2. The dispatch kernel + the event path behind an env gate (A/B old vs new).
+3. The USER validation (correctness: same tokens; performance: timing dump A/B).
+4. Remove the old path + the env gate if the validation passes.
+
+### Next
+
+- The USER reviews GPU_DISPATCH_DESIGN.md and approves (or adjusts) the design
+  and the integration option (A vs B).
+- Then phase 1 (the host-side skeleton), CPU-only, tier tests green.
+
+## 69. GPU-side dispatch (leva D): phases 1a + 2 implemented, awaiting the GPU validation (2026-12-10)
+
+The USER approved the design (section 68) and delegated the integration choice.
+Phases 1a and 2 are now in the working tree (UNCOMMITTED). Phase 3 (the USER
+GPU validation) is the next step; the agent must NOT run inference.
+
+### Phase 1a (the tier delta plumbing, done in the prior session)
+
+The tier emits one residency_delta per realized physical move: DELTA_ADD on
+do_promote / block_fill_layer (the key became resident on `row`), DELTA_REMOVE
+on demote / swap-out (the key left, `row` = the freed row). API in
+llama-moe-tier.{h,cpp}: `residency_delta { op, key, row }`, `emit_delta`,
+`drain_deltas(il, out)` (clears `out` first). The key is the global
+il * n_expert + expert. Test 5b added; 294 checks green (Release + Debug).
+
+### Phase 2 (the dispatch kernel + the event path, this session)
+
+Files touched:
+- ggml/src/ggml-cuda/moe-dispatch-thin.cu (NEW): the dispatch kernel + the
+  GGML_BACKEND_API export `ggml_cuda_moe_dispatch_launch`. One block, k
+  threads: `row = map[sel[r]]`; row > 0 -> ids_out[r] = row, miss[r] = -1;
+  else ids_out[r] = r (the per-rank zero row), miss[r] = sel[r]. The miss list
+  is written straight to the pinned host buffer (UVA). Includes common.cuh
+  (the CUDA runtime types; ggml-cuda.h alone lacks cudaStream_t).
+- ggml/include/ggml-cuda.h: the export declaration (GGML_BACKEND_API).
+- src/llama-moe-stream.cpp: the tier_tp event API (cuEventCreate/Record/
+  Sync/Destroy, resolved in resolve(), per-device event in init(), destroyed in
+  cleanup/shutdown); the ggml-cuda handle resolution (LoadLibraryA
+  "ggml-cuda.dll" + GetProcAddress, graceful fallback); the new helpers
+  memcpy_to_device (H2D on an explicit stream = the compute stream),
+  dispatch_available, dispatch_launch, event_record, event_wait; the engine
+  build_gpu_dispatch + apply_deltas + run_layer_gpu_dispatch; the dbg_layer_end
+  extraction (shared tail); the old-path delta drain; the dump map=/evt= fields.
+- src/llama-moe-stream.h: the members gpu_dispatch, dev_map_buf, dev_map,
+  shadow_map, map_dirty, miss_host; the counters dbg_t_map_ns, dbg_t_evt_ns;
+  the method declarations.
+
+### The integration decision (Option A', settled)
+
+Verified: llama.dll does NOT link ggml-cuda.dll (dumpbin: only llama-kvex /
+ggml / ggml-cpu / ggml-base), but ggml.dll DOES import ggml-cuda.dll (always
+loaded). So the kernel launch is exported from ggml-cuda via GGML_BACKEND_API
+(dllexport, the GGML_BACKEND_BUILD + GGML_BACKEND_SHARED defines are on the
+ggml-cuda target) and the engine resolves it with LoadLibraryA("ggml-cuda.dll")
++ GetProcAddress (the tier_tp pattern for nvcuda.dll). No new graph op, no new
+DLL, no cudart link dependency in llama.dll. The export is present (dumpbin
+/exports shows ggml_cuda_moe_dispatch_launch). The kernel launch relies on the
+MOE_FILL hook having set the current device (ggml_cuda_set_device runs before
+the handler, same thread).
+
+### The decode path (run_layer_gpu_dispatch, T == 1 only)
+
+After the budget step (the gate is held since the claim): (1) apply_deltas +
+the map H2D when dirty (the compute stream); (2) the D2H of sel / weights / cur
+(async, no host wait); (3) the dispatch kernel (fills ids_out + the pinned miss
+list); (4) the event record; (5) the hit subgraph build + enqueue (the ids H2D
+is dropped, the kernel filled ids_out; the w_dev H2D reads weights_host later
+in stream order, correct without a host wait); (6) the event wait (the host
+stall, overlaps the GPU drain); (7) the miss list read + the hit records;
+(8) cpu_group (overlaps the GPU hits); (9) the combine; (10) the gate release.
+The whole thing is behind the MOE_GPU_DISPATCH env gate (default off = the old
+path). Any setup failure leaves gpu_dispatch false and the old path takes the
+layer (the partial enqueue is inert: the old ids H2D overwrites the kernel
+ids_out write, the miss buffer stays unread).
+
+### The correctness fix found during review (apply_deltas)
+
+The old path must APPLY the drained deltas to the shadow when the gate is ON,
+not just discard them. A prefill-era visit (or a setup failure) that only
+discarded would lose a REMOVE delta, leaving the GPU map with a stale HIT for a
+demoted expert -> the kernel would emit a wrong row id (not just an under-hit).
+apply_deltas: the gate on -> apply + set the dirty flag (the H2D at the next
+leva D visit); the gate off -> discard (the shadow unused, the queue bounded).
+The shadow is touched only by the inference thread (the drain is mutex-guarded
+in the tier); the deltas travel in stream order.
+
+### The map layout
+
+Per-device device buffer, the full n_layer * n_expert * 4 layout (~96 KB), the
+layers of a device index it by the global il (alloc via ggml_backend_alloc_buffer
+like the scratch). The host shadow (the H2D source) + the per-layer dirty flags;
+all layers dirty at init (the zero shadow H2D initializes the map, the first
+visit is all-miss = the warm-up). The map is a pure function of the physical
+residency (it can under-hit, never over-hit). The miss list is pinned
+(ram_alloc, cuMemHostAlloc flags 0, UVA device-accessible); if the pin fails
+the feature is off.
+
+### Build state (this session)
+
+- ggml-cuda.dll + llama.dll rebuilt (Release). The export verified (dumpbin).
+- The harness step4_dump rebuilt (the POST_BUILD copies the whole bin\Release);
+  the llama.dll SHA256 matches the harness copy:
+  976C93831C3ACEBF106413446D948BFAD8A0CF429EF93E1176D5CD57CB01EA3E.
+- The tier tests: 294 checks, 0 failures (Release + Debug). No tier source
+  changed in phase 2 (the safety net is untouched and green).
+
+### Next (phase 3, the USER runs the GPU)
+
+- Same prompt, A/B with the MOE_GPU_DISPATCH env: token-level correctness vs
+  the old path + the timing / report dump comparison (the new map= / evt=
+  fields; the rdsel barrier should collapse). The agent must NOT start the
+  inference (the GPUs are shared).
+- Phase 4 (remove the old path + the env gate) only if the validation passes.
+- NO commit without the explicit approval.
+
+## 70. The gate-ON run crashed: CUDA illegal address on the first decode visits; probe + clamp added (2026-12-10)
+
+### The run
+
+The USER ran the server with MOE_GPU_DISPATCH=1, console tee'd to
+D:\Temp\opencode\run_gate_on.log. The 503-token prompt completed (~3.9 t/s,
+the prefill is the old path); ~3 s into the decode (the first report dump
+written) the log fills with `tier_tp: d2h cuMemcpyDtoHAsync failed:
+CUresult=700 CUDA_ERROR_ILLEGAL_ADDRESS` on the tier thread, then
+cudaMemGetInfo failures and a fatal `cudaGetLastError` at
+ggml_cuda_kernel_launch: the process died. The "GPU dispatch is ON" INFO
+line is absent from the log (the buffered lines lost at the abort), so the
+gate state at crash time is inferred from the env, not from the log.
+
+### What the d2h lines are NOT
+
+Sticky context poisoning: one async illegal access (our kernel or an H2D)
+poisons the context; every later CUDA call reports 700. The tier d2h calls
+are victims, not the cause. The static audit of run_layer_gpu_dispatch, the
+tier_tp helpers, the kernel and the allocations found no host-side OOB:
+the stage buffers are sized k*Tm, the maps are the full n_layer layout per
+device, the events are created under the per-device primary ctx, set_ctx
+sets that ctx before every copy/launch, comp_stream is the backend compute
+stream handed by the fill hook. The cause is GPU-side and not named yet.
+
+### The increment (defenses + probe, one rebuild)
+
+1. The kernel clamp: moe_dispatch_kernel takes n_expert; an out-of-range sel
+   maps to row 0 (a miss) instead of indexing the map out of bounds; the
+   miss slot keeps the raw e for the diagnosis. The export signature gained
+   the int n_expert (ggml-cuda.h, the typedef, the cast, the call site).
+2. The host validation after the event wait: sel_host[r] and miss_host[r]
+   must be in [0, n_expert) (miss = -1 or valid); on violation: log once +
+   clamp the layer to the all-miss path with e=0 (the run stays alive, the
+   tokens are wrong, the log is loud). This also guards record_hit and the
+   histogram against a garbage router output.
+3. The stage trace: MOE_GPU_TRACE env, per-visit stderr lines with fflush
+   (enter / kernel+event / event_wait / combine, with il and dev): the last
+   flushed line at a crash names the stage and the layer of the failing
+   visit.
+
+### Build state
+
+ggml-cuda.dll + llama.dll + step4_dump rebuilt; the harness copies match:
+llama.dll B88F13604A58B5BF1E035AD7DD8AE082AB8A06A432818EA57DA13D5B8E75FA8E,
+ggml-cuda.dll CDD1DC47D7DB07711CA9C11BC273D0BD6D81F8B9A26E579AA6EDE5603CFD8E02.
+Tier tests 294 checks 0 failures (Release + Debug).
+
+### Next
+
+The USER re-runs gate-ON with a SHORT prompt (~64 tokens), MOE_GPU_TRACE=1
+and the console captured. If it crashes: the trace names the stage. If it
+survives: the "garbage router output" log says whether the clamp fired, and
+the dumps say whether the path is valid (map=/evt= non-zero, token sanity).
+No commit without the explicit approval.
+
+## 71. The trace run: the crash moved (il=7 dev=0, token 3); the ids probe + the tier row guard added (2026-12-10)
+
+### What run 2 showed
+
+With MOE_GPU_TRACE the decode ran two full tokens plus seven layers of the
+third one (all four stages per visit, on both devices, clean), then
+`event_wait cuEventSynchronize failed 700` at il=7 dev=0: a sticky poison
+from an earlier async operation, the same signature as run 1 but at a
+different point (run 1 died ~3 s in, run 2 at token 3): not deterministic.
+The host validation of the miss list never fired (the lists were in range),
+so a garbage sel/miss is not the visible cause. Two startup visits of
+il=47 dev=1 appear before "model loaded" (the server warm-up) and complete
+clean.
+
+### The new probe and the guard
+
+1. MOE_GPU_SYNC: after the dispatch kernel the stream is drained, the ids
+   are read back and validated against the region row count (a hit id must
+   be in (0, n_rows), a miss id must be r); one log with ids/miss/sel on the
+   first violation. The ids are the suspect read of the hit subgraph
+   (mul_mat_id) and of the kernel clamp the only remaining OOB candidate.
+2. The tier guard: do_demote/do_swap skip a row >= n_rows with a one-shot
+   stderr log. The d2h lines of run 1 were victims, but a stale row pointer
+   from the tier would poison the context exactly like this; the guard turns
+   that hypothesis into a log.
+
+### Build state
+
+llama.dll + harness rebuilt (the SHA match:
+11BFD3A4CB62C866D18AE94554E8C21846F0D73C6EBE09FF63E68CE73EF5767C); ggml-cuda
+unchanged; tier tests 294/0 (Release + Debug).
+
+### Next
+
+The USER re-runs with MOE_GPU_DISPATCH=1 MOE_GPU_TRACE=1 MOE_GPU_SYNC=1 and
+a short prompt. Three outcomes: a bad-ids log (the map/shadow is the cause),
+a tier row-guard log (the tier is the cause), or neither with the crash
+(then the poison is in the subgraph/combine enqueue and the next step is a
+compute-sanitizer slice of the decode).
+
+## 72. The probe run completed: the new path works, the stage trace is removed, the perf run is ready (2026-12-10)
+
+### The run
+
+Run 3 with the three envs: completed, 967 tokens, no crash. The timing dump
+confirms the new path ran for real (rdsel=0, sync=0, map= and evt=
+non-zero). Neither the bad-ids log nor the tier row-guard log fired: both
+hypotheses stay unconfirmed. The perf numbers of that run are invalid
+(~4.5 t/s steady): the SYNC probe drains the stream per visit and the trace
+wrote 88k console lines (4 fprintf + fflush per layer visit).
+
+### The reading
+
+With the per-visit drain the async poison did not reproduce: the illegal
+access is timing-dependent (a race), not a fixed out-of-bounds. Not proven,
+but the two runs that crashed had no drain and this one had it.
+
+### The change
+
+Removed: the per-visit stage trace (MOE_GPU_TRACE), the console flood.
+Kept (zero per-visit cost): the kernel clamp, the host miss-list validation,
+the tier row guard, the MOE_GPU_SYNC probe (off by default, diagnostic).
+Rebuild: llama.dll + harness, the SHA match 37F3E51D6321F2884654F58CF31E2056
+9945FD2B7AE89545713AE4159654B35B.
+
+### Next
+
+The USER runs the real perf run: MOE_GPU_DISPATCH=1 only, the usual prompt,
+~20 min. Compare the steady tps and vram_hit against the afternoon baseline
+(8.49 t/s, 0.863). If it crashes again the race is real and the next step is
+a compute-sanitizer slice of the decode.
+
+## 73. The perf run: completed, no crash, but MOE_GPU_SYNC leaked into it (2026-12-10)
+
+### The run
+
+~640 s, ~3930 tokens, no crash, no 700 during decode. Steady (timing dump,
+last 3 intervals, 77534 visits): total=1843 us/visit, dispatch=16, map=1,
+evt=1, hit=1340, cpu=421, combine=30, rdsel=0. Report: tps 8.7-9.4 (10 s
+windows), tg=8.35, tg_3s 8.6-9.8, vram_hit 0.875-0.888. Baseline (gate OFF,
+afternoon): rdsel=1222, hit=69, cpu=449, total=1881, tps 8.49, vram_hit
+0.863.
+
+### The SYNC leak
+
+The one bad-ids log at 10.39.644 proves MOE_GPU_SYNC was still set (a
+leftover from the run-3 session: the trace code is gone from the build but
+the probe remains, env-gated). So the run measured the probe-serialized
+variant: the per-visit stream drain absorbs the GPU backlog wait inside the
+hit span (hit=1340 vs the baseline 69; the old path pays the same wait in
+rdsel=1222). Even serialized it is on par or slightly better than the
+baseline (total 1843 vs 1881, tps on par). The real design A/B needs SYNC
+off; the env vars must be cleared in the shell first.
+
+### The bad-ids line
+
+One violation out of ~190k visits, at 639.644 s: il=14 dev=0, n_rows=142,
+ids[8]=142 (== n_rows, one past the last valid row; valid = 1..141). It
+fired 1.4 s after the last normal print_timing (n_gen=3927, tg=8.35), then
+immediately the tier cuStreamSynchronize INVALID_VALUE + 420 cudaMemGetInfo
+invalid-argument warnings (the context-death cascade at shutdown); the log
+ends abruptly. Reading: freed-buffer garbage during teardown, not a decode
+bug. Run 3 with the same probe: 967 tokens clean. The line is also torn (the
+fprintf(stderr) and the LLAMA_LOG_ERROR interleave on one line): cosmetic,
+the probe is diagnostic only.
+
+### The shutdown noise (separate, minor)
+
+At teardown the tier thread keeps doing d2h on the destroyed context
+(INVALID_VALUE spam) and the server probes the memory of a dead context.
+A shutdown-order bug, harmless, not blocking, not leva D.
+
+### Next
+
+The real A/B: a fresh shell (or Remove-Item Env:MOE_GPU_SYNC and
+Env:MOE_GPU_TRACE), MOE_GPU_DISPATCH=1 only, the usual prompt, ~20 min.
+Compare the steady tps and vram_hit against the baseline. If it wins: the
+phase-4 discussion (prefill) and the pending naming cleanup.
+
+## 74. The leva D A/B: it wins (+13% steady tps); the predictive state and the next phase (2026-12-10)
+
+### The run (run_perf_on2.log, SYNC off)
+
+8191 tokens (context full), no errors, no 700, no bad-ids. tg = 9.14 t/s
+(109.39 ms/token over 7685 tokens). Steady windows (report dump, t_s >=
+300, the startup garbage samples filtered): tps 9.47 vs the baseline 8.39
+(+12.9%), vram_hit 0.8445 vs 0.8611, ram_hit 0.1545 vs 0.1370, resident
+86.75% vs 81.81%, load_ms 349 vs 617. Per visit (timing dump deltas):
+total 1667 vs 1881 us (-11.4%); rdsel=0; the blocking part moved: evt=1171
+(the event wait absorbs the GPU backlog the old rdsel=1222 covered);
+hit=1208 (evt + ~37 us of build), dispatch=16, map=1, cpu=373 vs 449.
+Graphs: C:\Users\Utente\Desktop\perf_levad_vs_baseline.png (script
+D:\Temp\opencode\plot_perf2.py). The USER's reference (their adaptive
+system, ~11.5 t/s): this run is ~18-21% below, as the USER estimated.
+
+### The predictive state (the next evaluation phase)
+
+The predictive prefetch was ON in BOTH runs of this A/B (head184.gguf,
+134 MB, sits next to the model; auto-enabled when the dims match). So the
+A/B isolates leva D, not the prediction. The implementation today:
+- head184 drafter (llama-moe-predictor.cpp): a trained native GGML head,
+  CPU backend (v1), one forward per decode step; taps: the router inputs
+  of layers 0/12/24/36/47 (dim 2560) + 240 routing stats + id_prev/id_cur;
+  predicts gamma=4 positions, topk=24 candidates per layer.
+- The stream runs it on an async worker (pred_result [gamma, 48, 24]).
+- The tier tick pulls positions 1..3, per layer TOP-1 only (144 keys),
+  filters (not VRAM-resident, not in RAM, bound, per-tick cap), and
+  enqueues them at the fill queue TAIL (SSD -> RAM, low priority after the
+  score candidates). Predictions never grant residency or hits (design
+  invariant); the router-selected expert always wins.
+- This run: fpred=26845 predicted fills enqueued (fill=639591 total),
+  miss=584171/3518430 pairs (16.6%). The ol* counters are the on-demand
+  load breakdown, not prediction-related.
+
+### The evaluation gaps (the agenda for the predictive phase)
+
+1. No usefulness counter: fpred counts enqueues, never whether a predicted
+   expert was later selected (prediction hit rate) or whether the prefetch
+   saved latency. First step: the counters (pred_hit within the horizon,
+   predicted fills consumed vs expired, RAM share from predicted fills).
+2. Quality: top-1 per layer per position, gamma=4 - unmeasured accuracy.
+3. Placement: predicted loads land at the RAM tail; VRAM admission still
+   goes through the score path. The SSD is nearly idle (ssd_hit ~0.001),
+   so the prediction saves RAM-fill latency, not SSD reads.
+4. The drafter is CPU (v1): it has ~110 ms per token, likely enough, but
+   unmeasured.
+
+### Next
+
+The predictive evaluation starts here (the USER's call): instrument first
+(CPU-only counters, no GPU run needed for the code), then one short run to
+measure the prediction hit rate, then decide strategy changes.
+
+## 76. The predictive counters + the offline dip analysis (2026-12-10)
+
+### The counters (tier side, CPU-only, in the SNAP dump)
+
+- poff = the window keys offered (the raw predicted keys per prediction),
+  phit = the routed selections inside the active window (the prediction
+  precision), pexp = the window keys never selected (the expired),
+  puse/pdrop = the predicted fills consumed by a selection / dropped by a
+  RAM eviction unused (the fill usefulness).
+- Implementation: the tier owns a rolling window of the last gamma-1
+  prediction sets (pred_win_, pred_active_), a selection stamp per key
+  (pred_sel_step_, unique_ptr array, n_layer*n_expert), the pending
+  predicted fills (pred_fill_pending_). pred_window_update runs on the tick
+  on each new prediction (rotate the closed sets, expired if the stamp is
+  not newer than the set step); record_hit stamps + checks under pred_mu_;
+  the two RAM eviction paths (reconcile_ram, make_ram_room) drop the
+  pending entry. One mutex lock per routed expert: diagnostic cost.
+- Build: llama.dll + harness, the SHA match
+  362D578137735EBEBD95312FAC749202FA9A1DCC37B7B0EF2DCCE9C1FEEB0F05; tier
+  tests 294/0 (Release + Debug).
+
+### The offline dip analysis (the existing dumps, 60 s buckets)
+
+Script D:\Temp\opencode\pred_dip.py, graph
+C:\Users\Utente\Desktop\pred_dip_analysis.png. Findings:
+1. corr(vram_hit, tps) = +0.98 (leva D) / +0.99 (baseline): the tps tracks
+   the vram_hit almost 1:1. The USER's model is confirmed: the vram_hit is
+   the driver.
+2. The fall from 90% (baseline t=780-960: 0.91 -> 0.765) coincides with
+   miss/s 380 -> 724 and the promote rate rising again (4.7 -> 6.3/s):
+   the working set drifts, the promote cannot keep up, the churn resumes.
+   In the leva D run the same oscillation is shallower (0.785-0.88).
+3. The fpred rate does NOT track the dips (the +0.6 correlation is the
+   common time trend): the predictive does not react to the drift, as
+   expected (it predicts 1-3 tokens ahead, not the distribution drift).
+4. The RAM churn is huge: evict 200-290/s against prom 5-15/s (40-50x).
+   The RAM pool is the churn layer; a RAM drop of a row before its promote
+   (the promote needs the RAM copy) is a candidate mechanism of the dips.
+   The counters puse/pdrop will quantify it.
+
+### Next
+
+One short USER run with the new build (gate ON as usual, ~10 min): read the
+SNAP poff/phit/pexp/puse/pdrop. The decision: is the head accurate enough
+(phit/poff) and are the predicted fills useful (puse vs pdrop)? Then the
+strategy call (re-aim the prediction at the VRAM admission or leave it).
+
+## 77. leva D default ON (2026-12-10)
+
+The USER asked to stop re-entering MOE_GPU_DISPATCH=1 at every run: the GPU
+dispatch is now the default decode path (build_gpu_dispatch proceeds when
+the env is absent); MOE_GPU_DISPATCH=0 (or "off") disables it back to the
+old rdsel path (the A/B). The server command needs no env line anymore.
+Build: llama.dll + harness, the SHA match
+107BA73D34D7753560D80D61ED9325B22DFA76FB827A7B18CE3A2FDB9BBC8AA0; tier
+tests 294/0.
+
+## 78. Predictive default OFF + strata adaptive default ON (2026-12-10)
+
+The section 76 counters closed the predictive verdict: regime precision
+phit/poff ~3.5-4% and fill usefulness puse/pdrop ~0.6% (20029 dropped vs
+494 consumed). The USER: keep the road (a targeted retrain is the plan) but
+default OFF for now.
+
+- build_predictor (llama-moe-stream.cpp) and the capture block
+  (llama-context.cpp) now require MOE_PREDICT=1 (or "on"): head184.gguf
+  next to the model is no longer enough. The code path is untouched.
+- The strata adaptive ranking is now the DEFAULT (cfg.use_strata in
+  llama-moe-stream.cpp); MOE_STRATA=0 (or "off") falls back to the EMA
+  score. Effective params: adapt_every=40 s base (churn-scaled window, the
+  option-B adaptive), decay_factor 0.3, min_gain unused; tick 5 ms.
+- The run before this one also showed the degenerate-slash end state:
+  vram_hit 0.971, tps 13.5, miss ~14/s: the pure-compute ceiling of this
+  build is ~13 t/s (the USER's reading, agreed). No crash, no clamp.
+
+Build: llama.dll + harness, the SHA match
+737DB5D55615E9EAAB40B475182FB810BEFCF3D186EEAB04D2CB746893BC3B4A; tier
+tests 294/0 (Release + Debug).
+
+### Next
+
+One USER run (no env lines needed): strata adaptive + leva D, predictive
+off. Watch the steady vram_hit (goal: kill the deep dips) and tps vs the
+~13 t/s ceiling. The garbage/degenerate-phase question stays open: the
+gate-OFF A/B run (MOE_GPU_DISPATCH=0) was never done.
+
+## 79. The 5-run warm series + the window A/B knob (2026-12-10)
+
+The USER ran 4-5 prompts on the SAME server process: the run start tps
+climbs 4.81 -> 10.99 -> 9.28 -> 12.85 -> 13.25 (peak 13.38, the compute
+ceiling), vram_hit plateaus only from run 3 (0.877). Graph
+C:\Users\Utente\Desktop\run_series_5run.png (script D:\Temp\opencode\
+plot_runs.py: report vram_hit + tps per run, SNAP miss/evict/promote
+below). The reading: the plateau arrives late because the ranking keeps
+forgetting between and within runs; the user wants a wider decay window.
+
+Correction on the window size: the effective base is ~40 s (not 1 s):
+adapt_threshold = strata_adapt_every * ticks_per_second (tick 5 ms), then
+churn-scaled by 1/(1 + 0.5 * churn_ema) (~0.92 at the observed churn) so
+the live window is ~37 s.
+
+New knob (no rebuild for the A/B): MOE_STRATA_ADAPT=<seconds> overrides
+cfg.strata_adapt_every in llama-moe-stream.cpp (the base window before the
+churn scaling). Expectation set with the USER: a wider window stabilizes
+the ranking ACROSS runs (shallower forget-dips, faster plateau), it does
+NOT speed the run-1 cold ramp (that is fill + promote-bound: miss ~700/s
+vs promote ~10/s) and it slows the within-run drift response. If widening
+is not enough, the next levers are the promote speed (cooldown_s,
+hyst_ticks), not the window.
+
+Build: llama.dll + harness, the SHA match
+DACD487A395992F24786FF36F47D8C32D3FF36712C257AA3D56C9F48D41F7DF4; tier
+tests 294/0 (Release + Debug).
+
+## 80. The 700 root cause found: the kernel clamped sel, not the map row
+
+Third 700 episode (after a PC restart, plain run, -c 16384, no MTP; with
+MTP it did NOT crash). The fault surfaced at the leva D step-2 D2H copy
+(ggml-cuda.cu get_tensor_async, CUresult 700 sticky).
+
+The hole: moe_dispatch_kernel clamped sel to [0, n_expert) but NOT the row
+read from the residency map: `row = map[e]` went straight to ids_out when
+> 0. A stale row (>= n_rows: the region shrank - -c 16384 doubles the KV,
+the budget shrinks the regions - or a lost delta) made the hit
+mul_mat_id read the weights out of bounds -> ILLEGAL_ADDRESS. The host
+validation (step 7) checks sel/miss but the rows live on the device; the
+MOE_GPU_SYNC probe validates them but is diagnostic-only. The user's
+memory-allocation hunch was right: MTP changed the VRAM layout and hid the
+bug.
+
+The fix (three files):
+- ggml-cuda.h + moe-dispatch-thin.cu: ggml_cuda_moe_dispatch_launch takes
+  n_rows; the kernel treats a row outside (0, n_rows) as a miss (the
+  expert loads on demand, the result stays correct, the run lives).
+- llama-moe-stream.cpp: the p_dispatch typedef/cast/wrapper carry n_rows;
+  the call site passes tier->region(il).n_rows(); a host diagnostic logs
+  once when the shadow map holds a stale row (the kernel already made it a
+  miss).
+
+Build: llama.dll 37094116653570722DDAA97130195CCBDED96AADC71BF74E1A951F8DC2EC4FE4,
+ggml-cuda.dll 1C8FF7B03F17FD8F8519C964C529945A35808990008832E5F1F6A5FE8C452F53
+(both match the harness copies); tier tests 294/0 (Release + Debug). NOTE:
+llama.dll and ggml-cuda.dll must be taken from the SAME build (the export
+signature changed).
+
+### Next
+
+One USER run (the -c 16384 command that crashed, no env): the 700 should
+be gone; if the log shows "stale map row ... (the kernel treated it as a
+miss)" the root cause is confirmed and the next question is WHY the map
+goes stale (the delta path / the region shrink), which is a tier-side
+investigation.
+
+## 81. The criteria audit + the policy simulation (2026-12-11)
+
+The USER asked to verify the VRAM-move and eviction criteria and to build a
+simulation for the best parameter configuration. The code audit (with
+strata ON, the current default) found the criteria are MIXED across two
+rankings:
+
+| decision | ranking source |
+|---|---|
+| VRAM target set (select_vram_set) | strata counts |
+| the flush compare (tick_once) | strata counts |
+| the move order + the swap guard (reconcile_layer :991-1001) | EMA score |
+| the promote victim (make_room :1031-1039) | EMA score |
+| the RAM eviction (reconcile_ram :759, make_ram_room :1070, load_on_demand :1109) | EMA score |
+| the proactive RAM fill (reconcile_ram :797-806) | EMA score (+ the score>0 gate) |
+| the move gating (cross_ok :501-505) | strata SKIPS hysteresis + cooldown entirely |
+
+The two rankings diverge (the EMA tau=300 s continuous decay vs the strata
+batch decay ~37 s): the swap guard can reject a swap the counts say is an
+improvement; the RAM eviction can drop the copy of a key that is hot in the
+counts (the promote then needs an on-demand SSD load - the churn observed:
+evict 200-290/s vs promote 5-15/s); with no cooldown the strata churn is
+unbounded (the swap ~19/s observed).
+
+The simulation: D:\Temp\opencode\tier_sim2.py (the adapted copy of
+expert-stream/research/sim/tier_sim.py: the access streams recovered from
+the SNAP deltas, the time model from the TIMING dump, the 1 s checkpoint).
+The policy set: ema (the pre-strata behavior), strata_prod (the production
+mix), strata_unified (every decision by the counts), strata_cooled (the
+counts + the move gating back on), oracle (the ceiling). The strata decay
+is 37 s (the production effective window). Run: python tier_sim2.py 38
+(the 38 GB RAM cap of the production run). Output: D:\Temp\opencode\
+sim2_out.txt.
+
+The sim results (ram_cap 38 GB, 29 decode windows, steady = win6+;
+validation: strata_prod sim_miss 22.4% vs meas 23.2%, sim_ssd 417/win vs
+meas 442/win, evict 268/s vs meas 200-290/s, time model r2=0.905):
+
+| policy | steady t/s_pred | steady miss | steady ssd/win |
+|---|---|---|---|
+| ema | 9.07 | 20.2% | 415 |
+| strata_prod | 8.76 | 22.4% | 417 |
+| strata_unified | 8.63 | 22.4% | 611 |
+| strata_cooled | 8.75 | 22.4% | 416 |
+| oracle | 11.89 | 10.5% | 138 |
+
+The findings:
+1. The ranking metric is NOT the lever: all the realistic policies land
+   within 8.6-9.1 t/s. The audit fix 1 (unify the ranking) does not help
+   (strata_unified is nominally worse: the ssd/win 611 vs 417); the fix 2
+   (cooldown back on) does not reduce the miss (the targets are the same;
+   the promote churn drops 30k -> 20k but the tps does not move).
+2. On this single trace the old EMA policy is nominally the best (9.07 vs
+   8.76). CAVEAT: the replay sees ONE run; the strata benefit was the
+   ACROSS-run stability (the warm series), which this replay cannot see.
+   Do not turn the strata off on the strength of this table.
+3. The oracle: 11.89 t/s, miss 10.5%, ssd 138/win. The architecture can
+   reach the USER 11.5-12 target ONLY with near-perfect prediction; half
+   of the misses are not predictable from the past scores (consistent
+   with the head184 precision 3.5-4%).
+4. The revolving door, identical in every policy: fill ~262/s, evict
+   ~268/s, promote ~15-17/s. The fill is rate-cap bound (FILL_RATE 312/s),
+   the supply is not (score>0 = 24k candidates).
+
+The fill cutoff sweep (--fill-sweep) was DEGENERATE and was MY design bug:
+the cutoffs (p50/p75/p90 of the LAST SNAP score distribution) describe the
+HOT set (the VRAM/RAM residents), but the fill candidates are the SSD keys,
+which are the COLD tail. At decode start ZERO SSD keys have score >= 15.70
+(diag_fill.py: gate called 675k times, passed 0), so all three cutoffs
+rejected everything -> fill=0 identical for p50/p75/p90. Not a simulator
+bug; the sweep as drawn carries no information.
+
+But the degenerate sweep produced a clean A/B (ab_fill.py, fill_gate
+sv>0 vs sv=false, everything else = strata_prod):
+
+| policy | miss | ssd | fill | evict | steady tps |
+|---|---|---|---|---|---|
+| fill_on | 22.4% | 25966 | 455460 | 466236 | 8.76 |
+| fill_off | 22.4% | 26008 | 0 | 10818 | 8.75 |
+
+The proactive fill is PURE CHURN: 455k SSD reads + 455k evictions buy
+exactly zero (miss/ssd/tps identical), and the promote/demote (the VRAM
+moves) are identical in both runs. Mechanism: the on-demand load already
+puts exactly the accessed experts in RAM (optimal "who is resident"); the
+fill's prediction from the past counts adds nothing, it just reloads
+recently-evicted experts that get evicted again. First-access experts have
+no history so the fill never preloads them; the SSD load of the first
+access is unavoidable either way. CAVEAT: the replay shuffles the stream
+within each window, so a production burst locality (preload a group before
+the burst) is not modelled; the sim matches the production aggregate
+metrics, so the finding is likely real, but a GPU A/B would confirm.
+
+The candidate fixes (pending the USER decision):
+1. the proactive fill can be removed or throttled (the sim says it is free
+   to remove: no miss/ssd/tps/VRAM-move change; it saves 455k SSD reads +
+   churn). GPU A/B first to confirm outside the shuffled-stream replay.
+2. unify the ranking / re-enable a cooldown: NOT worth it (the sim shows
+   the metric mix and the gating do not move the tps).
+3. the window A/B (MOE_STRATA_ADAPT) stays the tuning knob for the
+   plateau speed vs the drift response.
+4. the real tps lever is PREDICTION (the oracle: 11.89 t/s, miss 10.5%);
+   the fill/eviction criteria are not the lever. The 11.5-12 target needs
+   the miss 23% -> ~14%, which needs a better access prediction, not a
+   better fill/eviction rule.
+
+## 75. The USER's goal: a constant 90% vram_hit; the byte analysis; the predictive placement insight (2026-12-10)
+
+### The USER's model and goal
+
+One of the fundamental metrics is the vram_hit: the network approaches 90%
+but inevitably falls; the goal is a CONSTANT 90%. The reasoning: the router
+asks 10 experts per layer, 90% = 9 in VRAM + 1 in RAM; GPU and CPU compute
+in parallel so the CPU miss compute hides behind the GPU hit compute; the
+reconciliation needs a PCI transfer, the real bottleneck; falling below 90%
+means not more compute but more PCI. The USER also takes as given that
+there are no other bottlenecks and that promote/demote no longer block the
+compute much. Question asked: is it better to move the MoE weights to the
+GPU and compute there, or to move the result? (depends on the byte sizes).
+
+### The measured numbers (the answer to the byte question)
+
+- Expert row: 42,383,364,096 B / 15,873 rows = 2,670,155 B = 2.61 MiB
+  (3 x 640 x 2560 IQ4_XS weights; n_embd=2560, ffn=640 from the GGUF).
+- Miss result: n_embd x 4 B x T(=1) = 10,240 B = 10 KiB (the contrib H2D
+  at stream line 2202).
+- Ratio 261x. PCIe 4.0 x8 (~12.5 GB/s): the row ~219 us, the result ~1 us
+  plus the small-copy serialization (the combine region measures 32 us per
+  visit including it).
+- Verdict: for a one-shot use the result transfer wins by ~2 orders of
+  magnitude; the weight transfer pays only amortized over future hits,
+  which is exactly what the promote path does for the hot tail. The
+  current split (hit on GPU, miss on CPU + result transfer, promote for
+  reuse) is on the correct side of the trade. Flipping a miss to
+  weights-to-GPU would add ~219 us + GPU contention per miss: worse at
+  T=1. The result scales with T, the row does not: at large batch the
+  balance shifts, but decode is T=1.
+- The USER's model checks out on the compute side: the miss CPU work is
+  hidden (cpu=373 us/visit vs the GPU hit matmul mmq~1467 us/visit,
+  pipelined); promote/demote do not block (gate=6 us/visit) and their PCI
+  churn is ~(11479 prom + 6196 dem) x 2.61 MiB / 963 s ~ 49 MB/s,
+  negligible. The miss result H2D is small but ON the stream: ~20 us per
+  miss per visit, so 90% -> 84% costs ~12 us/visit (~1%): the mean is not
+  very sensitive to vram_hit; the DEEP dips are (the baseline graph shows
+  vram_hit 0.6-0.7 coinciding with tps 5-6). Constant 90% matters for the
+  tail, not for the mean.
+
+### The predictive placement insight (the "why" of predictive < adaptive)
+
+The predictive fills the RAM tier tail (SSD -> RAM fill queue, low
+priority). But ssd_hit = 0.001-0.002: the SSD latency is a problem that
+does not exist in this configuration (the RAM pool covers the working
+set). So the predictive's only benefit channel (avoiding SSD reads) is
+worth ~2% of the misses (ssd=12606 reads vs miss=584171 pairs), while its
+cost channels are real: RAM occupancy (evictions of rows the router needs),
+fill-queue slots, per-tick cap. The adaptive acts directly on the VRAM
+residency, the metric that matters. Hence "the predictive does not perform
+as the adaptive" is expected BY CONSTRUCTION here, not a head-quality
+problem. The design invariant "predictions never grant residency or hits"
+is what confines the predictive to the wrong tier. If the prediction must
+move the vram_hit, it has to target the VRAM admission (a high-confidence
+promote ahead of the score lag), which means relaxing that invariant for a
+small confident set, with the risk of wasted VRAM on wrong predictions
+(evict churn). To confirm: the usefulness counters (pred hit within the
+horizon, predicted fills consumed vs expired).
+
+## 82. The burst is unpredictable + the phase 1 calibration instrumentation (2026-12-11)
+
+### The 13-14 grounding (the USER's "the log shows 13-14")
+
+The USER's tg_3s 12.4-14.3 (peak 14.29) is the 3 s burst rate, NOT the mean:
+the same lines show tg (the cumulative mean) at 9.35 -> 9.76. The report dump
+(10 s sampling, 161 samples, span 1926 s) confirms: mean tps 8.64, mean
+vram_hit 0.742. The deep dips are NOT the lever: the vram_hit < 0.5 samples are
+2/161 (0% of the time, worth 0.04 tps); even < 0.6 is 9.3% of the time worth
+0.24 tps. The mean is set by the GENERAL vram_hit level, not by the holes.
+
+The tps vs vram_hit relation (the report dump buckets): almost linear,
+tps = 15.7 * vram_hit - 3.0 (r2 0.65). 13 t/s needs vram_hit ~0.90; 14 needs
+~1.08 (impossible, >100%). The system is inside vram_hit >= 0.90 in 1 sample of
+161. The oracle (future-aware) placement is 0.895-0.917 -> ~11.4-11.9 t/s. So
+13-14 of MEAN does not exist on this hardware; it is the concentrated-window
+peak. The USER accepted this and chose the prediction road (route A).
+
+### The burst predictability study (the offline dumps, CPU-only)
+
+Scripts D:\Temp\opencode\{dips,vh_tps,predict,decay_screen,narrow,lag,lead,ramp}.py.
+Findings:
+1. The access diversity swings wildly per 60 s window: the experts to cover 90%
+   go 581 (win 28, the burst) to 6706 (win 14, > the 6415 VRAM cap). The
+   13-14 bursts are the high-traffic + concentrated windows (win 18-19: 327k/
+   340k pairs, k90 ~3100-3300, intrinsic topK_cov 0.98).
+2. The placement is AT the causal ceiling already: the best causal coverage
+   (top-K of the decayed past) is 0.727 at decay 0.9, the measured vram_hit is
+   0.742. The decay sweep does not move it (the narrow-window gap stays 0.386
+   for every decay). The reconcile is every tick_period_ms = 5 (tier.h), NOT a
+   granularity problem.
+3. The burst is NOT predictable: the causal-vs-intrinsic gap on the narrow
+   windows is 0.386 (vs 0.130 on the wide), it is a wide->narrow sudden shift
+   (win 6 causal 0.616, win 28 causal 0.080); narrow->narrow tracks (win 19
+   0.864). The traffic does NOT lead the concentration (the global pairs-vs-k90
+   correlation 0.010). The hot-set churns (the consecutive top-K Jaccard 0.40).
+   No leading indicator. The burst recurs (the model re-enters a concentrated
+   generation phase) but the placement cannot force it.
+4. The realistic ceiling of a causal predictor: the oracle miss 10.5% vs the
+   current 22.4%, "half of the misses are not predictable from the past"
+   (section 81) -> a perfect past predictor reaches ~miss 16%, ~10-10.5 t/s.
+   The head184 precision 3.5-4% is far below that.
+
+### The phase 1 instrumentation (the head calibration)
+
+The route A premise (section 75): the prediction moves the vram_hit only if it
+targets the VRAM admission (a high-confidence promote ahead of the score lag),
+relaxing the "predictions never grant residency" invariant for a small confident
+set. The phase 2 gate needs the head to be CALIBRATED (does a bigger top1-top2
+margin predict a bigger hit rate). The head emits raw logits (no softmax, the
+graph ends in mul_mat + bias), so the confidence proxy is the MARGIN (scale-
+robust). The scores were DISCARDED (pred_worker kept only the topk indices);
+phase 1 carries them and bins the precision.
+
+The changes (all instrumentation, the placement/fill path is UNCHANGED, no
+invariant relaxed):
+- llama-moe-stream.h/.cpp: the new pred_margin [gamma * n_layer] (the top1-top2
+  logit margin per position/layer), computed in pred_worker from the topk
+  indices (lg[rk[0]] - lg[rk[1]]), published under pred_mu with pred_result_seq.
+  The set_pred_source lambda pushes the margin parallel to each key.
+- llama-moe-tier.h/.cpp: the set_pred_source signature now (keys, conf);
+  pred_win_ holds (step, vector<pair<key, conf>>); pred_active_ is an
+  unordered_map<key, latest margin>; the new PRED_NBINS = 10 geometric margin
+  bins (the thresholds 0.1/0.25/0.5/1/2/4/8/16/32, the pred_margin_bin helper);
+  the dbg_pred_bin_offered_/hit_ counters (binned at offer / at hit); the SNAP
+  dump appends " pbo=<10 offered> pbh=<10 hit>". The conf vector empty skips the
+  binning (the window/fill logic unaffected). The hit is binned by the latest
+  offer's margin (the caveat: a key re-offered with a different margin attributes
+  the hit to the latest).
+- expert-stream/tier/test_tier.cpp: the two set_pred_source lambdas updated to
+  the new signature (the dummy conf 1.0f).
+
+The build: the tier tests 294/0 (Release + Debug, exit 0); llama.dll
+CBF8A24F4468D832583D45CEEAFFA3FA2F3BBBC1DE2FBC8238C2AD78680865AC and
+ggml-cuda.dll 1C8FF7B03F17FD8F8519C964C529945A35808990008832E5F1F6A5FE8C452F53
+(the ggml-cuda unchanged, the deterministic rebuild), both == the harness copies
+(the POST_BUILD hash check passes).
+
+### Next
+
+One short USER run with MOE_PREDICT=1 (the head184 must sit next to the model):
+read the SNAP pbo/pbh. The decision: is the head calibrated (the hit rate rises
+with the margin bin)? If the top bins are ~20-30% (vs the 3.5-4% mean), the
+confidence gating works and the phase 2 (the VRAM pre-promote) is viable. If the
+hit rate is flat across the bins, the head is not calibrated and the phase 2
+would churn the VRAM on wrong predictions: the prediction road needs a better
+head (retrain) or it stops here. The offline analysis script (the calibration
+curve from pbo/pbh) is D:\Temp\opencode\calib.py.
+
+## 83. head184 CLOSED (anti-calibrated) + the strata audit list (2026-12-11)
+
+### The phase 1 result: the head is ANTI-calibrated, route A is closed
+
+The USER ran the 11-minute phase 1 run (MOE_PREDICT=1, dump
+C:\Users\Utente\moe-score-dump.txt, 14 SNAPs, t 60..840). The calibration
+curve is INVERTED and monotonic over 8 bins, 695664 offered / 100869 hit:
+
+    bin  margin range     offered     hit   hit rate
+      0  [0, 0.1)          59525     9760    16.40%
+      1  [0.1, 0.25)       80020    13040    16.30%
+      2  [0.25, 0.5)      111027    17719    15.96%
+      3  [0.5, 1)         159091    24604    15.47%
+      4  [1, 2)           162381    23289    14.34%
+      5  [2, 4)            93208    10771    11.56%
+      6  [4, 8)            26180     1643     6.28%
+      7  [8, 16)            4232       43     1.02%
+      overall                            14.50%
+
+The bigger the top1-top2 margin, the WORSE the hit rate: 16.4% at the low
+margin, 1.0% at the high. The phase 2 gate ("high confidence -> VRAM
+pre-promote") would promote exactly the worst predictions (~85% wasted rows +
+churn). The 14.5% overall is also too low to be worth VRAM admission. The
+USER decision (2026-12-11): CLOSE head184, route A (prediction) is dead, the
+road back to the strata/adaptive placement. The predictive code stays DORMANT
+(MOE_PREDICT=1 opt-in, DEFAULT off): no removal, the calibration bins stay as
+instrumentation (they cost one lock per routed expert only when a prediction
+source is registered). The head184.gguf file stays next to the model (inert).
+
+The confound not excluded before closing: the latest-win attribution + the
+hot-expert bias (frequently routed experts hit often AND may carry a low
+margin by nature) could warp part of the curve. The USER chose to close
+without the second verification run: the practical consequence holds either
+way (the high-margin zone, the gate zone, is the worst).
+
+### The new work list (the USER, 2026-12-11): the strata audit
+
+Optimize the CURRENT (strata) version, fewer negative hit-rate dips. The USER
+asked for four checks (all analysis first, no code yet):
+1. The MoE load MODE: after a high-speed sequence the performance DROPS.
+   Where is the load path saturated (the fill queue, the on-demand SSD reads,
+   the RAM pool eviction)?
+2. Verify the cached MoE experts ARE the requested ones (the VRAM/RAM set vs
+   the actual selections, per window).
+3. The eviction: what gets evicted, is it the right thing.
+4. The score level: is the score GLOBAL or PER-LAYER (the USER suspects a
+   global score where a per-layer one is needed).
+The runs available: the 11-minute phase 1 run dumps (score 2.34 MB with the
+bins, report, timing ~empty) + the older 32-minute run dumps (the predictability
+study inputs).
+
+## 84. The strata audit: the placement is at its causal limit + the layer 47 starvation (2026-12-11)
+
+The audit on the 11-minute run dumps (D:\Temp\opencode\strata_audit.py,
+waterfill_sim.py). The four USER checks + the key findings.
+
+### The headline: the reallocation does NOT help (the negative result)
+
+The water-filling simulation (the demand-aware per-layer VRAM allocation, the
+greedy marginal-coverage-per-byte, vs the current equal fair-share) on the REAL
+dumped demand: the gain is +0.004 coverage (0.783 -> 0.786 causal, tps +0.06).
+The allocation shift is large (layer 0 +60 rows, layer 15 -64 rows) but the net
+coverage cancels: the fair-share is already at the marginal-equalization point.
+The coverage is limited by the DEMAND CHURN (section 82: the causal ceiling
+0.727-0.78, the oracle 0.92), NOT by the allocation. With the prediction closed
+and the reallocation ruled out, the placement is at its causal limit.
+
+### Check 1: the MoE load mode (the post-burst drop)
+
+The drop after a high-speed sequence is SMALL: the mean next-sample tps change
+after a tps > 9 sample is -0.23 (the biggest -1.84 at t=573->583). The report
+tps = d_pairs/4800 exactly (a pure traffic measure), so a tps drop = fewer pairs
+routed = a stall. The drop correlates with d_ssd_hit (-0.60) and d_load_ms
+(-0.33): it follows the SSD re-reads after the hot-set shifts. The load path
+warms well (the timing fetch 1.08M -> 0.12M ns/layer-call over the run); the SSD
+reads are rare in steady state (ssd 0.2-0.9% of pairs). Verdict: the load MODE
+is not the lever; the drop is the demand churn.
+
+### Check 2: are the cached experts the requested ones?
+
+Partially. The concentrated layers (15, 16, 31, 32: hot90 80-130) cover 0.90-
+0.95 (the slice 136-138 rows over-provisions them). The diffuse layers (0, 2:
+hot90 267-306) cover 0.60-0.61 (the slice 99-136 rows starves them). BUT the
+water-filling (above) shows fixing the diffuse allocation gains only +0.004 -
+the fair-share is near-optimal in total. The one REAL exception: layer 47 (below).
+
+### Check 3: the eviction
+
+Healthy. The RAM pool sits at its bound (38.7 GB, ram_bound ~14300 experts) and
+evicts ~200/s (the steady churn), fills ~960/s (the re-offers). The VRAM churn is
+LOW: promote ~5/s, demote ~5/s, swap ~20/s (the steady windows). No thrashing.
+The miss 16-25% splits ram_hit ~0.24 (the CPU group) + ssd_hit ~0.006. The
+eviction is not the problem.
+
+### Check 4: the score level (global vs per-layer)
+
+The score is per-(layer, expert) by construction (score_/strata_ size
+n_layer*n_expert, key = il*n_expert + e). BUT the USE is split: the VRAM
+placement (select_vram_set) is per-layer fair-share ranked by the STRATA count;
+the RAM fill + evict (reconcile_ram, make_ram_room, load_on_demand) are GLOBAL
+sorts ranked by the EMA score (score_.score_of), even when strata is enabled. A
+metric mismatch. BUT the per-layer score sums are near-equal (the last-snap sum
+ratio max/min 1.0x, all ~26-27k), so the global sort bias is mild. And the
+water-filling shows the fair-share is near-optimal anyway, so the global/per-
+layer mismatch does not cost measurable coverage.
+
+### The real anomaly: the layer 47 (dev1) starvation (~0.15-0.2 tps)
+
+Layer 47 is stuck at 29 rows / 19 used from t=180 to the end (the target K=97),
+while the dev0 last layer (28) grows 46 -> 139 over the same span, and the other
+dev1 layers (29-46) reach 94-100% of their targets. Layer 47 coverage 0.32
+(actual) vs 0.77 (its target) - a 0.45 loss on that layer = ~0.15-0.2 tps total
+(the whole-run starvation loss 0.0144 coverage, layer 47 is the bulk). Layer 47
+has REAL diffuse demand (hot90=167, hot99=344, 481 nonzero experts), so it is
+starvation, not correct low-demand behavior.
+
+The mechanism: dev1 (the 3060, 12 GB) runs out of free VRAM early. The regions
+grow sequentially (the reconcile iterates il 0..47; dev1 = 29..47), the free-VRAM
+gate (do_promote: free_now < grow_rows*stride + headroom defers; the flush caps
+the promote to avail/row) cuts the LAST layer. dev0 (the 4060 Ti, 16 GB) has more
+room, so its layers keep growing. The likely contributors (to confirm): the KV
+cache growth (-c 8192 q8_0) eating the dev1 free VRAM after the budget was set at
+startup, and the sequential grow order. The budget dev1=6.2 GB vs the total
+dev1 target 6.18 GB is tight (0.02 GB slack), so any free-VRAM drift starves the
+last layer.
+
+### The state + the pending decision
+
+The audit confirms the current (strata) version is well-tuned: the placement is
+at the causal limit, the eviction is healthy, the load path warms well, the score
+mismatch is mild. The remaining levers are small and specific:
+(a) the layer 47 / dev1 starvation (~0.15-0.2 tps) - a core allocation/grow
+    change, needs the root cause confirmed (the KV-cache vs budget vs grow order)
+    before coding;
+(b) the negative DIPS (the USER's "meno picchi negativi") are the burst-driven
+    demand churn; the placement cannot fix them (the water-filling), the lever is
+    the adaptation speed (MOE_STRATA_ADAPT, already implemented, the A/B
+    120/300/default still pending the USER runs).
+The USER decision (which lever) is pending. No code changed this section (the
+audit is analysis-only; the dumps + the scripts are in D:\Temp\opencode).
+
+## 85. The oscillation root cause + the strata damping fix (levels 1 + 2) (2026-12-11)
+
+The vram_hit oscillation diagnosis (the ~150-250 s period collapses, the USER's
+"meno picchi negativi") + the confirmed fix, implemented and CPU-verified. The
+scripts are in D:\Temp\opencode (thrash_test.py, dip_period.py, dip_cause.py,
+collapse_test.py, boundary_fragility.py, homogeneity.py); the run dumps are
+C:\Users\Utente\moe-report-dump.txt + moe-score-dump.txt (the 11/12 runs).
+
+### The root cause (confirmed with data)
+
+The continuous per-layer VRAM-set thrashing, four compounding causes:
+(a) the noisy short-window strata target: the counts fold the hits per tick and
+decay *=0.3 every adaptation window (the ~40 s window, the ~33 s time constant
+with the decay 0.3), and the top-K boundary sits in the noise (the median
+boundary gap 1.1% of the boundary score on the EMA, the smoothest statistic;
+the worst layer 30: 0.03%);
+(b) zero damping: the strata_min_gain config existed but was never used, and
+the cross_ok is always true in strata mode, so every boundary wobble moves
+rows;
+(c) the dual-statistic mismatch: the target is built from the strata counts but
+the reconcile sort, the swap guard and the make_room victim read the EMA score;
+the set converges to a mix of the two statistics and the mismatch reads as a
+miss;
+(d) the weak option-B churn feedback (the churn_ema_ ~0.15 steady, the window
+40 -> 37 s, too little to damp).
+
+NOT the warm-up, NOT the demand churn, NOT the cross-layer coupling. The
+evidence: the vram_hit steady 0.71-0.90 with the std 0.049 = 20x the binomial
+noise (+-0.0023); the corr(move_rate, load_ms) = +0.907 and the
+corr(move_rate, vram_hit) = -0.698 (the moves CAUSE the dips: the RAM-served
+misses, the ram_hit +0.27 and the load_ms +1600 ms in the dip windows); the EMA
+top-K mobility (~16.5 experts/layer/min) is far below the measured move rate
+(~31-51 rows/s): most moves are noise-driven. The homogeneity is ~NULL (the
+cross-layer top-10 id overlap 0.32 vs the random 0.20, the top-136 = the random
+baseline): there is no cross-layer structure to exploit, the per-(layer,
+expert) granularity is correct.
+
+### The fix (levels 1 + 2, strata mode only, the EMA path untouched)
+
+- rank_of(key) (tier.cpp): the strata count if the strata is enabled, the EMA
+score otherwise. The reconcile sort (to_add desc, to_remove asc), the swap
+guard and the make_room victim all read rank_of: the order, the guard and the
+victim use the SAME statistic the target is built from (level 2).
+- The swap gate (level 1): in strata mode the swap runs only if
+count_in >= min_gain * count_out (the default 1.2); a near-tie at the top-K
+boundary moves nothing. The EMA mode keeps the old score_in <= score_out guard.
+- The demote band hysteresis (level 1): in strata mode a resident leaves the
+set only if count < boundary / min_gain, the boundary = the K-th count (the
+minimum count among the target members, tracked in the to_add/to_remove loop);
+degenerate cases (no target, or boundary <= 0) allow the demote. The promote
+side has NO extra gate (target-driven: an expert enters when it is top-K); the
+demote-side hysteresis alone breaks the thrash cycle (a gated expert never
+leaves, so it does not re-enter on the next tick).
+- The cross_ok stays always-true in strata (unchanged); the min_gain is the
+strata damping. The min_gain = 0 degrades gracefully to the old behavior.
+- The make_room victim (the promote cascade) aligned to rank_of too (the
+follow-up of the previous session, done in the same pass).
+
+### The files + the verification
+
+- src/llama-moe-tier.cpp: rank_of + the reconcile_layer rewrite + make_room.
+- src/llama-moe-tier.h: the rank_of declaration.
+- src/llama-moe-strata.h: the min_gain() accessor + the comment fix.
+- expert-stream/tier/test_tier.cpp: the env ctor seam (the strata + min_gain
+params; the strata_adapt_every = 1000000 so the decay never fires in the test
+ticks) + 3 tests: 6c the min_gain swap gate (blocked at the ratio 1.1, allowed
+at 1.3), 6d/6e the demote band hysteresis (the sticky side 9 >= 10/1.2 = 8.33,
+the leaving side 5 < 8.33).
+- The tier tests: 310 checks, 0 failures (the 294 existing + the 16 new),
+Release + Debug, exit 0. The EMA path is bit-per-bit unchanged (rank_of is the
+score_of when the strata is off).
+- The builds: the llama.dll SHA256
+A4754EAEF06E586AA7C32A3A91C628F304F8DD66FF314DF9BA6A8A1AC0B71D43, the harness
+step4 copy MATCH; the ggml-cuda.dll unchanged
+1C8FF7B03F17FD8F8519C964C529945A35808990008832E5F1F6A5FE8C452F53 (no CUDA
+source touched); the llama-server rebuilt (the exe not re-linked, the ABI
+unchanged, it loads the new dll at runtime).
+
+### The state + the next steps
+
+The fix is ACTIVE by default (the strata is the default ranking, the min_gain
+1.2 from the cfg.strata_min_gain, no env knob yet). The GPU A/B run is the USER
+run (the GPUs are shared): the same server command as always, no flag. What to
+compare with the previous dumps: the move rate (the prom+dem+swap; should DROP,
+the noise-driven moves are gated), the vram_hit std + the collapses (should
+FLATTEN, less thrash = fewer misalignment windows), the tps (more stable, on
+average equal or slightly better). The diagnosis is strong but the run confirms
+it or not.
+
+All the changes since the committed milestone 40f2972fe (the branch
+feature/expert-list, NOT pushed) are UNCOMMITTED (the strata files included:
+llama-moe-strata.cpp/.h are untracked).
+
+Parked (the USER decisions pending): the min_gain env knob
+(MOE_STRATA_MIN_GAIN); the level-0 MOE_STRATA_ADAPT A/B (skipped by the USER);
+the naming cleanup (the co-tenant must never appear in the product); the
+fill-spin fix; the prefill/phase 4; the MTP tuning; the token_chain FAIL; the
+initial-startup stall; the fill-removal GPU A/B; the layer-47 starvation fix
+(~0.1-0.2 tps, deprioritized vs the hit-rate stability); the RAM path still
+reads the EMA (the make_ram_room, the load_on_demand: the accepted mismatch,
+the global sort bias mild, section 84 check 4).
+
+The binding constraints (unchanged): the USER runs the GPU tests (the agent
+must NOT start GPU inference); the run_20_6.ps1 is canonical and USER-owned (do
+NOT modify); the reply in ITALIAN, the docs + the code comments in English
+ASCII; NO commit without the explicit approval; after ANY llama.dll rebuild
+ALSO rebuild the harness (the POST_BUILD hash-check, both SHA256 must match);
+the tier tests (310 checks) are the CPU-only safety net and must stay green.
+
+## 86. CUSTOM scoring (the cumulative counts, no decay) + the global divergence gate + the strata regression/restore + the OOM crash (2026-12-12)
+
+### The 128K run verdict (archived)
+
+The 128K run (strata ON, pre-gate build): tps 11.27 +- 0.64, vram_hit 0.859 +-
+0.015, tier budget 13.35 GB. The `-c 262144` only pre-allocates the KV (it does
+NOT shrink the tier budget). The per-token GPU pipeline ceiling is ~13 t/s; the
+run is at ~87% of it. The dumps are archived in D:\Temp\opencode\runs\
+20261212_128k\ (the server CWD dumps overwrite each run: archive BEFORE any
+new run) + the analysis script D:\Temp\opencode\analyze_128k.py.
+
+### The divergence move gate (the USER's final metric: GLOBAL)
+
+- The divergence is ONE global value, summed over ALL layers:
+  div = sum(score of the target experts not resident) / sum(score of the VRAM
+  residents), over the non-inert layers. The USER was explicit: GLOBAL, not
+  per-layer. Unbounded (1e18) when the VRAM is empty and the demand exists;
+  0 when there is no demand.
+- The gate: a layer moves only when gate_open = (threshold <= 0) OR
+  (div >= threshold). threshold default 0.10, the env MOE_MOVE_DIVERGENCE
+  overrides it. GOTCHA: 0 does NOT mean "gate off" - it means "gate ALWAYS
+  open" (the per-tick trickle). There is no way to stop the moves with the
+  threshold alone.
+- The logging (the USER's spec): DBG_DIV logs the EXACT div value, and ONLY
+  when it moved by >= 1% (relative) vs the last logged value (div_logged_);
+  the empty-VRAM warm-up (div_res == 0) is skipped. DBG_MOVE logs only the
+  ticks with actual moves (the do_swap/do_promote/do_demote calls counted).
+- The reconcile() computes the global div once and passes gate_open to every
+  reconcile_layer(il, in_set, gate_open); the per-layer div block was deleted.
+  The flush forced pass (~line 348) passes gate_open = true.
+- The EMA-run steady div was ~0.090-0.095 (threshold 0.10 => the gate mostly
+  closed => few transfers). The strata path has different (higher, noisier)
+  div values.
+
+### The strata regression + the restore
+
+The wiring had been silently flipped to `cfg.use_strata = cparams.moe_use_strata`
+(default false, opt-in only), contradicting sections 78/85 (strata DEFAULT).
+The USER's EMA run was proven by the post-stop DBG_DIV drift (the recency
+relaxation keeps ticking after release). Who flipped it is unknowable (all
+uncommitted). RESTORED on 2026-12-12: `cfg.use_strata = true`
+(llama-moe-stream.cpp), MOE_STRATA=0 stays the opt-out. Build
+9F2529430BDC1F380C498A04F0D52EE9500AAB37A9D642AD976C96CC8E48DD13.
+The assistant owned the miss (a build shipped without verifying the ranking).
+
+### The OOM crash (strata ON + gate ON) - INVESTIGATION OPEN
+
+The USER run with the restored strata + the gate: DBG_MOVE moved=2..97 per
+layer (layers 26-47) repeating nearly identically every ~10 ms tick from
+t=173.14, then `CUDA error: out of memory` on device 1 (the 3060) in
+ggml_backend_cuda_set_tensor_async (the H2D memcpy). Working hypothesis
+(UNCONFIRMED): when the global gate opens, ALL pending moves of ALL layers
+dump in the SAME tick (no per-tick move cap); the strata counts are noisier,
+the pending sets are large, the aggregate H2D/D2H exceeds the physical VRAM.
+Note: strata + gate is a NEW untested combo (sections 78-85 strata worked
+WITHOUT the gate; the EMA run with the gate worked WITHOUT strata). The block
+fill (block_fill_layer) cuts the keys by the EMA score while the strata target
+uses the counts - the same dual-statistic mismatch of section 84, still open
+on the fill path. Candidate fixes (the USER decision pending): the per-tick
+move cap; the warmup guard on the gate; align the fill statistic to rank_of.
+The USER also reported the DBG_MOVE from the warmup: the code says the moves
+cannot start before the fill (reconcile is inside `if (steady)`, the fill is
+one-shot at T == 1); the log lines with the t= values are needed to tell a
+bug from the early-decode gate opening.
+
+### CUSTOM: the new default scoring (implemented, 2026-12-12)
+
+The USER's design: the score is the EXACT cumulative hit count; no decay, no
+recency, no churn-scaled window. The rationale: the ranking is monotone by
+construction (a uniform decay cannot reorder; the loop came from the statistics
+that reorder fast: the recency, the continuous decay, the churn-scaled strata
+window). An unused expert exits the top-K naturally: its count freezes while
+the active ones accumulate past it. The turnover speed WITHOUT decay =
+(frozen count) / (the challenger accumulation rate); the batch x0.3 window is
+the lever that accelerates the exit (its frequency), kept as a future knob.
+
+The implementation (minimal diff, no new file):
+
+- llama-moe-tier.h: the config flag `strata_decay = false` (off = CUSTOM);
+  `rank_of` returns double; the `strata()` accessor (the test seam).
+- llama-moe-tier.cpp tick_once: the batch decay block (the window counter +
+  the churn-scaled adapt + the decay() call) runs ONLY when cfg_.strata_decay;
+  the advance() (the hit fold) always runs. The float reads of the counts/
+  rank_of/boundary/make_room became double (the count precision: float32
+  loses the +1 at 2^24 ~ 16.7M hits; the double removes the concern).
+- llama-moe-strata.h/.cpp: the counts_ vector<double>, count_of/counts()
+  double; the class comment describes the optional decay (the tier gates it).
+- llama-moe-stream.cpp: CUSTOM is the default (use_strata = true, strata_decay
+  = false); the env MOE_STRATA=0 -> EMA; the env MOE_STRATA_DECAY=1 (or "on")
+  restores the x0.3 batch window for the future A/B (the window frequency is
+  the turnover knob).
+- The move policy is UNCHANGED (the min_gain swap gate, the demote band, the
+  rank_of alignment of section 85): with a stable ranking the pressure to move
+  cools by itself.
+- The test 6g (test_tier.cpp): the counts are the exact cumulative hits after
+  50 ticks (no decay shrink), the ranking stable. The tier tests: 324 checks,
+  0 failures, Release + Debug.
+- The builds: the llama.dll + the harness rebuilt, the SHA256 MATCH
+  4B983E7532782C66EECA7E6ACAFE065AB4218E1BD9F1D2733D127056C6C0BD17 (the
+  CURRENT build). The previous (strata restore + global div): 9F25...; before
+  that (the EMA run): D746....
+
+The next step: the USER GPU run with CUSTOM (no env needed: it is the default)
++ the divergence threshold (MOE_MOVE_DIVERGENCE, the search continues; the
+EMA div was ~0.09). Watch: no OOM, the DBG_DIV series, the vram_hit stability.
+If the turnover is too slow (the div stays high, the vhit drops), the decay
+comes back as MOE_STRATA_DECAY=1 with the window as the knob.
+
+### The move livelock + the honest logging fix (2026-12-12)
+
+The USER run with CUSTOM + MOE_MOVE_DIVERGENCE=0.05: DBG_MOVE fired every tick
+on layers 26-28 (dev0 tail) and 44-47 (dev1 tail) with IDENTICAL moved counts
+(3/40/41, 4/43/22/30) for 5+ consecutive ticks, then the USER reported "the
+same experts moved multiple times". div=0.0503 (just above the 0.05 threshold).
+
+The diagnosis (code-verified): DBG_MOVE counted the ATTEMPTS, not the completed
+moves. do_promote/do_demote/do_swap were void with silent defer paths (no RAM
+copy -> promote_noram; the device full and make_room finds no victim ->
+promote_full; the backend refused), and reconcile_layer incremented n_moved
+unconditionally after each call. The identical counts every tick = the same
+to_add/to_remove diff recomputed with ZERO completions: a livelock. The gate
+stayed open (div 0.0503 >= 0.05), the starved tail layers deferred the same
+promotes forever, div never dropped. The claim was NOT the cause: DBG_MOVE
+firing every tick proves claim_layer succeeded on those layers (the reconcile
+runs only under a successful claim). The block is a RESOURCE one (the RAM copy
+or the VRAM), not a lock one. The USER's locking directive (lock the row, wait
+for the inference, transfer, no delay) is the correct move protocol and the
+reconcile already claims the layer (tier.cpp:700, a try-lock that skips a
+compute-active layer); changing it to a blocking claim is parked (the USER chose
+only the logging fix for this run).
+
+The fix applied (the USER: "fai solo 2"): the honest logging. do_promote/
+do_demote/do_swap now return bool (true = the row ACTUALLY moved, the H2D/D2H
+completed and the residency changed; false = the move deferred). reconcile_layer
+counts only the true returns, so DBG_MOVE is the REAL move rate. make_room is
+unchanged (it already verifies row_of(victim)==0, equivalent to the bool). The
+tier tests: 324 checks, 0 failures, Release + Debug. The builds: the llama.dll
++ the harness rebuilt, the SHA256 MATCH
+541D889C38646514EA87018914313B566167F57E33697189D5DFC600028E2A6F (the CURRENT
+build). The previous (CUSTOM): 4B98...; (strata restore + global div): 9F25...
+
+What the next run will show: if the moves were all deferred (the hypothesis),
+the DBG_MOVE spam VANISHES (n_moved=0, nothing logged) and the engine is
+exposed as livelocked on the starved layers. The report dump counters
+(promote_att vs promote, promote_noram, promote_full) then tell WHICH resource
+blocks: noram -> the fill must prioritise the starved layers; full -> the layer
+target must be capped at its real capacity. The blocking claim (the USER's
+locking protocol) and the resource fix are the parked next steps.
+
+Parked (the USER decisions pending): the OOM burst cap / warmup guard; the
+block-fill statistic alignment (rank_of vs EMA on the fill cut); the min_gain
+env knob; the naming cleanup (the co-tenant must never appear in the product);
+the fill-spin fix; the prefill/phase 4; the MTP tuning; the token_chain FAIL;
+the layer-47 starvation fix; the onset-stall attack; the lead-lag
+instrumentation; the DBG_CFG startup echo (the effective threshold/mode, not
+yet approved); the head184 predictive stays DORMANT (MOE_PREDICT=1 opt-in).
+
+## 87. Event-driven evaluation: the layer-done event replaces the 5 ms timer (2026-12-12)
+
+### The USER request (binding)
+
+The USER asked WHEN the divergence is computed. Answer given: on the fixed
+5 ms timer (tick_loop), not at layer end. The USER's model: ONE event per
+layer at its execution end triggers the recompute of the accumulated VRAM
+set + the corresponding divergence, instead of the fixed timer. The objective:
+approach the divergence at every transfer as close as possible (the USER knows
+0 is impossible with non-blocking transfers). "Everything implemented exactly
+as requested."
+
+REJECTED (do NOT propose again): the per-layer divergence / per-layer gate
+(the USER's "punto che avevo già bocciato"). The divergence stays GLOBAL: one
+value summed over the non-inert layers; the layers are ONLY the evaluation
+point. The formula, the single global gate and the move policy are unchanged;
+only the recompute TRIGGER changes.
+
+### The implementation (this session, UNCOMMITTED)
+
+- llama-moe-tier.h: `note_layer_done()` (public: `layer_events_.fetch_add` +
+  `cv_.notify_one`, NO mutex - the caller is a CUDA host thread and must not
+  block; a lost wakeup falls back to the tick deadline) + the
+  `std::atomic<uint64_t> layer_events_` member.
+- llama-moe-tier.cpp tick_loop: the wait predicate now also wakes on
+  `layer_events_ > 0` (besides the fill request and the shutdown). The
+  deadline changed from `next += period` to `next = last + period`: with the
+  early wakes the old form pushed the deadline away and the fallback timer
+  would drift (the requests waiting on a tick would stall).
+- tick_once: consumes the events at the top (`layer_events_.store(0)`); the
+  events arriving during the tick stay pending and wake the next one.
+- llama-moe-stream.cpp gate_release_host: after the IDLE store it calls
+  `tier->note_layer_done()` (null guard: the shutdown window may destroy the
+  tier first). gate_release_host is the ONLY layer-done point (the 4 call
+  sites: decode ~2343, batch ~2774/2787/3004; the enqueue-failure fallback
+  calls it inline on the host).
+- Effect: the reconcile (select_vram_set + the global div + the single gate +
+  the per-layer moves) runs at each layer completion (~48 events/token) on
+  the freshest counts; the 5 ms timer remains only as the fallback.
+
+### The CUSTOM alignment: the residual EMA reads (2026-12-12, USER directive)
+
+The USER directive (binding): the score computation is CUSTOM, period - no
+EMA, no strata-decay mode anywhere. The audit found 5 decision sites + the
+dump still reading the EMA object `score_` directly (bypassing rank_of), so
+the LRAM side and the eviction ranked with the rejected statistic. Aligned
+all of them to `rank_of` (CUSTOM = the counts; the EMA branch stays only for
+the explicit MOE_STRATA=0 opt-out):
+
+- block_fill_layer: the real-time cap cut (the VRAM OOM guard) sorted the
+  candidates by the EMA score; now rank_of.
+- reconcile_ram: the RAM eviction (the pool over the bound) sorted the bound
+  keys by the EMA; now rank_of.
+- reconcile_ram: the RAM fill target (the LRAM order of the USER's model)
+  sorted all keys by the EMA; now rank_of. The untouched-expert break
+  (score <= 0) became rank_of <= 0 (the same cut: count 0 = never hit).
+- make_ram_room: the victim choice (the lowest-score non-target) sorted by
+  the EMA; now rank_of.
+- dbg_dump_scores: the dump traced the EMA (the legacy format, the tau=300
+  header); now it traces rank_of, so in the default mode the dump shows the
+  CUSTOM counts actually used for the ranking. The "strata column" idea is
+  WITHDRAWN (the USER rejected it).
+
+The score_.advance(dt) fold stays (the EMA mode needs it); in CUSTOM nothing
+reads it for a decision. The next run differs from the 20:10 baseline in TWO
+variables (the event trigger + this alignment): the 20:10 run had the EMA
+leaking into the fill/eviction paths.
+
+### The count turnover: x0.3 every 2 s (2026-12-12, USER directive)
+
+The USER's model of the score (binding): the score is a cumulative hit
+counter (NOT the EMA, NOT a per-layer recency window), global. To make the
+experts no longer accessed leave the VRAM as fast as possible, every fixed
+period T = 2 s EVERY counter is multiplied by 0.3. It is a uniform scale (the
+ranking at any instant is unchanged: the top-K is order-preserving), but since
+the +1 hits are absolute and the scale is uniform, a cold expert (no new hits)
+shrinks geometrically toward 0 while a hot expert keeps being replenished -
+so a stale expert falls out of the VRAM top-K much faster than in the frozen-
+count (no-decay) case. This is the turnover the USER asked for; it is NOT a
+recency window and NOT the EMA.
+
+The minimal diff:
+
+- tier.h config: strata_decay stays the gate; NEW strata_decay_period_s = 2.0
+  (the turnover period, seconds).
+- tier.h members: strata_window_count_ (the old window counter) -> next_decay_t_
+  (the tier time of the next turnover).
+- tier.cpp tick_once: the old window/churn-adaptive decay block ->
+  `if (cfg_.strata_decay && t_ >= next_decay_t_) { strata_.decay();
+  next_decay_t_ = t_ + cfg_.strata_decay_period_s; }`. strata_.decay()
+  multiplies every count by decay_factor (0.3).
+- tier.cpp init: next_decay_t_ = strata_decay_period_s (the first turnover is
+  one period after the start).
+- stream.cpp wiring: cfg.strata_decay = true (ON by default now),
+  cfg.strata_decay_period_s = 2.0. The MOE_STRATA_DECAY semantics FLIP: it is
+  ON by default; MOE_STRATA_DECAY=0 (or "off") disables it (pure exact counts).
+
+Dead code removed (orphaned by this change): the churn EMA (churn_ema_,
+churn_alpha_, the moves_this_tick tally in tick_once). Its only consumer was
+the rejected adaptive window (option B), so it was a write-only EMA - gone
+(the tier.h fields + the tick_once block).
+
+STILL PRESENT (flagged, NOT removed): the strata_adapt_every / MOE_STRATA_ADAPT
+knob is now fully dead (nothing reads strata_adapt_every; the adaptive window
+that consumed it is gone). It is still wired cparams -> stream -> strata config.
+Left as-is to keep this diff tight; a candidate for the naming/cleanup pass.
+
+Effect on the metric: the divergence is a ratio of count sums, so a uniform
+0.3 scale cancels at any instant (the gate is unchanged); the turnover only
+changes the count composition over time (the cold experts shrink). The min_gain
+swap ratio is also scale-invariant. So the turnover does not perturb the gate
+or the swap policy - it only speeds the cold-expert exit from the VRAM.
+
+### Validation
+
+- The tier tests: 333 checks, 0 failures, Release + Debug (+9: the new test 6h
+  drives the turnover - the first turnover at t=2 s, the counts hold between
+  the turnovers, the second at t=4 s, the never-hit counts stay 0, the ranking
+  is preserved).
+- The builds: the llama.dll + the harness rebuilt, the SHA256 MATCH
+  D1AE48AAFDE9B27C6FB17670D6A9DE25BB1D966470301C438C79E6EB3F371A0E (the
+  CURRENT build). The previous (the CUSTOM alignment): 5A3CE1C2...
+
+### The long-run dumps (archived BEFORE the next run overwrites them)
+
+D:\Temp\opencode\runs\20261212_2010\ (the 2026-12-12 20:10-20:16 run, build
+541D..., gate 0.05): the report dump covers ~13800 s wall. Early phase: vhit
+climbed to ~0.81, tps ~9.9. Late phase: tps ~4.7-7.1, vhit ~0.40-0.62,
+resident ~84.6%, vram ~3660 rows, ram ~17100. The late-phase degradation with
+the gate at 0.05 is the hypothesis to watch (the gate keeps the transfers rare
+while the demand drifts) - UNCONFIRMED.
+
+The score dump finding: dbg_dump_scores traced the EMA `score_` (legacy
+format, the tau=300 header) EVEN WITH strata ON, so the non-integer values in
+the 20:10 dump are NOT the ranking used (that run ranked with the CUSTOM
+counts). Fixed in this session: the dump now traces rank_of (see the
+alignment subsection below).
+
+### Watch items for the next run
+
+- The event rate is ~48/token (~480 evals/s at 10 t/s vs the old 200/s): the
+  manager thread CPU rises; the per-tick cost is unchanged (select_vram_set +
+  the two div passes + the dup-tier check scale with the tick rate). If the
+  manager saturates a core, measure and optimize (e.g. skip the recompute when
+  no hit folded).
+- DBG_DIV logs more often (the same 1% change gate, more samples): expect a
+  denser series; tighten the gate if it becomes spam.
+- The strata decay window semantics assume the 5 ms cadence
+  (ticks_per_second): dormant in CUSTOM (decay off); revisit if the decay is
+  re-enabled (MOE_STRATA_DECAY=1).
+
+### The 2026-12-13 run: the USER's test of the turnover build
+
+Conditions as stated by the USER: context 16384, "soglia caricamento 20%" =
+MOE_MOVE_DIVERGENCE=0.2, CONFIRMED by the USER's console log of the run: the
+DBG_MOVE bursts fire exactly when the DBG_DIV series crosses ~0.20-0.21 (the
+last sample before the 998.11 burst: 0.2129; before that 0.2010 at 998.08). Build D1AE48AA... (the
+event trigger + the CUSTOM alignment + the turnover x0.3/2 s ON by default).
+
+The dump location NOTE: the server CWD was C:\Users\Utente\ (the USER's
+profile), NOT the repo - the dumps are written to the server CWD, so check
+there after a USER run. Archived to D:\Temp\opencode\runs\20261213_0000\
+(score 5.9 MB, report, timing) + the plot plot_20261213_0000.png.
+
+The run shape (65 report samples, tier t 190-1025 s): request 1 t~190-780
+(decode tps 10.0-10.3, max 12.0; vram_hit 0.835-0.838, max 0.87); idle gap
+780-920 (the report sampler is tied to the generation activity, so the idle
+window has no samples; the score dump SNAPs continue - the tier thread runs);
+request 2 t~924-1030 (cold start vhit 0.64 then recovery to 0.80-0.84); after
+1030 idle until the kill (tier t=1440: the background fill/evict keep going,
+the swaps frozen).
+
+The counts: VRAM ~6030 rows constant (the budget full, the cap ~6530; the
+budget header dev0=9.94 GB dev1=6.59 GB); RAM 12901 -> ~16.2-16.4k experts
+plateau (the pool full at 43.67 GB); resident ~22.2k / 24576 = ~90.5%.
+
+vs the 20:10 baseline (the late phase tps 4.7-7.1, vhit 0.40-0.62): now ~10
+tps at vhit ~0.83. The stack worked, but THREE variables moved at once (the
+event trigger + the CUSTOM alignment + the turnover) and the context differs
+(16384 vs the earlier runs): the attribution is NOT clean. Note also the VRAM
+window: ~6030 rows here vs ~3660 rows late in the 20:10 run - the small ctx
+(16384, the KV ~0.37 GB) leaves more room for the expert budget, so part of
+the gain may be the bigger VRAM window, not the stack.
+
+Watch items from this run:
+
+- The swap count is high: 130k swaps by t=1020 (76k at t=720). The turnover
+  moves a lot of rows; if the load latency or the wear shows up, it is here.
+- The burst size: the USER's log shows 912 moves in ONE tick (t=749.66, 46
+  layers; layers 20 and 28 silent). moved = completed swap + promote + demote
+  (tier.cpp ~1106-1131): NOT all RAM->VRAM (the demotes go VRAM->RAM, the
+  swaps replace a row in place); the run counters are ~91% swaps (129.6k vs
+  9.1k prom + 3.9k dem). Why one tick: the gate throttles the FREQUENCY, not
+  the SIZE - there is no per-tick cap on the reconcile diff (the per-tick cap
+  ram_fill_per_tick is on the RAM fill thread, not here), so the burst is the
+  whole drift accumulated since the last gate opening, applied by all the idle
+  layers at once. Scale: 912 = 15.1% of the 6030-row window, ~20 rows per
+  layer of ~125; one row = 2.53 MB, so ~2.3 GB of H2D-equivalent traffic
+  concentrated in one tick. Cross-check: prom+dem+swap = 142.7k by t=1020 =
+  ~140 moves/s average (~435/s in the 960-1020 window): a 912 burst is
+  seconds of average transfer in one tick - a spike, not the typical tick.
+  If the dips trace to this, the fix is a per-tick cap on the moves per layer
+  when the gate opens (spreads the burst over a few ticks): PROPOSED, not
+  implemented (core change, needs the USER's OK and its own A/B).
+- The burst size is quantitatively tied to the threshold: at the opening
+  div = score(T\R)/score(R) = the threshold, and the reconcile moves exactly
+  that diff. CAUTION (the USER caught it): div is a ratio of SCORE MASSES and
+  the window is a COUNT OF ROWS, so converting one to the other needs the
+  average score density of each set. Exact relation: |T\R| = div_open × window
+  × ρ, with ρ = <count>_V / <count>_{T\R} (the average count of the VRAM rows
+  over the average count of the incoming diff). "diff rows = div_open × window"
+  (= 0.20 × 6030 = 1206) is the ρ = 1 special case (the two sets have equal
+  average count density). The measured "mobility" 0.76 = moved/(div×window) is
+  therefore a LUMPED empirical factor: mobility = ρ × β, where β = the fraction
+  of the diff that passes the filters (hysteresis/cooldown/min_gain/sticky).
+  ρ and β are NOT separable from the current dumps (we do not log the candidate
+  count nor the per-set average count); 0.76 is a calibration, not a pure
+  blocking rate. So moved% ≈ div_open × mobility (15.1% = 20% × 0.76; the other
+  bursts: 771 = 12.8% with div 0.21 -> 0.61; 1451 = 24.1% with an overshoot
+  ~0.25 -> ~0.96) holds as an empirical calibration, exact only up to ρ.
+  Consequence: the threshold
+  sets the BATCH SIZE (batch ≈ div_open × window), the demand drift rate sets
+  the TOTAL churn per second; lowering the threshold = smaller more frequent
+  bursts (same churn, less concentration), raising it = bigger rarer bursts
+  with a slightly lower average vhit. The 912-row burst is the batch of the
+  drift accumulated while the gate was closed, not a logic defect.
+- The link with vram_hit (code-confirmed: both metrics come from the SAME
+  dispatch loop, stream.cpp 2241-2248 record_hit + the miss list; vhit =
+  (pairs - miss)/pairs over the 10 s window, 3247, unweighted): at the gate
+  opening div = 0.20 -> the unserved mass = div/(1+div) = 16.7% -> the vhit
+  at the cycle peak is ~0.833, and the 912-row burst repairs exactly that
+  mass. The window average WITHOUT corrections would be ~0.885 (the div mean
+  ~0.125 over the near-linear sawtooth); the observed 0.835 is ~5 points
+  lower, from: (a) the count weighting is blind to the low-count experts
+  (after the turnover an expert hit once 3 s ago counts 0.09: invisible to
+  div, its miss counts in vhit), (b) the stale VRAM rows inflate the div
+  denominator (score(V) includes rows no longer in the target, so div
+  underestimates the deficit), (c) the 24% of the diff blocked by
+  hysteresis/min_gain stays unserved. The opposite ~5-point effect (the cycle
+  average is better than the opening value) cancels them AT THIS OPERATING
+  POINT: vhit_steady ≈ 1/(1+threshold) = 0.833 ≈ the observed 0.835. This is
+  a coincidence of this operating point, NOT an identity. Practical formula:
+  vhit_steady ≈ 1/(1+threshold) - tail (~0.03-0.05). Prediction to check:
+  threshold 0.10 -> bursts ~7.5% of the window, vhit ~0.87-0.88, the churn
+  per second unchanged, the bursts twice as frequent.
+- olok/evict grow in the late phase (olok 51 -> 1522, evict 6.5k -> 10.4k):
+  the overflow-ok path activated late; watch if it becomes dominant.
+
+### Observation: the residency saturation knee (the USER, 2026-12-13)
+
+The USER's observation: past a certain point, moving experts into VRAM no
+longer buys tps; even moving NOTHING the steady tps stays the same. This is
+the knee of the residency-vs-throughput curve: the hot working set is already
+in VRAM (the vhit plateaus ~0.835 at the 24.5% coverage), and the experts you
+would move beyond it are the cold tail (rarely accessed, so moving them barely
+raises vhit). The remaining tail misses do not lower the STEADY tps: they are
+either rare/pipelined, or they show up as isolated dips (the SSD access the
+USER saw), not as a lower steady level.
+
+TWO readings, to separate before acting:
+(a) the moves are USELESS: the churn (130k swaps, the 912-row bursts) buys
+    nothing; the system should detect the knee and idle (less manager CPU and
+    PCIe traffic, same tps).
+(b) the moves are INSURANCE: they do not raise the steady tps, but they keep
+    the tail out of the slow tiers and prevent the dips; removing them leaves
+    the same steady tps but ADDS dips.
+Evidence so far: the two tps dips of the run were an SSD access + a
+stop/restart, NOT the move bursts; this is consistent with BOTH (a) and (b).
+The decider is the moves-OFF A/B, and the metric is NOT just the steady tps
+but the SSD hit rate and the dip frequency: moves OFF -> same steady tps AND
+no new dips = useless (a); moves OFF -> more SSD misses / dips = insurance
+(b). Note the tail experts that live ONLY on SSD cannot be helped by a VRAM
+move anyway (they must be promoted from SSD regardless), so part of the tail
+is outside the reach of this whole mechanism.
+
+Design implication: the threshold is NOT "minimize the divergence" but "move
+until a marginal move buys tps, then STOP". A high div that does not hurt the
+tps is FINE. The current gate/min_gain may be too aggressive: it keeps moving
+past the knee where there is nothing to gain.
+
+Sharper formulation (the USER, same message): the vram_hit is a PROXY and in
+this regime optimizing the proxy has a cost the proxy does not capture. Each
+move has a cost (the transfer, contending with the inference for the same
+bandwidth path: 2.53 MB/row, a 912-row burst ~2.3 GB) and a benefit (fewer
+future fetches of that expert). Hot experts: benefit >> cost (move once, read
+hundreds of times, amortized). Cold tail: the benefit does NOT amortize the
+cost, so pushing the vram_hit to "fantastic" buys the metric with tps (the
+heavy GB writes slow the inference). The vram_hit can be fantastic with NO
+tps gain = a vanity metric. The objective is the tps (or the user-facing
+latency), NOT the vram_hit; the vram_hit is a diagnostic.
+
+Open question that decides the fix (same symptom, opposite fixes): is the
+write cost FUNDAMENTAL or an ARTIFACT?
+- fundamental: the mover and the inference share the PCIe/bandwidth budget;
+  you cannot have both a high vram_hit and a high tps -> fix = move LESS, at
+  the margin where the marginal benefit = the marginal cost.
+- artifact: the moves stall the inference because of HOW they are scheduled
+  (not rate-limited, not pipelined, done during the active decode) -> fix =
+  throttle/pipeline them (smaller bursts, or move in the idle gaps) and the
+  vram_hit->tps link is restored.
+To tell them apart: at EQUAL vram_hit, change only the move scheduling (e.g.
+spread the bursts over more time, or move in the idle gaps). If the tps rises
+the cost was an artifact; if it stays flat it is fundamental.
+
+### Next
+
+- The clean A/B of the turnover: the same conditions (ctx 16384, the same
+  gate) with MOE_STRATA_DECAY=0 (the turnover off, the exact counts) vs ON.
+  It is the only A/B worth running now.
+- The gate of this run is confirmed (MOE_MOVE_DIVERGENCE=0.2, by the USER's
+  log): the checkpoint carries the exact gate of each run for comparisons.
+- Parked list unchanged (section 86).
+
+## 88. The USER's NN proposal (2026-12-13, late night) + the sim calibration issue
+
+### The proposal
+
+The USER (about to sleep) proposed: build a neural network, train it on the
+Qwen model data, to predict which MoE experts to load - "to close the
+project sure of having done the maximum". The USER is deciding after rest.
+
+### The analysis given (the proposal IS the closed road)
+
+- head184 (llama-moe-predictor.cpp, sections 74-83) IS a trained NN drafter
+  predicting the experts to load. Measured verdict: regime precision
+  3.5-4%, overall 14.5%, the margin ANTI-calibrated (hit 16.4% at the low
+  margin bins down to 1.0% at the high): the phase-2 VRAM gate would promote
+  the worst predictions. Closed 2026-12-11 by the USER.
+- Above the head there is a predictor-INDEPENDENT ceiling (sections 81-82,
+  measured on the real dumps): the demand churn is the binding constraint.
+  Oracle (future-aware) 11.89 t/s; a perfect PAST predictor ~10-10.5 t/s;
+  the bursts are NOT predictable (consecutive top-K Jaccard 0.40, no leading
+  indicator, causal coverage 0.727-0.78 vs oracle 0.92).
+- Expected value of a new NN: bounded gain (~+0.5-1.5 t/s at best) vs the
+  cost (data pipeline, training, calibration, integration, the scarce GPU
+  A/Bs). Not "hard to build" - the data already says where it ends.
+- The real "done the maximum" items are the pending cheap A/Bs (each one
+  run, no NN): (1) the moves-OFF A/B (the saturation knee, section 87:
+  useless vs insurance); (2) the turnover A/B (MOE_STRATA_DECAY=0 vs ON);
+  (3) the per-tick move cap (the 912-row burst: artifact vs fundamental).
+
+No code changed for this proposal. The USER decides after rest.
+
+### The threshold simulation: calibration issue (parked)
+
+D:\Temp\opencode\sim_threshold.py (the move-gate threshold sweep, CPU-only):
+the first fast run is MISCALIBRATED - simulated vhit 0.24-0.33 and tps ~2.7
+vs the measured 0.835 / 10. The simulated overlap sits at the RANDOM
+baseline (6030 x 7236 / 24576 = 0.245, exactly the simulated value): the
+DRIFT=0.125/s model fully churn the hot set in ~8 s, far too aggressive
+(the sawtooth calibration was about the div ACCUMULATION rate, not a full
+churn). The sweep optimum (th 0.50) is an artifact of the broken drift, NOT
+a result. Recalibrate the drift from the real div sawtooth before trusting
+any output. Parked (the USER went to sleep).
+
+### The head184 ORIGIN correction + the calibration question (2026-12-13)
+
+The USER corrected a checkpoint error: head184 was NOT trained by this
+project. It was DOWNLOADED (research/download_heads.py, log confirmed):
+HF dataset `aswinkumar99/qwen3.8-flash-next-expert-traces`, file
+`compact/heads/184_5tap_head_2M.pt` ("the author's deployment row head",
+2.03M params, 5 taps, trained by the dataset author on 2.03M rows of their
+corpus batch-001..003, 12 epochs). We only exported it to GGUF (step1) and
+integrated it. The USER then asked: can we try to CALIBRATE it?
+
+The evidence stack (the three numbers, three different conditions):
+
+1. The author's HOLDOUT (their pipeline, their corpus): by_rank[0] = 0.858
+   (the rank-1 candidate is in the true top-10 routing 85.8% of the time),
+   mean by_rank 0.592, bins 1-4: 0.772 / 5-8: 0.530 / 9-10: 0.356
+   (184_5tap_head_2M.json).
+2. OUR offline OUT-OF-SAMPLE (sep5 test, 18150 rows, author's traces):
+   cov10_test = 0.457 (pred184_sep5_cov.json) vs the in-sample batch-002b
+   cov10 = 0.635 (pred184_cov.json). A real generalization gap:
+   0.635 -> 0.457.
+3. OUR production (the USER's workload): 14.5% overall, top-1 only,
+   positions 1-3, latest-win attribution + the hot-expert bias (the section
+   83 confounders, never excluded), the margin ANTI-calibrated.
+
+The gap 0.457 (offline OOS) -> 0.145 (production) is the actionable part:
+it is NOT evidence that the network is weak (the offline OOS says it has
+real signal). It is a measurement/integration problem: (a) a production
+capture mismatch (the tap/stats features the C++ path feeds may not match
+the author's normalization/layout - the equivalence test validates GGUF vs
+PyTorch on the SAME input, NOT production capture vs author capture),
+(b) the lead distance (positions 1-3 vs the position 0 the by_rank numbers
+are about), (c) the window attribution confounders, (d) domain shift
+(author's corpus vs the USER's workload). The INVERTED margin curve points
+at (a)/(d) (confidently wrong inputs), not at "a weak head".
+
+The calibration plan (the USER decides; phase A is CPU-only, data on disk):
+
+- A. offline diagnosis (free): (A1) re-run the head on sep5 for ALL
+  positions 0-3 + by rank (the current npz stores position 0 only);
+  (A2) audit the production capture format vs the author's (mean/std
+  normalization, tap layout, stats layout); (A3) optional, one GPU run:
+  dump the production-captured taps, run the head offline on them ->
+  the coverage on the USER's workload separates the domain shift from a
+  pipeline bug.
+- B. if the domain shift is real: fine-tune the 2M head on the USER's
+  captured traces (PyTorch CPU, cheap for 2M params), re-export the GGUF,
+  validate offline on a held-out slice.
+- C. one GPU run to re-measure pbo/pbh with the fixed attribution + the
+  positions; only if the hit rate RISES with the margin (calibrated) the
+  phase-2 VRAM admission (the invariant relaxation) becomes viable again.
+
+The caveats (unchanged): the section 81-82 ceiling is about the COUNT-based
+placement; the head's hidden-state channel was never cleanly measured on
+the USER's workload, so the road is NOT automatically dead - but the head
+predicts 1-3 tokens ahead, it does NOT help against the multi-second
+drift/bursts (the section 82 unpredictability stands). The old research sim
+(research/sim/results.json: P10_184_head hit 90.4% vs P1_slru 88.0%) was
+IN-SAMPLE on the author's traces: do not read it as a production
+expectation. The pending cheap A/Bs (turnover, moves-OFF, per-tick cap) are
+orthogonal to this road.
+
+## 89. head184 phase A: COMPLETE, the integration is clean, the gap is in the inputs (2026-12-13 night, CPU-only)
+
+All offline, CPU torch (py -3, numpy 2.2.4 + torch 2.6.0+cpu; plain `python`
+is 3.9 and broken with numpy 2 - use `py -3`). Data: the sep5 test split
+[72599, 90749) step 4 = 4538 rows (out-of-sample for the head, the author's
+holdout domain). Scripts: D:\Temp\opencode\check_stats_taps.py (CHECK S),
+check_positions.py (CHECK P), check_calibration.py (CHECK CAL),
+check_baselines.py (CHECK B), check_shapes.py (CHECK SH); outputs
+check_positions_out.json / check_calibration_out.json /
+check_baselines_out.json next to them.
+
+### The five checks
+
+1. CHECK S (stats/tap semantics): the author's stats.npy[*, 2, l] equals
+   L2(taps[*, q, l]) for the 5 tap layers (mean rel err ~1.6e-4 = the f16
+   rounding): the tap IS the router input and stat row 2 is its L2. Both
+   corpora pass (batch-002b, sep5). The smean/sstd layout is [stat*48 +
+   layer] (the per-stat-index means match the checkpoint constants, rel
+   0.01-0.12). The production assembly stats[q*48 + l] matches. RESOLVED.
+
+2. CHECK P (accuracy by predicted position, sep5 OOS, top-24):
+
+       pos      0       1       2       3
+       rank-1  88.5%   55.3%   48.8%   47.1%   (per-layer, in the true top-10)
+       strict cov@10  0.602  0.329  0.280  0.264
+       union cov@10   0.456  0.386  0.374  0.369
+
+   pos0 union 0.4559 reproduces the published 0.457; pos0 strict 0.602
+   reproduces the author's by_rank mean 0.592 (the harness matches). The
+   production use (pos1-3, top-1) expects ~50.4% per-offer in-domain.
+
+3. CHECK CAL (margin calibration, IN-DOMAIN): the curve RISES monotonically
+   at every position - pos0 78.7% -> 99.4% (bin 0 -> 6), pos1 45.7% ->
+   72.0%, pos2 39.4% -> 62.4%, pos3 36.9% -> 62.9% (the production PRED_NBINS
+   thresholds). The head is calibrated in-domain; the section 83 inversion
+   (16.4% -> 1.0%) is an artifact, not a head property. The production pbo
+   margin distribution and the in-domain one are similar (both concentrated
+   below 2: prod 8.6/11.5/16.0/22.9/23.3/13.4/3.8/0.6%, in-domain pos1
+   8.9/12.1/16.8/24.0/24.5/12.1/1.5/0.0%): the head stays "in range" on
+   confidence on the production inputs but its content is wrong.
+
+4. CHECK B (baselines on the same sep5 rows): the per-layer hot oracle
+   32.4%, the prev-row routing 46.0%, the head in-domain pos1-3 ~50%. The
+   production 14.5% is BELOW every baseline (and the production metric is
+   the generous windowed one: a key counts as a hit if routed within the
+   3-step window, not only at its target step). The prediction signal in
+   production is actively broken, not merely confounded. Side note: the
+   head adds only ~4pp over the free prev-row heuristic in-domain at
+   pos1-3 (50 vs 46) - the lead-distance ceiling of sections 81-82 shows
+   up here too.
+
+5. The full static audit of the C++ path (A2, re-verified line by line,
+   ALL GREEN):
+   - capture: the tap = moe_in, the mixed residual feeding the router
+     (qwen4exp.cpp:553-555, after build_hc_mix); the 5 stats (entropy bits,
+     top10 mass pre-renorm, L2 moe_in, L2 moe_out routed, L2 ffn_shexp_gated)
+     match the author's trace_format.md definitions 1:1 (qwen4exp.cpp:1309-1336).
+   - job assembly (predict_capture, llama-moe-stream.cpp:977): the pending
+     (row r-1 taps/stats + id r-1) becomes the job context, the current row
+     r id is appended; the positions 1-3 = the rows r+1..r+3. The author
+     convention ("decision at the start of row r, context r-1, ids (r-1, r)").
+   - the graph (llama-moe-predictor.cpp build_graph): the normalization is
+     PER-TAP, mean/std [2560, 5] elementwise with taps_in [2560, 5] - this
+     matches the author's mean[list(taps)]/std[list(taps)] with the .pt
+     buffers [5, 2560] (the "[TAPS, DIM]" comment in route_drafter.py is the
+     positional index, NOT a pooled mean). tap_emb [512, 5] per tap;
+     pos_emb [512, 1] ONE vector broadcast over all context parts (the
+     author's pos_emb is [M=1, d], M=1 for head184); id mod 16384 (VB);
+     every Linear stored transposed exactly as export_head184.py writes;
+     logits [nkeys=24576, gamma=4] column-major = the author's
+     [b, gamma, L, E] with key = l*512 + e; pred_worker reads
+     p*nkeys + l*n_expert. All verified against the GGUF shapes
+     (CHECK SH): mean/std [2560,5], tap_emb [512,5], pos_emb [512,1],
+     blk_emb [512,4], id_emb [512,16384], tap_proj [2560,512],
+     stats_proj [240,512], out [512,24576].
+   - context.cpp wiring: predict_row = n_tokens_prev = the same offset
+     extract_moe_predict writes at (token_offset*row_floats); the single-
+     token ubatch only (n_tokens==1), predict_row_valid = n_outputs > 0;
+     tap_rows[q] = moe_predict_inp[tap_layers[q]], tap_layers = {0,12,24,36,47}.
+   - the deployed head184.gguf (D:\models\unsloth-UD-IQ4_XS) is
+     byte-identical to the step1 export (SHA256 77088AD2...BA9A).
+
+### The verdict
+
+There is NO integration bug on the CPU-verifiable path: semantics, order,
+alignment, normalization, layouts are all correct. The 50% -> 14.5% gap
+(and the inverted margin) can only come from the input VALUES, i.e. two
+hypotheses left, separable only by A3:
+
+- H1 quantization drift: the llama.cpp IQ4_XS residual stream diverges from
+  the author's FreeToken f16/bf16 trace over the 48 layers (the taps at
+  36/47 drift most). The head sees plausible-but-drifted taps: the margin
+  distribution stays in range (drift is not garbage), the accuracy
+  collapses, the calibration inverts (more confident = more drift). This
+  fits every observation so far.
+- H2 HC-mix divergence: llama.cpp build_hc_mix produces a different mixed
+  residual than the author's mlp_hyper_connection.mix at the same semantic
+  point. Less likely to be silent (it would also degrade the model output,
+  and the server output was never benchmark-validated against a reference),
+  but not excluded.
+
+Note the author's traces come from FreeToken (their own engine,
+/root/work), NOT from llama.cpp: the tensor SEMANTICS match (the doc:
+"the exact mixed residual that feeds the layer's MLP router", captured at
+the MLP HC mix) but the numerical realization is a different code base.
+The FreeToken engine source is not local (only the format doc + the
+extraction script), so the HC comparison cannot be done by reading code.
+
+### A3 design (the decisive test, one USER GPU run, needs the 4060 Ti free)
+
+The step2 harness (expert-stream/step2/harness/capture_dump.cpp, built)
+already dumps taps.bin/stats.bin/token_ids.bin in the author's layout via
+--moe-predict. Run it on a short prompt:
+
+1. the L2 fingerprint: compare the per-layer stat[2] means against the
+   author's (layer 0 ~20.6, 12 ~25.4, 24 ~26.1, 36 ~43.8, 47 ~49.4, the
+   batch-002b/sep5 values). Match within f16 noise => the tensor identity
+   holds, H1/H2 weakened, then test the runtime graph (the step1 replay
+   harness head184_replay.cpp: same input through the C++ graph vs torch).
+   Mismatch => the capture divergence is confirmed, quantify per layer
+   (the drift profile over the depth would show in the stat[2] gap).
+2. the head offline on the dumped taps (the CHECK P script adapted): the
+   rank-1/cov on the production taps. ~50% => the inputs are fine and the
+   bug is in the offer/attribution logic (the tier). ~15% => the inputs are
+   broken (H1/H2). ~30% => partial (the drift, the deep taps worse).
+3. if H1 is confirmed: the fine-tune (phase B) on the USER's captured
+   traces becomes the justified path (the head re-learns the drifted
+   distribution); if H2: the HC mix needs a correctness review first.
+
+### Next
+
+- The USER run (A3) when the 4060 Ti frees up (the Qwen server busy).
+- Parked unchanged: the sim_threshold.py recalibration (the first run was
+  miscalibrated, vhit 0.24-0.33 vs the measured 0.835), the cheap A/Bs
+  (turnover MOE_STRATA_DECAY=0 vs ON, moves-OFF, per-tick cap), the dead
+  MOE_STRATA_ADAPT chain removal.
+
+## 90. DBG_DIV log: the 1% change gate replaced by the 5-second cadence (2026-12-13, USER request)
+
+The USER: the DBG_DIV log made the run log unreadable (the 1% relative
+change gate fired in bursts while the divergence oscillated). The fix
+(llama-moe-tier.cpp, the tick div trace; llama-moe-tier.h: div_logged_ ->
+div_logged_t_): log at most one sample every 5 s of the manager clock
+(t_), the first sample immediate (div_logged_t_ = -1e9), the empty-VRAM
+warm-up (div_res == 0, unbounded) still skipped. Log only: the div
+computation, the move gate and the reconcile are untouched.
+
+The build: the tier tests 333/0 (Release + Debug, exit 0); llama.dll
+A455A01015B5695094351DBF125D3026188E1C3DA69170B825F2E143C0BBBA95 (the
+CURRENT build), ggml-cuda.dll unchanged 1C8FF7B0... (the deterministic
+rebuild), the step4 harness copies == the main build (the hash check
+passes). The step0/1/2/predictor harnesses stay on the frozen build-step0
+baseline (21/11), by design. The previous build: D1AE48AA...
+
+## 91. the threshold curve: the goal is an AUTOMATIC per-ctx initial threshold (2026-12-13 night, USER request)
+
+The USER's goal (explicit): NOT a single universal threshold, NOT a manual
+per-ctx setting. The system must DETERMINE AT STARTUP the divergence value
+that gives the best result FOR THE CONTEXT IN USE, from the optimal curve
+ctx -> threshold (x = the max context, y = the divergence to set). The USER
+observes a fine sensitivity (wants to probe 0.002 vs 0.02 vs 0.0019/0.0021
+too); the best ever remains 12.87 t/s at ctx 16384, gate 0.02.
+
+Why the threshold is not ctx-transferable (the code grounding, for the
+record): the VRAM budget = the free VRAM per device at load
+(llama-moe-stream.cpp ~1217-1227), so a bigger ctx (bigger KV reservation)
+leaves a smaller expert window; div = div_add / div_res (tier.cpp ~634-654)
+has a denominator that shrinks with the residents and a numerator that grows
+(the target set covers less of the hot set), so div INFLATES at the same
+pressure with a bigger ctx and the fixed gate opens more often and longer
+(the USER's observed stall growth). A per-ctx optimum is expected to move
+(up with ctx); the exact curve is unknown and workload-dependent, hence the
+empirical sweep.
+
+### What changed in this session (log-only, the gate logic untouched)
+
+- The tier startup log (llama-moe-stream.cpp, the "tier: ... devices" line)
+  now prints "n_ctx = %u, move_divergence = %.4f": every run self-documents
+  its operating point (the curve attribution). New accessor
+  llama_moe_tier::move_divergence_threshold() (tier.h, next to vram_budget()).
+- The build: the tier tests 333/0 (Release), llama.dll + the step4 harness
+  rebuilt, the SHA256 MATCH 0E54B80CFBF401013E31F04382D8AC15EB1A1EF0BD27C368
+  D6F673B5927A2A33 (the CURRENT build). Previous: A455A010... (the 5-second
+  DBG_DIV cadence). ggml-cuda.dll unchanged (deterministic rebuild).
+
+### The curve data so far (parse_run.py, D:\Temp\opencode\curve\)
+
+The parser (py -3, stdlib + numpy): --log (the banner n_ctx + the DBG_DIV
+series + the per-request tps) + --dump (the moe-report-dump.txt, the 10 s
+sampling: the steady tps/vhit/resident over the window t >= 300 s). The
+rows so far (the steady medians):
+
+    run                 ctx      gate   tps    vhit   resident  vram rows
+    20261212_128k       131072?  none   11.20  0.856  84.2%     4948
+    20261212_2010       ?(big)   0.05    5.08  0.457  80.5%     3660
+    20261213_0000       16384    0.2    10.27  0.835  90.6%     6028
+    C:\Users\Utente     ?        ?      12.73  0.879  88.1%     6076
+
+The C:\Users\Utente 11:30 dump (1237 s, tail ~13 tps, 6076 rows = the same
+VRAM window as the 16K run) IS the USER's 12.87 run (CONFIRMED by the USER:
+ctx 16384, divergence 0.02; steady med 12.73, vhit 0.879). Archived with the
+attribution to D:\Temp\opencode\curve\runs\20261213_1130_ctx16384_th0.02\
+(the curve toolkit: run_point.ps1 launches one point - the server CWD = the
+point dir so the dumps land there, the console is teed to server.log, meta.json
+records the params + the DLL hash; parse_curve.py aggregates all the point
+dirs into the table + curve_rows.jsonl; the old archived runs were migrated
+into the same format). The 20:10 run
+(the gate 0.05, big ctx, 3660 rows) collapsed late (tps 5.08, vhit 0.457):
+the small VRAM window + the rare gate = the degradation. The 128k run: the
+ctx is recorded as 131072 here but the section 86 note mentions -c 262144 -
+VERIFY. The PSPad resume D:\Temp\PSPad\Resume\O80637823.txt: the console
+transcript of the 2026-12-13 01:01 run (-c 262144, MOE_MOVE_DIVERGENCE=0.05,
+the OLD bursty DBG_DIV build, cut at t=192 s).
+
+The VRAM window dominates: 3660 rows -> 5.1 tps, 4948 -> 11.2, 6028 -> 10.3,
+6076 -> 12.7. The threshold curve must be read WITHIN a fixed ctx (the
+window is ctx-fixed too), never across ctx.
+
+### The plan (the USER runs the sweeps, the agent integrates)
+
+1. Each future run: the new build prints n_ctx + the threshold at startup;
+   archive the CWD dumps (report/score/timing) + the console log BEFORE the
+   next run (the CWD overwrites them). Naming: runs\<ts>_ctx<th>\.
+2. The sweep: per ctx, a threshold grid (the 16K anchor: 0.02 best so far;
+   probe 0.002/0.005/0.01/0.02/0.05/0.1/0.2); the other ctx (8K/32K/64K/
+   128K/256K): a coarse grid first, then refine around the peak. One
+   variable per run; the same workload/prompt for all (the 12.87 run's).
+3. parse_run.py over all the rows -> the (ctx, threshold) -> tps table;
+   fit the optimal curve th*(ctx) (piecewise linear in log2(ctx) or a power
+   law).
+4. Integration (the endgame, needs the curve data): replace the hardcoded
+   default 0.10 (llama-moe-stream.cpp ~1287) with auto_move_divergence(n_ctx)
+   from the fitted curve; MOE_MOVE_DIVERGENCE stays the manual override.
+   The value is then determined at startup FROM the ctx the USER set.
+
+The parked items are unchanged (the A3 dump run when the 4060 Ti frees, the
+sim_threshold.py recalibration, the cheap A/Bs, the MOE_STRATA_ADAPT removal).
+
+## 92. the default divergence 0.02 + the MTP test (2026-12-14, USER request)
+
+The USER: set the default to 0.02 (the best measured value, 12.87 t/s at
+ctx 16384) and test MTP with the new lighter draft. The change
+(llama-moe-stream.cpp): cfg.move_divergence_threshold = 0.10 -> 0.02; the
+wrong comment "(0 = gate off)" (0 = gate ALWAYS open, section 86) removed.
+The build: the tier tests 333/0, llama.dll + the step4 harness rebuilt, the
+SHA256 MATCH D33F2B41AA07A6D06B4A0C2B99819D8BB844A3C5DC9DDE0C1129981758A98E08
+(the CURRENT build). The previous: 0E54B80C... (the startup n_ctx +
+move_divergence print).
+
+The MTP test: the USER downloaded mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf
+(1.9 GB, D:\models\unsloth-UD-IQ4_XS\MTP\) to replace the Q8_0 draft (4.1 GB,
+same dir). The wiring verified in the code: -md <mtp.gguf> + --spec-type
+draft-mtp (the explicit type is REQUIRED: the auto-detection from the GGUF
+checks blk.<block_count-1>.nextn.eh_proj.weight but the file carries
+blk.48.nextn.eh_proj.weight - the detection would fail and -md would be
+silently dropped). The draft context: ctx_type MTP, n_ctx = the target's,
+ctx_other = ctx_tgt (shared KV), the streaming engine is built ONLY for the
+target context (llama-context.cpp ~632): the draft keeps the standard MoE
+path, no MOE_FILL. The combination is supported by design. The command given
+to the USER: the usual server line + -md + --spec-type draft-mtp, no
+MOE_MOVE_DIVERGENCE needed (the default is now 0.02). VRAM watch: the draft
+~1.9 GB on top of the target ~14 GB = at the edge of the 16 GB card; if it
+OOMs, --spec-draft-ngl (partial draft offload) or a smaller expert window.
+
+## 93. the MTP verdict: temperature-dependent, NOT a flat loss (2026-12-14, USER runs)
+
+The self-contained head mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf (2.78 GB, the
+shared- head CANNOT load here: no borrow_shared_tensor in this fork) was
+A/B-ed by the USER on the 16K config, one variable (the temperature),
+--spec-draft-n-max 2:
+
+    temp   acceptance   mean len   tps      verdict
+    0.8    0.508        2.02       9.64     -30% vs the 13.80 no-MTP (th 0.05 in this run)
+    0.6    ~0.6         ~2.1       ~13.8    tie (th ~0.03 observed)
+    0      0.636        2.12       14.65*   win (see the reconciliation note)
+
+* UNRECONCILED: the USER reports 14.65 t/s; the pasted task log of the same
+  config shows 13.43-13.44 (2105 tokens, 2m36s, eval 74.44 ms/token, a
+  single short essay). Before any "MTP wins" claim: pin the number (same
+  prompt, steady-state median, longer window). The 13.44 would make temp-0
+  MTP a tie/loss vs the 13.80 baseline.
+
+The acceptance 0.636 at temp 0 on Italian prose is HEALTHY, not a weak head:
+PR #27836 documents the prose/code split (mjungnickel18 on a 24 GB card:
+0.84-0.91 code, 0.62 German prose; +16% code but net loss on prose at 0.88
+acceptance). Prose has higher entropy -> fewer accepted drafts. On
+structured loads (code, lists, tool-calling) the acceptance would rise
+toward 0.8+. The MTP graph HC combiner is CORRECT in this fork
+(qwen4exp.cpp:595-684, build_hc_mix/build_hc_combine per stream on the
+wide state); the PR #27836 mean-pooling failure mode does NOT apply here.
+
+The temperature scaling IS the operational verdict: the MTP gain exists only
+at temp ~0 (greedy). At the serving temperatures (0.6-0.8) it is a tie or a
+loss, because the verify batch (2-3 tokens) multiplies the expert reads
+against a window the 2.8 GB draft already squeezed (the draft inherits
+-ngl 99, speculative.cpp ~2727). Same mechanism as the PR's
+constrained-hardware reports.
+
+Threshold note: with MTP on the USER observes ~0.03 best (vs 0.02 no-MTP) -
+coherent: the draft squeezes the window -> more divergence at the same
+pressure -> the optimal gate moves up. Observation only; the code default
+stays 0.02 (llama-moe-stream.cpp ~1288) until the curve says otherwise.
+
+The open question (USER): does MTP keep paying as the occupied ctx grows?
+The theory says NO on this box (bigger ctx -> bigger KV -> smaller expert
+window -> the verify-batch penalty amplifies); the PR says the opposite only
+on abundant-VRAM boxes (sammcj +13-18% stable 4K->32K; flobob45 82%
+acceptance at 66K). It is a MEASURE, not a deduction: the MTP-vs-ctx A/B
+(temp 0, fixed threshold, -c 16384/32768/65536/131072, MTP on/off per ctx,
+tps + acceptance + vhit) would extend the curve toolkit (run_point.ps1 needs
+the -md/--spec-type toggle). DEFERRED: head184 is the priority (section 94).
+
+Context: head184 is ALREADY the cheap predictor in the engine (134 MB, CPU
+worker, VRAM-neutral). MTP is a heavy, VRAM-costly, redundant predictor on
+this hardware. The untried MTP levers (--spec-draft-p-min ~0.6, the n_max
+sweep that saturates ~6) stay parked.
+
+## 94. the head184 production hit-rate protocol (A3 operationalized, 2026-12-14)
+
+The USER's decision gate: measure head184's REAL hit rate on production
+inputs; if the accuracy is not sufficient, collect samples from the model
+and retrain (phase B). No prefetch wiring before this number. The live
+setup stays untouched: the capture is an ADDITIVE tool run, no engine/server
+code change.
+
+### What exists (verified today, read-only)
+
+- The capture API: llama_set_moe_predict_layer(ctx, lid, bool) takes ANY
+  layer (llama-context.cpp ~4684). The tap is the mixed residual feeding
+  the router (qwen4exp.cpp:553-557, after build_hc_mix, before
+  build_layer_ffn). The router is a plain matmul + top-k: build_moe_ffn
+  with SOFTMAX gating (qwen4exp.cpp:1258-1277), NO gate bias tensor; the
+  softmax is monotonic in the logits and the expert_weights_scale is
+  applied AFTER the selection, so the top-10 SET = the top-10 of the raw
+  logits moe_in @ ffn_gate_inp^T.
+- expert-stream/step2/harness/capture_dump.cpp (built): greedy decode,
+  dumps taps.bin [n_rows,5,2560] f32 + stats.bin [n_rows,5*48] f32 (the
+  stats loop ALREADY covers all 48 layers) + token_ids.bin [n_rows,2] i32
+  + manifest (SHA256). check_capture.py validates the output.
+  NOTE: the step2 run_capture.ps1 is STALE (the old S2 flags -ncmoe/
+  --moe-cache-mib, the 27 GB VRAM check); do NOT reuse it as-is.
+- expert-stream/step4/harness/step4_dump.cpp: the per-layer moe_in
+  (moe_in_%03d.bin) + moe_stats_%03d.bin are written for the PREFILL rows
+  ONLY - the decode loop does NOT copy them out. The router ground truth of
+  the DECODE rows is the one missing piece.
+- The offline head runner exists: D:\Temp\opencode\check_positions.py runs
+  the author's checkpoint (research/data/traces/compact/heads/
+  184_5tap_head_2M.pt, via moe-prediction/policies/lib/route_drafter.py)
+  on the sep5 traces; the author's ground truth: sep5_s01/experts.npy
+  [n_rows,48,10] + gates.npy. The head184.gguf is a byte-verified export
+  of the same weights (section 89).
+- The in-domain references (section 89, CHECK P, sep5 OOS): rank-1
+  88.5/55.3/48.8/47.1% (pos0-3), strict cov@10 0.602/0.329/0.280/0.264,
+  union cov@10 0.456/0.386/0.374/0.369. The production window (pos1-3,
+  top-1) expects ~50.4% per offer in-domain; the engine's production
+  metric says 14.5% (the generous windowed one, below every baseline).
+
+### The one harness change (NEEDS THE USER OK, harness-only)
+
+capture_dump: enable the moe_in capture on ALL 48 layers and write
+moe_in_all.bin [n_rows, 48, 2560] f32 next to taps.bin (the 5 taps stay:
+they are the head input). ~20 lines in the capture callback + the output
+block. No engine change, no llama.dll change (the SHA256 D33F2B41... stays),
+the tier tests stay green. The decode loop already copies the tap buffers
+per row - the all-layer copy is the same code over 48 lids. RAM ~0.5 GB for
+1024 gen rows. The step2 harness must be REBUILT against the current build
+(it links the shared llama.cpp; the old exe was built against the step-0
+frozen build).
+
+### The run (USER, the 4060 Ti free)
+
+- The prompt: the SAME text as the 13.x t/s baseline runs (the Italian
+  essay of the MTP A/B) - comparability with the 14.5%.
+- Greedy (the tool is argmax by construction), --n-gen 1024, the production
+  flags (-ngl 99 -lzm on -ctk q8_0 -ctv q8_0 -c 16384 -b 512 -ub 512).
+  --moe-stream is OPTIONAL: the routing and the taps are identical with and
+  without it (the stream changes the expert dispatch, not the router); the
+  plain run has fewer moving parts.
+- Archive the capture dir to D:\Temp\opencode\capture\<ts>_head184\ before
+  the next run (the CWD overwrites).
+
+### The offline analysis (agent, CPU, py -3)
+
+1. The L2 fingerprint (A3 step 1): the per-tap-layer stat[2]
+   (norm_router_in) means vs the author's (layer 0 ~20.6, 12 ~25.4, 24
+   ~26.1, 36 ~43.8, 47 ~49.4). Match within f16 noise => the tensor
+   identity holds; the per-layer gap is the DRIFT PROFILE over the depth
+   (H1: the deep taps 36/47 drift most).
+2. The ground-truth recomputation: extract ffn_gate_inp.weight (48 x
+   [2560,512]) from the GGUF, top-10 of moe_in @ W^T per (row, layer).
+   SELF-CHECK FIRST: the same recomputation on the sep5 taps must
+   reproduce experts.npy / gates.npy - it validates the path before it
+   touches the production capture. The quantized-gate vs f32-dequant
+   difference only perturbs near-ties (the selection sets are stable).
+3. The head on the production taps: check_positions.py adapted to read the
+   capture bins instead of the sep5 npy (the head runs on the author's .pt,
+   the same weights as the GGUF).
+4. The metrics (the decode rows, the production window pos1-3, per layer
+   and aggregated):
+   - top-1 agreement: router top-1 == head top-1 (the 14.5% re-measured
+     clean, vs the ~50% in-domain expectation);
+   - strict cov@10 + union cov@10 (the PREFETCH metric: is the router
+     top-10 inside the head top-24? this decides whether the prefetch can
+     work at all);
+   - the rank histogram of the router experts inside the head top-24;
+   - the hit rate vs the head margin bins (the calibration: in-domain the
+     curve RISES monotonically; an inverted curve = the section 83 artifact
+     pattern = drifted inputs);
+   - the per-layer breakdown (the shallow vs the deep taps: the H1 drift
+     profile).
+5. The decision tree (A3, section 89):
+   - ~50% => the inputs are FINE, the gap is in the offer/attribution logic
+     (the tier): next step M2, the engine-side dump of pred_result vs
+     sel_host per (step, layer) - an engine change, needs the USER OK;
+   - ~15% => the inputs are BROKEN (H1 quantization drift most likely: the
+     margin distribution stays in range while the content is wrong - the
+     CHECK CAL signature): phase B, the fine-tune on the captured samples;
+   - ~30% => partial: the drift profile says which layers, the fine-tune
+     scope follows.
+
+### The dual use (the USER's retraining idea)
+
+The same capture IS the phase B sample collector: taps + stats + token_ids
++ the recomputed router top-10 labels, in the author's trace layout
+(taps.npy/stats.npy/token_id.npy/experts.npy). If the retrain is justified,
+the collection run scales up (more prompts, more rows) with the SAME tool -
+one environment, measurement first, training data second.

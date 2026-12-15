@@ -165,3 +165,12 @@ AGENTS.local.md
 
 # runtime server logs (console captures, not source)
 /docs/log-*.txt
+
+# end-of-run score dump for the offline allocation study (TEMP debug)
+moe-score-dump.txt
+
+# local build/debug artifacts (not source)
+/test_crash.obj
+/vc140.pdb
+expert-stream/crashdump/build/
+expert-stream/predictor/build/

@@ -1794,6 +1794,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_score_window = params.moe_score_window;
     cparams.moe_hyst_ticks   = params.moe_hyst_ticks;
     cparams.moe_cooldown_s   = params.moe_cooldown_s;
+    cparams.moe_use_strata        = params.moe_use_strata;
+    cparams.moe_strata_adapt_every = params.moe_strata_adapt_every;
+    cparams.moe_strata_decay_factor = params.moe_strata_decay_factor;
+    cparams.moe_strata_min_gain    = params.moe_strata_min_gain;
     cparams.moe_no_vram      = params.moe_no_vram;
 
     cparams.kv_host_block_size = params.kv_host_block_size;

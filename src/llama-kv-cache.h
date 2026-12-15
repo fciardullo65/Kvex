@@ -180,6 +180,23 @@ public:
     // capacity, 0 on failure
     uint32_t kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed, ggml_backend_sched_t sched);
 
+    // Kvex Module B: grow the gather-FA dense pool of one layer to fit n_needed
+    // tokens. unlike the mat buffer the pool is data (it holds the context), so
+    // the grow migrates the used region D2D to the new buffer before the old one
+    // is released. handle identifies the layer's pool. returns the new capacity,
+    // 0 on failure
+    uint32_t kvex_gather_grow(int32_t handle, uint32_t n_needed, ggml_backend_sched_t sched);
+
+    // Kvex Module B: the RAM arena (tier 1) ggml tensors of one gather layer,
+    // holding the tokens [n_vram, n_kv) that do not fit the VRAM pool. reserves
+    // the manager arena capacity first (so it cannot move during the step), then
+    // creates / re-points the host tensors wrapping the pinned arena (the buffer
+    // does not own the pointer: the manager frees it). layout [head_dim,
+    // n_head_kv, ram_ctx, n_stream] store type, same as the pool. returns the
+    // arena capacity in tokens, 0 on error
+    uint32_t kvex_gather_arena(int32_t handle, uint32_t n_kv, ggml_backend_sched_t sched,
+                               ggml_tensor ** k, ggml_tensor ** v, uint32_t * ram_ctx);
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;
@@ -331,6 +348,11 @@ private:
     // KV ring is active (0 = full host store)
     uint32_t kvex_ring_size = 0;
 
+    // Kvex Module B: hard cap on the gather pool token capacity (env
+    // KVEX_GATHER_MAX, 0 = no cap). the pool stops growing at the cap and the
+    // excess tokens spill into the RAM arena (tier 1)
+    uint32_t kvex_gather_max = 0;
+
     // Kvex Module B: dense raw pool of the gather-FA path. one per layer (the
     // layers of a cache span the devices), layout [head_dim, n_head_kv, pool_ctx,
     // n_stream] store type: the complete chunks land at their fixed offsets at
@@ -346,6 +368,22 @@ private:
         uint32_t il = 0;
         uint32_t pool_ctx_k = 0;
         uint32_t pool_ctx_v = 0;
+        // grow metadata: the pool starts small and grows on demand (see
+        // kvex_gather_grow) up to the full-ctx capacity, in chunk-size steps
+        uint32_t cblk_k = 0;
+        uint32_t cblk_v = 0;
+        uint32_t full_pool_ctx_k = 0; // grow cap: ceil(kv_size / cblk) * cblk
+        uint32_t full_pool_ctx_v = 0;
+        // RAM arena (tier 1) tensors: host view of the manager pinned arena,
+        // created lazily on the first spill and re-pointed when the arena grows
+        // (moves). buf_arena_* wrap the manager pointer (cpu_buffer_from_ptr,
+        // no ownership). null / 0 until the first spill
+        ggml_backend_buffer_ptr buf_arena_k;
+        ggml_backend_buffer_ptr buf_arena_v;
+        ggml_tensor * k_arena = nullptr; // [head_dim, n_head_kv, ram_ctx_k, n_stream]
+        ggml_tensor * v_arena = nullptr;
+        uint32_t arena_ctx_k = 0; // capacity the tensors currently point to
+        uint32_t arena_ctx_v = 0;
     };
     std::vector<kvex_gather_layer> kvex_gather;
 

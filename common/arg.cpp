@@ -1737,7 +1737,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KVEX_FA_Q8"));
     add_opt(common_arg(
         {"--kvex-balance-vram"},
-        string_format("Kvex: balance the layer split across the devices so that each device is left with roughly the same amount of free VRAM after the model weights, the KV pools (full ctx) and the MTP draft are allocated. only takes over the default split (no --tensor-split, no --fit), default: %d", params.kvex_balance_vram),
+        string_format("Kvex: balance the layer split across the devices so that every device exhausts its KV pools at the same context (the pools grow on demand and spill to RAM; the model weights, the MTP draft and the mmproj estimate are accounted). only takes over the default split (no --tensor-split, no --fit), default: %d", params.kvex_balance_vram),
         [](common_params & params) {
             params.kvex_balance_vram = true;
         }

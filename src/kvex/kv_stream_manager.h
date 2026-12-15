@@ -147,6 +147,36 @@ public:
                          const void ** k_base, const void ** v_base,
                          uint32_t * pool_ctx_k, uint32_t * pool_ctx_v) const;
 
+    // D2D migrate the contents of a gather pool from an old pool to a new (larger)
+    // one, for grow. copies the used region of each stream (old_pool_ctx tokens)
+    // from old_base to new_base, remapping the per-stream stride. the device is
+    // derived from the old base pointer. counted as MIGRATION (D2D, not PCIe).
+    // synchronous: returns only when the copy is complete and visible
+    bool gather_migrate(const void * old_k, const void * old_v,
+                        uint32_t old_pool_ctx_k, uint32_t old_pool_ctx_v,
+                        const void * new_k, const void * new_v,
+                        uint32_t new_pool_ctx_k, uint32_t new_pool_ctx_v,
+                        uint32_t n_stream, size_t bpt_k, size_t bpt_v);
+
+    // the gather-FA tier split of the layer (raw pool mode): the tokens [0,
+    // n_vram) live in the VRAM pool (clamp per stream with the stream n_kv:
+    // the GPU branch attends over [0, min(n_kv, n_vram))), the tokens
+    // [n_vram, n_kv) in the pinned RAM arena (ram_base: its host pointer,
+    // ram_ctx: capacity in tokens per stream, the local index of token t is
+    // t - n_vram). the arena is null when no spill happened yet. false when
+    // the layer has no gather pool
+    bool get_gather_tiers(int32_t handle,
+                          uint32_t * n_vram_k, uint32_t * n_vram_v,
+                          const void ** ram_k_base, const void ** ram_v_base,
+                          uint32_t * ram_ctx_k, uint32_t * ram_ctx_v) const;
+
+    // make sure the pinned RAM arena of the layer can hold the tokens [bound,
+    // n_tok) per stream (bound = the pool capacity, see get_gather_tiers): the
+    // graph calls this at build time, before the CPU attention views are
+    // created, so the arena cannot grow (and move) during the fill of the same
+    // step. the fill-time ensure stays as a safety net. false on error
+    bool arena_reserve(int32_t handle, uint32_t n_tok);
+
     // the llama_kv_cache object that owns this cache (registered by the cache
     // itself at init): the graph uses it to grow the materialized buffer on
     // demand. null in the tests
@@ -178,6 +208,9 @@ private:
         int n_compressed = 0;           // tokens in complete chunks
         int n_seen = -1;                // last observed n_kv (reset detection)
         bool mat_dirty = true;          // the chunk metadata changed since the last fill
+        // dense (gather-FA) tier 1: tokens written to the RAM arena, contiguous
+        // from the pool capacity (the arena holds [bound, bound + arena_upto))
+        uint32_t arena_upto = 0;
     };
 
     // per (layer, stream, tensor) VRAM usage: the chunks live in the per-device
@@ -351,6 +384,14 @@ private:
         const void * v_gather_base = nullptr;
         uint32_t pool_ctx_k = 0;   // pool token capacity (a multiple of the chunk size)
         uint32_t pool_ctx_v = 0;
+        // gather-FA RAM arena (tier 1): pinned host, same layout as the dense
+        // pool ([head_dim, n_head_kv, ram_ctx, n_stream]), holds the tokens at
+        // or above the pool capacity: token t of stream s at (s*ram_ctx + t -
+        // pool_ctx)*bpt. lazily allocated on the first spill, grows on demand
+        void * ram_k_base = nullptr;
+        void * ram_v_base = nullptr;
+        uint32_t ram_ctx_k = 0;   // arena capacity in tokens per stream (0 = not allocated)
+        uint32_t ram_ctx_v = 0;
     };
 
     // pool helpers (defined in the .cu): allocate/free a VRAM chunk from the
@@ -361,6 +402,14 @@ private:
     static int64_t pool_append_ram(ram_pool & p, size_t nb);
     static char *  pool_at_ram(const ram_pool & p, uint64_t off);
     static uint64_t ram_slab_end(const ram_pool & p, uint64_t off);
+
+    // dense tier-1 arena: make sure the pinned arena of one tensor of the layer
+    // holds n_tok - bound tokens per stream (grow by doubling, capped at the
+    // context size); bound = the pool capacity the arena follows. false on error
+    bool arena_ensure(layer_entry & l, const cache_entry & c, bool is_k, uint32_t bound, uint32_t n_tok);
+    // free the arenas of the layer (shutdown): untrack the byte usage with the
+    // cache entry (bpt, n_stream)
+    void arena_free(layer_entry & l);
 
     // the KV pool is active: the full context lives in the per-device pools
     // (VRAM first, pinned RAM on overflow). compressed mode stores the LZ4
@@ -376,6 +425,7 @@ private:
                               int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                               entry_vram & ev, ram_pool & pool_ram,
                               const char * dense_base, uint32_t pool_ctx, int s_abs,
+                              const char * arena_base, uint32_t arena_ctx,
                               int n_kv_new, void * stream);
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int lidx, int s_abs, int n_kv_new, void * stream);
@@ -395,12 +445,15 @@ private:
     static void mat_free(device_comp & dc);
     // decompress the complete chunks of one (layer, stream, tensor) into a slice
     // of the materialized buffer with one nvCOMP call, then copy the partial
-    // tail raw from the store (host, or the device ring)
+    // tail raw from the store (host, or the device ring). dense: out points at
+    // the stream slice of the gather pool; the tail tokens at or above bound go
+    // to the RAM arena instead of the pool (arena_base null / bound 0 = no spill)
     bool mat_fill_tensor(cache_entry & c, device_comp & dc, char * out,
                          comp_stream & cs, ram_pool & pool_ram,
                          int cblk, size_t bpt, size_t chunk_raw,
                          int n_kv, const char * store, void * stream,
-                         bool dense);
+                         bool dense, int s_abs,
+                         const char * arena_base, uint32_t arena_ctx, uint32_t bound);
     // dev-only anchor helpers, shared by the custom attn and the mat fill:
     // drain the complete event pairs, and print the 32-forward window with the
     // tier counts (resets the window)

@@ -20,6 +20,7 @@ set(LC_DIR "D:/AI/llama.cpp" CACHE PATH "llama.cpp source dir")
 add_executable(test_tier
     ${LC_DIR}/src/llama-moe-tier.cpp
     ${LC_DIR}/src/llama-moe-score.cpp
+    ${LC_DIR}/src/llama-moe-strata.cpp
     ${LC_DIR}/src/llama-moe-ram.cpp
     ${LC_DIR}/src/llama-moe-loader.cpp
     ${LC_DIR}/src/llama-moe-vram.cpp

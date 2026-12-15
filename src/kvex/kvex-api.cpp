@@ -19,8 +19,11 @@ kvex::kv_stream_manager & manager() {
 }
 
 // T1 measurement runs: with KVEX_COUNT_FILE set, the counter is reset here
-// (after the weights are loaded, at cache init) and dumped to the file at
-// process exit. the bytes then cover the prefill + decode phases
+// (at the first cache init) and dumped to the file at process exit. NOTE: the
+// reset fires at the FIRST cache init, which under --fit (on by default) is the
+// trial context, BEFORE the real weight upload - so hidden.h2d would include the
+// weights. Use --fit off to reset after the real load. Bytes then cover prefill
+// + decode.
 static const char * kvex_count_path = nullptr;
 
 static void kvex_count_dump_exit(void) {
@@ -138,6 +141,26 @@ bool kvex_kv_host_attn_gather_pool(int32_t handle,
     return manager().get_gather_pool(handle, k_tensor, v_tensor, k_base, v_base, pool_ctx_k, pool_ctx_v);
 }
 
+bool kvex_kv_host_attn_gather_migrate(const void * old_k, const void * old_v,
+        uint32_t old_pool_ctx_k, uint32_t old_pool_ctx_v,
+        const void * new_k, const void * new_v,
+        uint32_t new_pool_ctx_k, uint32_t new_pool_ctx_v,
+        uint32_t n_stream, size_t bpt_k, size_t bpt_v) {
+    return manager().gather_migrate(old_k, old_v, old_pool_ctx_k, old_pool_ctx_v,
+            new_k, new_v, new_pool_ctx_k, new_pool_ctx_v, n_stream, bpt_k, bpt_v);
+}
+
+bool kvex_kv_host_attn_gather_tiers(int32_t handle,
+        uint32_t * n_vram_k, uint32_t * n_vram_v,
+        const void ** ram_k_base, const void ** ram_v_base,
+        uint32_t * ram_ctx_k, uint32_t * ram_ctx_v) {
+    return manager().get_gather_tiers(handle, n_vram_k, n_vram_v, ram_k_base, ram_v_base, ram_ctx_k, ram_ctx_v);
+}
+
+bool kvex_kv_host_attn_arena_reserve(int32_t handle, uint32_t n_tok) {
+    return manager().arena_reserve(handle, n_tok);
+}
+
 void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj) {
     manager().set_cache_obj(cache_id, cache_obj);
 }
@@ -159,6 +182,10 @@ bool kvex_byte_counter_dump(const char * path) {
     fputs(json.c_str(), f);
     fclose(f);
     return true;
+}
+
+void kvex_byte_counter_add_tokens(uint64_t n) {
+    kvex::get_byte_counter().increment_token(n);
 }
 
 } // extern "C"

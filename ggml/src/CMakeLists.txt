@@ -216,6 +216,12 @@ set_target_properties(ggml-base PROPERTIES
 configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
 
 target_include_directories(ggml-base PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+
+# T1 byte counter (fork-local): ggml-base owns the single kvex counter instance
+# shared by ggml-cuda.dll and llama-kvex.dll
+target_sources(ggml-base PRIVATE ${CMAKE_SOURCE_DIR}/src/kvex/kvex_count.cpp)
+target_include_directories(ggml-base PRIVATE ${CMAKE_SOURCE_DIR}/src/kvex)
+
 if (GGML_BACKEND_DL)
     target_compile_definitions(ggml-base PUBLIC GGML_BACKEND_DL)
 endif()

@@ -36,9 +36,11 @@ set(LLAMA_CORE_SOURCES
     llama-mmap.cpp
     llama-moe-index.cpp
     llama-moe-loader.cpp
+    llama-moe-predictor.cpp
     llama-moe-ram.cpp
     llama-moe-score.cpp
     llama-moe-stream.cpp
+    llama-moe-strata.cpp
     llama-moe-tier.cpp
     llama-moe-vram.cpp
     llama-model-loader.cpp

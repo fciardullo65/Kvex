@@ -46,10 +46,21 @@ public:
     // back)
     bool load(uint32_t key);
 
+    // the reserved-slot load: the caller already allocated the slot (the
+    // on-demand eviction reserves it right after the drop, so the fill thread
+    // cannot steal it while this load waits on the file mutex) and reads +
+    // binds into it. The slot returns to the free list when the load cannot
+    // proceed (the key got bound elsewhere, the pending refs, the read error)
+    bool load_reserved(uint32_t key, void * ptr, size_t bytes);
+
     // true when the key has a bound RAM slot (the expert is in the RAM tier)
     bool in_ram(uint32_t key) const;
     void * ram_ptr(uint32_t key) const;
     size_t ram_bytes(uint32_t key) const;
+    // the exact RAM slot size the key needs (the descriptor alloc_bytes); 0 when
+    // the descriptor is missing. The tier's on-demand eviction uses it to know
+    // how much room to free before the retry
+    size_t alloc_bytes(uint32_t key) const { return src.alloc_bytes(key, src.user); }
     // discard the RAM copy (the eviction): unbind, back to the free list
     bool drop(uint32_t key);
 
@@ -72,6 +83,10 @@ public:
     std::atomic<uint64_t> dbg_io_ns{0};
 
 private:
+    // the read + zero + bind over an allocated slot (mu_ held, the slot is
+    // never returned to the free list by the caller on this path)
+    bool load_bound(const llama_moe_expert_desc * desc, uint32_t key, void * ptr, size_t bytes);
+
     expert_source src;
     llama_moe_ram & ram;
     range_reader reader;

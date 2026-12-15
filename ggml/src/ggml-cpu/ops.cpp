@@ -8844,6 +8844,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    // optional LSE output, F32 contiguous, flat index seq*N*M + row*M + head
+    // (same convention as the CUDA fattn merge/fixup kernels). Only written on
+    // the direct-write path (write_partials == false); the split path writes it
+    // in ggml_flash_attn_ext_reduce_partials instead.
+    const ggml_tensor * lse   = dst->src[5];
+    float *             lse_data = lse ? (float *) lse->data : nullptr;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9058,6 +9064,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             const float S_inv = S == 0.0f ? 0.0f : 1.0f/S;
             ggml_vec_scale_f32(DV, VKQ32, S_inv);
 
+            if (lse_data) {
+                lse_data[iq3*neq1*neq2 + iq1*neq2 + iq2] = M + logf(S);
+            }
+
             // dst indices
             const int i1 = iq1;
             const int i2 = iq2;
@@ -9078,6 +9088,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    // optional LSE output, F32 contiguous, flat index seq*N*M + row*M + head
+    // (same convention as the CUDA fattn merge/fixup kernels)
+    const ggml_tensor * lse   = dst->src[5];
+    float *             lse_data = lse ? (float *) lse->data : nullptr;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9344,6 +9358,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const float S_inv = S[tq] == 0.0f ? 0.0f : 1.0f / S[tq];
             ggml_vec_scale_f32(DV, VKQ32 + tq * DV, S_inv);
 
+            if (lse_data) {
+                lse_data[iq3*neq1*neq2 + (iq1 + tq)*neq2 + iq2] = M[tq] + logf(S[tq]);
+            }
+
             // dst indices
             const int i1 = iq1 + tq;
             const int i2 = iq2;
@@ -9373,6 +9391,12 @@ static void ggml_flash_attn_ext_reduce_partials(
     const int64_t DV        = v->ne[0];
     const int64_t nek1      = k->ne[1];
     const int64_t n_q_heads = q->ne[2];
+
+    // optional LSE output (src[5]): lse = M + log(S). Same flat convention as
+    // the CUDA fattn kernels: index = seq*N*M + row*M + head. This split path
+    // only runs for decode (N == 1, seq == 1), so the index reduces to q_head.
+    ggml_tensor * lse       = dst->src[5];
+    float *       lse_data  = lse ? (float *) lse->data : nullptr;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -9417,6 +9441,10 @@ static void ggml_flash_attn_ext_reduce_partials(
             }
             S_final = S_final * scale_old + S_chunk * scale_new;
             M_final = M_new;
+        }
+
+        if (lse_data) {
+            lse_data[q_head] = M_final + logf(S_final);
         }
 
         // Normalize and write to output

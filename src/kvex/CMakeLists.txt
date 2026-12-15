@@ -96,3 +96,32 @@ if (KVEX_BUILD_TEST)
     add_executable(kvex-host-attn-test kvex-host-attn-test.cpp)
     target_link_libraries(kvex-host-attn-test PRIVATE llama-kvex CUDA::cudart_static)
 endif()
+
+# tier gate test: Inc 3 Passo B gate: the dense pool + pinned RAM arena split
+# of the manager write path (small pool -> spill, arena growth, grow-over
+# migration). same pattern as kvex-host-attn-test (plain CXX + cudart_static).
+option(KVEX_BUILD_TIER_TEST "Build the Kvex gather tier test" OFF)
+if (KVEX_BUILD_TIER_TEST)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(kvex-gather-tier-test kvex-gather-tier-test.cpp)
+    target_link_libraries(kvex-gather-tier-test PRIVATE llama-kvex CUDA::cudart_static)
+endif()
+
+# LSE gate test: Inc 2 (T3) gate: ggml_flash_attn_ext LSE output (src[5]) on
+# the CUDA backend vs a host reference, plus a two-branch Part 5 merge dry run.
+# plain ggml ops only, no llama-kvex needed.
+option(KVEX_BUILD_LSE_TEST "Build the Kvex LSE gate test" OFF)
+if (KVEX_BUILD_LSE_TEST AND NOT GGML_BACKEND_DL)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(kvex-lse-test kvex-lse-test.cpp)
+    target_link_libraries(kvex-lse-test PRIVATE ggml ggml-cuda CUDA::cudart_static)
+endif()
+
+# LSE gate test (CPU): Inc 3 Passo A gate: ggml_flash_attn_ext LSE output
+# (src[5]) on the CPU backend vs a host reference, over the two CPU decode
+# paths (one_chunk and reduce_partials). plain ggml ops only, no CUDA.
+option(KVEX_BUILD_LSE_CPU_TEST "Build the Kvex CPU LSE gate test" ON)
+if (KVEX_BUILD_LSE_CPU_TEST)
+    add_executable(kvex-lse-cpu-test kvex-lse-cpu-test.cpp)
+    target_link_libraries(kvex-lse-cpu-test PRIVATE ggml ggml-cpu)
+endif()

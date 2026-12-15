@@ -171,6 +171,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+    ctx_http.get ("/moe-stats",                ex_wrapper(routes.get_moe_stats));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -496,6 +497,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     // proxy handlers
     // note: routes.get_health stays the same
     routes.get_metrics                 = models_routes->proxy_get;
+    routes.get_moe_stats               = models_routes->proxy_get;
     routes.post_props                  = models_routes->proxy_post;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;
@@ -790,6 +792,15 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    // Strata test: enable via environment variable for quick testing
+    if (getenv("STRATA_TEST") != nullptr) {
+        params.moe_use_strata = true;
+        params.moe_strata_adapt_every = 40;   // decay every adapt_every seconds (40 ticks of 25ms per second)
+        params.moe_strata_decay_factor = 0.3; // aggressive decay
+        params.moe_strata_min_gain = 1.2;     // min gain threshold (unused by the strata tracker)
+        SRV_INF("%s", "Strata adaptive tier ENABLED (test mode)\n");
     }
 
     SRV_INF("%s", "initializing ...\n");

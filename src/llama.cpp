@@ -429,6 +429,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             // the loader is gone; retain the GGUF files only when such tensors exist.
             // build() above checked the region bounds against ml.files, so move them now
             model_ptr->files = std::move(ml.files);
+            // the engine locates head184.gguf (the predictive drafter) next to the model
+            model_ptr->path = fname;
         }
 
         return {0, model_ptr.release()};

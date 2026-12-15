@@ -1982,9 +1982,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
     // MTP models: the draft context runs the MTP block and the output layer, and its KV cache
-    // and Kvex buffers follow their device: put them on the device with the most free VRAM
+    // and Kvex buffers follow their device: put them on the device with the most free VRAM.
+    // only when the MTP block is loaded, otherwise the output keeps the device from the split
     const int n_mtp_first = n_layer_all - (int) hparams.n_layer_nextn;
-    if (hparams.n_layer_nextn > 0 && hparams.router_layer < 0 && n_mtp_first >= i_gpu_start) {
+    if (params.load_mtp && hparams.n_layer_nextn > 0 && hparams.router_layer < 0 && n_mtp_first >= i_gpu_start) {
         ggml_backend_dev_t mtp_dev = nullptr;
         size_t mtp_dev_free = 0;
         for (size_t i = 0; i < n_devices(); ++i) {

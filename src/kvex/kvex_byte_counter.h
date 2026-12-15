@@ -1,15 +1,19 @@
 #pragma once
 
 // T1 byte accounting: transfer bytes per class and direction, plus a token
-// count for the bytes/token ratios of the spec gates. header-only so both
-// ggml-cuda and llama-kvex can include it without a shared library
-// dependency. D2D (same device) is counted but excluded from pcie_bytes()
+// count for the bytes/token ratios of the spec gates. The type is header-only;
+// the single instance lives in ggml-base (kvex_count.cpp): ggml-cuda.dll and
+// llama-kvex.dll would otherwise each hold a private copy and the dump would
+// miss half of the bytes. D2D (same device) is counted but excluded from
+// pcie_bytes()
 
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
+
+#include "ggml.h"
 
 namespace kvex {
 
@@ -18,6 +22,7 @@ enum class TransferClass {
     PARTIAL,     // partials (out+LSE) from the CPU branch
     Q_REPLICA,   // Q replicated to the CPU branch
     KV_POOL,     // KV pool data (must be 0 in the decode of the pool-direct design)
+    KV_APPEND,   // one-shot append of new tokens to the RAM arena (gather tier 1)
     METADATA,    // block-table, sizes, statuses
     WEIGHT,      // model weights
     MIGRATION,   // chunk migration (rebalance)
@@ -46,9 +51,9 @@ public:
         total_bytes += size;
     }
 
-    void increment_token() {
+    void increment_token(uint64_t n = 1) {
         std::lock_guard<std::mutex> lock(mtx);
-        token_count++;
+        token_count += n;
     }
 
     // allocation tracking: net bytes per tier (delta can be negative on free);
@@ -102,9 +107,13 @@ private:
     int64_t peak_alloc[3] = { 0, 0, 0 };
 };
 
+// the instance is owned by ggml-base, the only shared library both counting
+// DLLs link (ggml-cuda links it PRIVATE, llama-kvex links ggml which links it
+// PUBLIC): one instance, visible to both
+GGML_API ByteCounter & kvex_byte_counter();
+
 inline ByteCounter & get_byte_counter() {
-    static ByteCounter instance;
-    return instance;
+    return kvex_byte_counter();
 }
 
 inline void on_copy(TransferClass cls, TransferDir dir, uint64_t size) {
@@ -121,6 +130,7 @@ inline const char * transfer_class_name(TransferClass cls) {
         case TransferClass::PARTIAL:   return "partial";
         case TransferClass::Q_REPLICA: return "q_replica";
         case TransferClass::KV_POOL:   return "kv_pool";
+        case TransferClass::KV_APPEND: return "kv_append";
         case TransferClass::METADATA:  return "metadata";
         case TransferClass::WEIGHT:    return "weight";
         case TransferClass::MIGRATION: return "migration";

@@ -17,6 +17,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_stats;
 class llama_batch_allocr;
 class llama_moe_cache;
 class llama_moe_stream;
@@ -271,6 +272,10 @@ public:
     // TEMP (expert-stream debug): dump the MoE decode hit histogram and the
     // tier move counters to a text file
     bool dump_moe_debug(const char * path);
+
+    // the MoE streaming stats for the monitor endpoint; false when the
+    // context has no MoE stream
+    bool moe_stats(llama_moe_stats & st) const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);

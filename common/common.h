@@ -608,6 +608,11 @@ struct common_params {
     double moe_score_window = 300.0; // score decay window in seconds for the tiered expert ranking
     int32_t moe_hyst_ticks = 3;      // hysteresis in manager ticks for the tier boundary crossing
     double moe_cooldown_s = 30.0;    // cooldown in seconds between the moves of one expert between tiers
+    // Strata adaptive tier (batch-decay alternative to EMA score)
+    bool   moe_use_strata = false;        // use Strata counts instead of EMA score
+    int32_t moe_strata_adapt_every = 40;  // windows between adaptations (in 1.5s units)
+    double moe_strata_decay_factor = 0.3; // count decay per adaptation (0.3 = aggressive)
+    double moe_strata_min_gain = 1.2;     // minimum gain ratio for a swap
     bool moe_no_vram = false;        // the no-VRAM mode: the pool and the regions are off
 
     // Kvex Module B: host-resident KV streaming attention (off by default)
@@ -619,7 +624,7 @@ struct common_params {
     int32_t kvex_mat_init       = 0;   // initial token count of the materialized KV buffer (0 = full ctx, the buffer grows on demand)
     bool    kvex_gather_fa      = false; // native FA over the dense raw pool (requires kvex_mat_streams, no compression)
     bool    kvex_fa_q8          = false; // in-kernel q8_0 dequant for the native FA: skips the F16 materialization buffer
-    bool    kvex_balance_vram   = false; // balance the layer split across devices so that the final free VRAM is equalized (Kvex-aware: weights + KV pools + MTP draft)
+    bool    kvex_balance_vram   = false; // balance the layer split so that every device exhausts the KV pools at the same context (Kvex-aware: weights + KV pools + MTP draft + mmproj)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -632,6 +637,9 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    // per-device memory estimate of the multimodal projection model (mtmd_get_memory_usage), set
+    // by the server before the model load; the KVEX VRAM balancer counts it against its device
+    std::map<ggml_backend_dev_t, size_t> mmproj_mem_usage;
 
     // for video input
     float       video_fps                   = 4.0f;

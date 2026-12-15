@@ -17,6 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: llama_get_moe_stats
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -25,6 +26,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -1334,6 +1336,12 @@ private:
         }
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+
+        // expose the mmproj estimate to the common params: the KVEX VRAM balancer counts it
+        // against its device (the estimate is recomputed at every load, it never accumulates)
+        if (has_mmproj && !mmproj_usage.backend_mem_usage.empty()) {
+            params_base.mmproj_mem_usage = mmproj_usage.backend_mem_usage;
+        }
 
         // attach a progress callback
         {
@@ -3250,6 +3258,10 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+
+                    // the MoE stream stats travel with the metrics (the monitor
+                    // endpoint); the queue thread owns the context here
+                    res->has_moe = ctx_tgt != nullptr && llama_get_moe_stats(ctx_tgt, &res->moe);
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -5652,6 +5664,45 @@ std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
 
+// the /moe-stats payload: the server token counters (cumulative, the page
+// windows them into rates) + the MoE stream stats (null when the model has no
+// stream, e.g. while sleeping)
+static json moe_stats_to_json(const server_metrics & metrics, const llama_moe_stats * moe) {
+    const int64_t t_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    json j;
+    j["t_ms"]            = t_ms;
+    j["prompt"]          = json{ { "tokens", metrics.prompt.count }, { "time_us", metrics.prompt.time } };
+    j["predict"]         = json{ { "tokens", metrics.predict.count }, { "steps", metrics.predict.steps }, { "time_us", metrics.predict.time } };
+    j["n_prompt_cached"] = metrics.n_prompt_cached;
+
+    if (moe != nullptr) {
+        j["moe"] = json{
+            { "pairs",         moe->pairs         },
+            { "miss",          moe->miss          },
+            { "ssd",           moe->ssd           },
+            { "vram_used",     moe->vram_used     },
+            { "vram_rows",     moe->vram_rows     },
+            { "ram_committed", moe->ram_committed },
+            { "ram_avail",     moe->ram_avail     },
+            { "dup_tier",      moe->dup_tier      },
+            { "promote",       moe->promote       },
+            { "demote",        moe->demote        },
+            { "swap",          moe->swap          },
+            { "compact",       moe->compact       },
+            { "fill_enq",      moe->fill_enq      },
+            { "fill_blocked",  moe->fill_blocked  },
+            { "layers",        moe->layers        },
+            { "t_layer_ns",    moe->t_layer_ns    },
+            { "t_fetch_ns",    moe->t_fetch_ns    },
+            { "layer_count",   moe->layer_count   },
+        };
+    }
+
+    return j;
+}
+
 server_routes::server_routes(const common_params & params, server_context & ctx_server)
         : params(params),
           ctx_server(*ctx_server.impl),
@@ -5858,6 +5909,47 @@ void server_routes::init_routes() {
             res->data = res_task->to_metrics();
         }
 
+        return res;
+    };
+
+    this->get_moe_stats = [this](const server_http_req & req) {
+        auto res = create_response(true);
+
+        // sleep path: the cached metrics only, the context is gone
+        if (queue_tasks.is_sleeping()) {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(moe_stats_to_json(cached_metrics, nullptr));
+            return res;
+        }
+
+        // fresh metrics through the task queue (the metrics member belongs to it)
+        {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = res->rd.get_new_id();
+            res->rd.post_task(std::move(task), true); // high-priority task
+        }
+
+        // a task posted right before sleeping is never processed, do not wait for it
+        auto result = res->rd.next([&]{
+            return req.should_stop() || queue_tasks.is_sleeping();
+        });
+        if (!result) {
+            if (!req.should_stop()) {
+                std::unique_lock<std::mutex> lock(mutex_cache);
+                res->ok(moe_stats_to_json(cached_metrics, nullptr));
+            }
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        auto res_task = dynamic_cast<server_task_result_metrics*>(result.get());
+        GGML_ASSERT(res_task != nullptr);
+
+        res->ok(moe_stats_to_json(res_task->metrics, res_task->has_moe ? &res_task->moe : nullptr));
         return res;
     };
 

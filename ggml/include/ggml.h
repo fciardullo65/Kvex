@@ -2537,6 +2537,12 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Optional LSE output (KVEX multi-tier merge). One F32 logsumexp per query row and Q head,
+    // contiguous {n_head, n_q, n_batch}: lse[seq*n_q*n_head + row*n_head + head]. NULL disables.
+    GGML_API void ggml_flash_attn_ext_add_lse(
+            struct ggml_tensor * a,
+            struct ggml_tensor * lse);
+
     // Kvex Module B: host-resident KV streaming attention.
     // K/V are not graph inputs: the backend resolves them from the host store via
     // the per-layer handle registered in the application-side stream manager.

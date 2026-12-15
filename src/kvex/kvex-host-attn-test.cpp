@@ -1,6 +1,9 @@
 // Kvex Module B standalone test: manager streaming attention vs a CPU reference.
 //
 // cases:
+//   merge:       Inc 2 (T3) gate: the spec Part 5 merge math, pure host (no
+//                CUDA): N=2/3 KV branches, n_q in {1, 4}, GQA 24/4, F16/q8_0.
+//                --merge-only runs just these and needs no GPU
 //   decode:      n_q=1 over n_kv = 4097, 32768, 131072
 //   prefill:     n_q=64 over n_kv = 512
 //   sd:          n_q=4 candidates inside the cache (n_kv = 4096 + 4)
@@ -129,6 +132,7 @@ int main(int argc, char ** argv) {
     bool   q8        = false;
     bool   comp      = false;
     bool   raw       = false;
+    bool   merge_only = false;
     double comp_vram = 0.0;
     const int mat_streams = 2; // materialized buffer stream count (fill cases)
 
@@ -142,6 +146,7 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--q8"))    { q8        = true; }
         else if (!strcmp(argv[i], "--comp"))  { comp      = true; }
         else if (!strcmp(argv[i], "--raw"))   { raw       = true; }
+        else if (!strcmp(argv[i], "--merge-only")) { merge_only = true; }
         else if (!strcmp(argv[i], "--comp-vram") && i + 1 < argc) { comp_vram = std::string(argv[++i]) == "auto" ? -1.0 : atof(argv[i]); }
     }
 
@@ -156,12 +161,219 @@ int main(int argc, char ** argv) {
     }
     const float scale = 1.0f / sqrtf((float) head_dim);
 
+    int n_pass = 0, n_fail = 0;
+
+    // Inc 2 (T3) gate: the merge math of the spec Part 5, pure host (no CUDA).
+    // N contiguous KV branches (the multi-tier split) each attend their own run
+    // (causal, anchored to the query row) and produce a partial output (rounded
+    // to F16 like the partial store) + an LSE (F32); the merge
+    //   M = max_b lse_b; w_b = exp(lse_b - M); out = sum_b w_b o_b / sum_b w_b
+    // must reconstruct the naive F32 attention within max-abs 3e-3 and
+    // per-row cosine 0.9999. Model shapes: GQA 24/4, head_dim 256.
+    const int m_n_head    = 24;
+    const int m_n_head_kv = 4;
+    const int m_head_dim  = 256;
+    const float m_scale   = 1.0f / sqrtf((float) m_head_dim);
+    const float m_tol_abs = 3e-3f;
+    const float m_tol_cos = 0.9999f;
+
+    auto run_merge_case = [&](const char * name, const std::vector<int> & branches, int n_q, bool q8) {
+        int n_kv = 0;
+        for (int n : branches) {
+            n_kv += n;
+        }
+        const int64_t kv_elems = (int64_t) n_kv * m_n_head_kv * m_head_dim;
+
+        // the store: F16, or q8_0 quantized and dequantized back (the branches
+        // and the reference read the same dequantized values)
+        std::vector<half> K(kv_elems), V(kv_elems);
+        if (q8) {
+            std::vector<q8_0_block> Kq((size_t) kv_elems / 32), Vq((size_t) kv_elems / 32);
+            for (size_t i = 0; i < Kq.size(); ++i) {
+                float xk[32], xv[32];
+                for (int j = 0; j < 32; ++j) {
+                    xk[j] = rand_f32();
+                    xv[j] = rand_f32();
+                }
+                quantize_q8_0_block(xk, Kq[i]);
+                quantize_q8_0_block(xv, Vq[i]);
+            }
+            for (int64_t i = 0; i < kv_elems; ++i) {
+                K[i] = dequant_q8_0(&Kq[i / 32], (int) (i % 32));
+                V[i] = dequant_q8_0(&Vq[i / 32], (int) (i % 32));
+            }
+        } else {
+            for (int64_t i = 0; i < kv_elems; ++i) {
+                K[i] = __float2half(rand_f32());
+                V[i] = __float2half(rand_f32());
+            }
+        }
+
+        std::vector<float> Q((size_t) n_q * m_n_head * m_head_dim);
+        for (float & x : Q) {
+            x = rand_f32();
+        }
+
+        // per-branch partials: the normalized output rounded to F16 (the
+        // partial store type) + the LSE (F32). a branch past the causal limit
+        // of a query row keeps the empty partial (lse = -inf, skipped at merge)
+        const size_t n_branch = branches.size();
+        std::vector<float> o_part(n_branch * n_q * m_n_head * m_head_dim, 0.0f);
+        std::vector<float> lse(n_branch * n_q * m_n_head, -INFINITY);
+        std::vector<float> logits;
+
+        int start = 0;
+        for (size_t b = 0; b < n_branch; ++b) {
+            const int end = start + branches[b];
+            for (int i = 0; i < n_q; ++i) {
+                const int lim = std::min(end, n_kv - n_q + i + 1);
+                if (start >= lim) {
+                    continue;
+                }
+                for (int h = 0; h < m_n_head; ++h) {
+                    const int kv_h = h / (m_n_head / m_n_head_kv);
+                    const float * q = &Q[((size_t) i * m_n_head + h) * m_head_dim];
+                    logits.assign(lim - start, 0.0f);
+                    float m = -INFINITY;
+                    for (int p = start; p < lim; ++p) {
+                        const half * k = &K[((size_t) p * m_n_head_kv + kv_h) * m_head_dim];
+                        float dot = 0.0f;
+                        for (int d = 0; d < m_head_dim; ++d) {
+                            dot += q[d] * __half2float(k[d]);
+                        }
+                        logits[p - start] = dot * m_scale;
+                        m = fmaxf(m, logits[p - start]);
+                    }
+                    float S = 0.0f;
+                    std::vector<float> acc(m_head_dim, 0.0f);
+                    for (int j = 0; j < (int) logits.size(); ++j) {
+                        const float e = expf(logits[j] - m);
+                        S += e;
+                        const half * v = &V[((size_t) (start + j) * m_n_head_kv + kv_h) * m_head_dim];
+                        for (int d = 0; d < m_head_dim; ++d) {
+                            acc[d] += e * __half2float(v[d]);
+                        }
+                    }
+                    const size_t base = ((b * n_q + i) * m_n_head + h) * m_head_dim;
+                    for (int d = 0; d < m_head_dim; ++d) {
+                        o_part[base + d] = __half2float(__float2half(acc[d] / S));
+                    }
+                    lse[(b * n_q + i) * m_n_head + h] = m + logf(S);
+                }
+            }
+            start = end;
+        }
+
+        // merge (spec Part 5, exact in F32) + naive reference + metrics
+        std::vector<float> out((size_t) n_q * m_n_head * m_head_dim, 0.0f);
+        float max_abs = 0.0f, min_cos = 1.0f;
+        for (int i = 0; i < n_q; ++i) {
+            for (int h = 0; h < m_n_head; ++h) {
+                const int kv_h = h / (m_n_head / m_n_head_kv);
+                const float * q = &Q[((size_t) i * m_n_head + h) * m_head_dim];
+
+                float M = -INFINITY;
+                for (size_t b = 0; b < n_branch; ++b) {
+                    M = fmaxf(M, lse[(b * n_q + i) * m_n_head + h]);
+                }
+                float wsum = 0.0f;
+                std::vector<float> o(m_head_dim, 0.0f);
+                for (size_t b = 0; b < n_branch; ++b) {
+                    const float lse_b = lse[(b * n_q + i) * m_n_head + h];
+                    if (lse_b == -INFINITY) {
+                        continue;
+                    }
+                    const float w = expf(lse_b - M);
+                    wsum += w;
+                    const float * ob = &o_part[((b * n_q + i) * m_n_head + h) * m_head_dim];
+                    for (int d = 0; d < m_head_dim; ++d) {
+                        o[d] += w * ob[d];
+                    }
+                }
+                for (int d = 0; d < m_head_dim; ++d) {
+                    out[((size_t) i * m_n_head + h) * m_head_dim + d] = o[d] / wsum;
+                }
+
+                // reference: full causal row, two-pass softmax in F32
+                const int lim = n_kv - n_q + i + 1;
+                std::vector<float> P(lim, 0.0f);
+                float m = -INFINITY;
+                for (int p = 0; p < lim; ++p) {
+                    const half * k = &K[((size_t) p * m_n_head_kv + kv_h) * m_head_dim];
+                    float dot = 0.0f;
+                    for (int d = 0; d < m_head_dim; ++d) {
+                        dot += q[d] * __half2float(k[d]);
+                    }
+                    P[p] = dot * m_scale;
+                    m = fmaxf(m, P[p]);
+                }
+                float S = 0.0f;
+                std::vector<float> r(m_head_dim, 0.0f);
+                for (int p = 0; p < lim; ++p) {
+                    P[p] = expf(P[p] - m);
+                    S += P[p];
+                    const half * v = &V[((size_t) p * m_n_head_kv + kv_h) * m_head_dim];
+                    for (int d = 0; d < m_head_dim; ++d) {
+                        r[d] += P[p] * __half2float(v[d]);
+                    }
+                }
+
+                // metrics: max-abs over the row, cosine per row
+                const size_t base = ((size_t) i * m_n_head + h) * m_head_dim;
+                float dot = 0.0f, no = 0.0f, nr = 0.0f;
+                for (int d = 0; d < m_head_dim; ++d) {
+                    const float o_d = out[base + d];
+                    const float r_d = r[d] / S;
+                    max_abs = fmaxf(max_abs, fabsf(o_d - r_d));
+                    dot  += o_d * r_d;
+                    no   += o_d * o_d;
+                    nr   += r_d * r_d;
+                }
+                min_cos = fminf(min_cos, dot / sqrtf(no * nr));
+            }
+        }
+
+        const bool pass = max_abs <= m_tol_abs && min_cos >= m_tol_cos;
+        printf("%-24s %s  max_abs=%.6f (tol %.6f)  min_cos=%.6f (tol %.6f)\n",
+                name, pass ? "PASS" : "FAIL", max_abs, m_tol_abs, min_cos, m_tol_cos);
+        if (pass) {
+            n_pass++;
+        } else {
+            n_fail++;
+        }
+    };
+
+    // N in {2, 3}, n_q in {1, 4}, F16 + q8_0 KV. the tail splits leave the
+    // queries before the last branch with empty partials (n_q > 1)
+    struct merge_test {
+        const char * name;
+        std::vector<int> branches;
+        int n_q;
+        bool q8;
+    };
+    const std::vector<merge_test> merge_tests = {
+        { "merge N2 nq1 f16",      { 3584, 512       }, 1, false },
+        { "merge N2 nq1 q8",       { 3584, 512       }, 1, true  },
+        { "merge N2 nq4 f16",      { 3584, 512       }, 4, false },
+        { "merge N2 nq4 tail f16", { 4094, 2         }, 4, false },
+        { "merge N2 nq4 tail q8",  { 4094, 2         }, 4, true  },
+        { "merge N3 nq1 f16",      { 2048, 1536, 512 }, 1, false },
+        { "merge N3 nq4 f16",      { 2048, 1536, 512 }, 4, false },
+        { "merge N3 nq4 tail f16", { 3584, 510, 2    }, 4, false },
+        { "merge N3 nq4 tail q8",  { 3584, 510, 2    }, 4, true  },
+    };
+    for (const auto & t : merge_tests) {
+        run_merge_case(t.name, t.branches, t.n_q, t.q8);
+    }
+    if (merge_only) {
+        printf("\n%d/%d merge cases passed\n", n_pass, n_pass + n_fail);
+        return n_fail == 0 ? 0 : 1;
+    }
+
     if (!kvex_kv_host_attn_init(block_size, comp, comp_vram, (comp || raw) ? mat_streams : 0)) {
         fprintf(stderr, "TEST FAIL: manager init failed\n");
         return 1;
     }
-
-    int n_pass = 0, n_fail = 0;
 
     // n_stream_cache: streams of the cache; s0/ns: stream range of the ubatch.
     // the K/V buffer covers all cache streams; only the ubatch streams are attended.

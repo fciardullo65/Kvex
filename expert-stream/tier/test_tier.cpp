@@ -249,7 +249,8 @@ struct env {
     // on-demand dispatch loads), the manager evicts it back
     env(int n_layer, int n_expert, size_t row_bytes, int hyst, double cooldown,
         int64_t ram_cap = 0, int64_t alloc_cap = 0, int n_inert = 0, int min_rows_k = 0,
-        int fill_per_tick = 0)
+        int fill_per_tick = 0, int pred_per_tick = 0, bool strata = false,
+        double min_gain = 1.2, double move_div = 0.0, double decay_period_s = 0.0)
         : rb(row_bytes),
           n_live(n_layer - n_inert),
           ssd((size_t) n_layer * (size_t) n_expert * row_bytes, 0),
@@ -279,10 +280,25 @@ struct env {
         if (fill_per_tick > 0) {
             cfg.ram_fill_per_tick = fill_per_tick;
         }
+        if (pred_per_tick > 0) {
+            cfg.ram_fill_pred_per_tick = pred_per_tick;
+        }
         if (min_rows_k > 0) {
             g_min_rows_k = min_rows_k; // the callback is only read at the region init
             cfg.min_rows = test_min_rows;
         }
+        if (strata) {
+            cfg.use_strata = true;
+            cfg.strata_min_gain = min_gain;
+            // the turnover is off by default (the counts are the exact
+            // cumulative hits); decay_period_s > 0 turns it on: every
+            // decay_period_s of tier time all counts multiply by 0.3
+            if (decay_period_s > 0.0) {
+                cfg.strata_decay = true;
+                cfg.strata_decay_period_s = decay_period_s;
+            }
+        }
+        cfg.move_divergence_threshold = move_div;
         llama_moe_tier::transport tr = { mock_dev_alloc, mock_dev_free, mock_h2d, mock_d2h, mock_wait, mock_free_bytes };
         llama_moe_tier::gate gt = { mock_gate::can_touch, mock_gate::activate, mock_gate::claim, mock_gate::release, &gate };
         tier.init(cfg, tr, gt);
@@ -464,6 +480,59 @@ int main() {
         CHECK_EQ(g_mock.h2ds, 3);  // the staged relocate + the promote + the swap H2D
     }
 
+    // --- test 5b: the GPU map deltas (leva D): promote/swap/demote emit, the
+    // drain returns them and clears the queue ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0);
+        CHECK(e.tier.ok());
+        e.tier.set_steady(true);
+        e.tier.set_vram_budget((int64_t) RB);
+        std::vector<llama_moe_tier::residency_delta> ds;
+
+        // an empty drain before any move
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 0);
+        CHECK(ds.empty());
+
+        // the promote of key 0: one ADD on its row
+        e.tier.score().set_score(0, 10.0f);
+        e.bind_ram(0, 0x11);
+        e.tier.tick_once(1.0);
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 1);
+        CHECK_EQ(ds[0].op, llama_moe_tier::DELTA_ADD);
+        CHECK_EQ(ds[0].key, 0u);
+        CHECK_EQ(ds[0].row, e.tier.vram_row(0, 0));
+        // the drain clears the queue: a second drain is empty
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 0);
+
+        // the swap (key 1 in, key 0 out): one REMOVE + one ADD on the same row
+        e.tier.score().set_score(1, 20.0f);
+        e.bind_ram(1, 0x22);
+        e.tier.tick_once(1.0);
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 2);
+        bool saw_remove0 = false, saw_add1 = false;
+        for (const auto & d : ds) {
+            if (d.op == llama_moe_tier::DELTA_REMOVE && d.key == 0) {
+                saw_remove0 = true;
+            }
+            if (d.op == llama_moe_tier::DELTA_ADD && d.key == 1) {
+                saw_add1 = true;
+            }
+        }
+        CHECK(saw_remove0);
+        CHECK(saw_add1);
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 0);
+
+        // the demote (the budget drops to zero: the resident leaves the target)
+        e.tier.set_vram_budget(0);
+        e.tier.tick_once(1.0);
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 1);
+        CHECK_EQ(ds[0].op, llama_moe_tier::DELTA_REMOVE);
+        CHECK_EQ(ds[0].key, 1u);
+        CHECK(!e.tier.in_vram(0, 1));
+        CHECK_EQ(e.tier.drain_deltas(0, ds), 0);
+    }
+
     // --- test 6: an equal-score swap is deferred (the score guard) ---
     // Two layers, uniform rows, a budget of two rows. key 4 (the higher score)
     // fills one row; in layer 0 the resident key 1 (key 1) and the entering
@@ -498,6 +567,171 @@ int main() {
         CHECK_EQ(g_mock.frees, f1);
         CHECK_EQ(g_mock.d2hs, d1);
         CHECK_EQ(g_mock.h2ds, h1);
+    }
+
+    // --- test 6c: the strata min_gain swap gate: a swap needs a real count gap
+    // (count_in >= min_gain * count_out), so a near-tie at the top-K boundary
+    // does not thrash the set ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2);
+        CHECK(e.tier.ok());
+        e.tier.set_steady(true);
+        e.tier.set_vram_budget((int64_t) RB); // one row: the target is the top-1
+        auto hits = [&](uint32_t key, int n) {
+            for (int i = 0; i < n; ++i) { e.tier.record_hit(key); }
+        };
+        // key 0 resident (count 10); key 1 enters with count 11 (ratio 1.1 < 1.2)
+        hits(0, 10);
+        e.bind_ram(0, 0x11);
+        e.tier.tick_once(1.0); // promote key 0
+        CHECK(e.tier.in_vram(0, 0));
+        hits(1, 11);
+        e.bind_ram(1, 0x22);
+        e.tier.tick_once(1.0); // the swap is gated: 11 < 1.2 * 10
+        CHECK(e.tier.in_vram(0, 0)); // key 0 stays
+        CHECK(!e.tier.in_vram(0, 1)); // key 1 does not enter
+        // key 1 reaches count 13 (ratio 1.3 >= 1.2): the swap runs
+        hits(1, 2);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 1));
+        CHECK(!e.tier.in_vram(0, 0));
+    }
+
+    // --- test 6d: the strata demote band hysteresis: a resident whose count
+    // stays at or above boundary / min_gain is sticky, so it does not leave the
+    // set when the target shrinks on count noise ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2);
+        CHECK(e.tier.ok());
+        e.tier.set_steady(true);
+        e.tier.set_vram_budget(2 * (int64_t) RB); // two rows: the target is the top-2
+        auto hits = [&](uint32_t key, int n) {
+            for (int i = 0; i < n; ++i) { e.tier.record_hit(key); }
+        };
+        // count_0 = 10, count_1 = 9: both in the top-2, both promoted
+        hits(0, 10);
+        hits(1, 9);
+        e.bind_ram(0, 0x11);
+        e.bind_ram(1, 0x22);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 0));
+        CHECK(e.tier.in_vram(0, 1));
+        // the target shrinks to the top-1 (key 0): key 1 leaves the target, but
+        // count_1 = 9 >= boundary / min_gain = 10 / 1.2 = 8.33, so it is sticky
+        e.tier.set_vram_budget((int64_t) RB);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 0));
+        CHECK(e.tier.in_vram(0, 1)); // sticky: the demote is gated
+    }
+
+    // --- test 6e: the strata demote band hysteresis (the other side): a
+    // resident whose count falls below boundary / min_gain does leave the set ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2);
+        CHECK(e.tier.ok());
+        e.tier.set_steady(true);
+        e.tier.set_vram_budget(2 * (int64_t) RB);
+        auto hits = [&](uint32_t key, int n) {
+            for (int i = 0; i < n; ++i) { e.tier.record_hit(key); }
+        };
+        // count_0 = 10, count_1 = 5: both in the top-2, both promoted
+        hits(0, 10);
+        hits(1, 5);
+        e.bind_ram(0, 0x11);
+        e.bind_ram(1, 0x22);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 0));
+        CHECK(e.tier.in_vram(0, 1));
+        // the target shrinks to the top-1 (key 0): count_1 = 5 < 10 / 1.2 = 8.33,
+        // so key 1 is not sticky and is demoted
+        e.tier.set_vram_budget((int64_t) RB);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 0));
+        CHECK(!e.tier.in_vram(0, 1)); // demoted: below the band
+    }
+
+    // --- test 6f: the weighted divergence move gate: the layer moves only
+    // when the unserved demand (the target counts not resident) over the
+    // served demand (the resident counts) reaches the threshold ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2, 0.5);
+        CHECK(e.tier.ok());
+        e.tier.set_steady(true);
+        e.tier.set_vram_budget(3 * (int64_t) RB); // the target is the top-3
+        auto hits = [&](uint32_t key, int n) {
+            for (int i = 0; i < n; ++i) { e.tier.record_hit(key); }
+        };
+        // counts 100 / 90 / 80: keys 0-2 promoted (the VRAM was empty, the
+        // divergence is unbounded, the fill runs)
+        hits(0, 100);
+        hits(1, 90);
+        hits(2, 80);
+        e.bind_ram(0, 0x11);
+        e.bind_ram(1, 0x22);
+        e.bind_ram(2, 0x33);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 0));
+        CHECK(e.tier.in_vram(0, 1));
+        CHECK(e.tier.in_vram(0, 2));
+        // key 3 enters the target (96 >= 80) and the swap gate would allow it
+        // (96 >= 1.2 * 80), but the divergence is 96 / 270 = 0.36 < 0.5: the
+        // gate blocks, the set stays frozen
+        hits(3, 96);
+        e.bind_ram(3, 0x44);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 2));  // still resident: no swap
+        CHECK(!e.tier.in_vram(0, 3)); // not promoted: the gate holds
+        // key 3 grows to 200: the divergence is 200 / 270 = 0.74 >= 0.5, the
+        // gate opens and the batch swap runs
+        hits(3, 104);
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_vram(0, 3));  // promoted
+        CHECK(!e.tier.in_vram(0, 2)); // the coldest resident left
+    }
+
+    // --- test 6g: CUSTOM (the strata counts with the decay off): the counts
+    // are the exact cumulative hits, the decay never fires, the ranking is
+    // monotone (an unused expert exits only when the active ones pass it) ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2);
+        CHECK(e.tier.ok());
+        for (int i = 0; i < 10; ++i) { e.tier.record_hit(0); }
+        for (int i = 0; i < 3; ++i) { e.tier.record_hit(1); }
+        for (int t = 0; t < 50; ++t) { e.tier.tick_once(1.0); }
+        CHECK_EQ(e.tier.strata().count_of(0), 10.0); // the exact cumulative hits
+        CHECK_EQ(e.tier.strata().count_of(1), 3.0);  // no decay: they never shrink
+        CHECK_EQ(e.tier.strata().count_of(2), 0.0);
+        CHECK_EQ(e.tier.strata().count_of(3), 0.0);
+        // the ranking is stable: key 0 stays above key 1 across the ticks
+        CHECK(e.tier.strata().count_of(0) > e.tier.strata().count_of(1));
+    }
+
+    // --- test 6h: the count turnover (every period all counts multiply by
+    // 0.3): the period is the tier time, the ranking is preserved (a uniform
+    // multiply), the never-hit counts stay zero ---
+    {
+        g_mock.reset();
+        env e(1, 4, RB, 1, 0.0, 0, 0, 0, 0, 0, 0, true, 1.2, 0.0, 2.0);
+        CHECK(e.tier.ok());
+        for (int i = 0; i < 10; ++i) { e.tier.record_hit(0); }
+        for (int i = 0; i < 3; ++i) { e.tier.record_hit(1); }
+        e.tier.tick_once(1.0); // t = 1.0: before the first turnover
+        CHECK_EQ(e.tier.strata().count_of(0), 10.0);
+        CHECK_EQ(e.tier.strata().count_of(1), 3.0);
+        e.tier.tick_once(1.0); // t = 2.0: the first turnover
+        CHECK(std::fabs(e.tier.strata().count_of(0) - 3.0) < 1e-9);
+        CHECK(std::fabs(e.tier.strata().count_of(1) - 0.9) < 1e-9);
+        e.tier.tick_once(1.0); // t = 3.0: between the turnovers the counts hold
+        CHECK(std::fabs(e.tier.strata().count_of(0) - 3.0) < 1e-9);
+        e.tier.tick_once(1.0); // t = 4.0: the second turnover
+        CHECK(std::fabs(e.tier.strata().count_of(0) - 0.9) < 1e-9);
+        CHECK_EQ(e.tier.strata().count_of(2), 0.0);
+        CHECK(e.tier.strata().count_of(0) > e.tier.strata().count_of(1));
     }
 
     // --- test 7: the demote (VRAM -> RAM, the hole, no trim) ---
@@ -1080,6 +1314,156 @@ int main() {
         CHECK_EQ(snap.swap, (uint64_t) 1);
         CHECK_EQ(snap.promote, (uint64_t) 0);
         CHECK_EQ(snap.demote, (uint64_t) 0);
+    }
+
+    // --- test 24: the end-of-run score dump (the offline allocation study) ---
+    // The dump path set, the tick runs, the dtor fires the dump (stop ->
+    // dbg_dump_scores); the file must hold the header lines + one line per
+    // layer with the geometry (il dev cost min_rows n_rows n_used) + n_expert
+    // scores. Verified by reading it back (the dump runs in the tier dtor, the
+    // first member destroyed, so the geometry callbacks are still alive)
+    {
+        g_mock.reset();
+        const char * dump_path = "test-dump.txt";
+        std::remove(dump_path);
+        {
+            env e(2, 4, RB, 1, 0.0);
+            CHECK(e.tier.ok());
+            e.tier.set_steady(true);
+            e.tier.set_vram_budget(2 * (int64_t) RB);
+            e.tier.score().set_score(0, 10.0f);
+            e.tier.score().set_score(4, 5.0f);
+            e.tier.dbg_set_score_dump_path(dump_path);
+            e.tier.tick_once(1.0);
+            // the scope ends: the env dtor destroys the tier first -> the dump
+        }
+        std::FILE * f = std::fopen(dump_path, "r");
+        CHECK(f != nullptr);
+        if (f != nullptr) {
+            char line[8192];
+            int n_hdr = 0, n_layer = 0;
+            while (std::fgets(line, sizeof(line), f) != nullptr) {
+                if (line[0] == '#') {
+                    ++n_hdr;
+                    continue;
+                }
+                ++n_layer;
+                int il = -1, dev = -1, minr = -1, nrows = -1, nused = -1;
+                long long cost = -1;
+                float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                const int got = std::sscanf(line, "%d %d %lld %d %d %d %g %g %g %g",
+                                            &il, &dev, &cost, &minr, &nrows, &nused,
+                                            &s0, &s1, &s2, &s3);
+                CHECK_EQ(got, 10);
+                CHECK(il >= 0 && il < 2);
+                CHECK(cost == (long long) RB);
+            }
+            std::fclose(f);
+            CHECK_EQ(n_hdr, 4);  // dump, n_layer/tau, budget, SNAP marker
+            CHECK_EQ(n_layer, 2); // one line per layer
+        }
+        std::remove(dump_path);
+    }
+
+    // --- test 25: the periodic dump appends a snapshot series ---
+    // The dump check lives in tick_once (the first at t=60 s, then every
+    // 60 s); the first dump writes the file, the later ones append a "# SNAP"
+    // block. The decay is exact (S(t2) = S(t1) * exp(-dt/tau) + hits), so the
+    // recorded hits make the last snapshot's score higher than the decayed
+    // first one. The dtor adds the third snapshot.
+    {
+        g_mock.reset();
+        const char * dump_path = "test-dump2.txt";
+        std::remove(dump_path);
+        {
+            env e(2, 4, RB, 1, 0.0);
+            CHECK(e.tier.ok());
+            e.tier.set_steady(true);
+            e.tier.set_vram_budget(2 * (int64_t) RB);
+            e.tier.score().set_score(0, 10.0f);
+            e.tier.dbg_set_score_dump_path(dump_path);
+            e.tier.tick_once(61.0);           // t_=61: the first dump (write)
+            for (int i = 0; i < 5; ++i) {
+                e.tier.score().record_hit(0); // 5 hits on key 0
+            }
+            e.tier.tick_once(61.0);           // t_=122: the second dump (append)
+            // the scope ends: the env dtor destroys the tier -> the third dump
+        }
+        std::FILE * f = std::fopen(dump_path, "r");
+        CHECK(f != nullptr);
+        if (f != nullptr) {
+            char line[8192];
+            int n_snap = 0, n_layer = 0;
+            float s0_first = 0.0f, s0_last = 0.0f;
+            bool seen_first = false;
+            while (std::fgets(line, sizeof(line), f) != nullptr) {
+                if (line[0] == '#') {
+                    if (std::strncmp(line, "# SNAP", 6) == 0) {
+                        ++n_snap;
+                    }
+                    continue;
+                }
+                ++n_layer;
+                int il = -1, dev = -1, minr = -1, nrows = -1, nused = -1;
+                long long cost = -1;
+                float s0 = 0.0f;
+                const int got = std::sscanf(line, "%d %d %lld %d %d %d %g",
+                                            &il, &dev, &cost, &minr, &nrows, &nused, &s0);
+                CHECK_EQ(got, 7);
+                if (il == 0) {
+                    if (!seen_first) { s0_first = s0; seen_first = true; }
+                    else              { s0_last  = s0; }
+                }
+            }
+            std::fclose(f);
+            CHECK_EQ(n_snap, 3);   // the two periodic dumps + the dtor dump
+            CHECK_EQ(n_layer, 6);  // 3 snapshots x 2 layers
+            // the hits dominate the decay: the last score is higher
+            CHECK(s0_last > s0_first);
+        }
+        std::remove(dump_path);
+    }
+
+    // --- test 26: the predictive prefetch (step 3): the predicted keys enter
+    // the fill queue after the score batch and load SSD -> RAM (the low
+    // priority tail). The resident filter skips a key already in RAM, the
+    // in_fill_ dedup skips a duplicate of a queued key ---
+    {
+        g_mock.reset();
+        env e(1, 8, RB, 1, 0.0, 8 * (int64_t) RB); // the RAM cap fits all 8
+        CHECK(e.tier.ok());
+        // no score: the score batch is empty, only the predictive keys enqueue
+        e.bind_ram(2, 0x11); // key 2 already in RAM
+        e.tier.set_pred_source([](std::vector<uint32_t> & out, std::vector<float> & conf) {
+            out.push_back(2); conf.push_back(1.0f); // resident: the filter skips
+            out.push_back(5); conf.push_back(1.0f); // fresh: the fill loads it
+            out.push_back(5); conf.push_back(1.0f); // duplicate: the in_fill_ dedup skips
+        });
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_ram(5));  // the predicted key loaded
+        CHECK(e.tier.in_ram(2));  // the resident key untouched
+        CHECK(!e.tier.in_ram(3)); // not predicted: not loaded
+        CHECK_EQ(e.tier.dbg_snap().fill_pred_enq, (uint64_t) 1); // only key 5
+    }
+
+    // --- test 27: the predictive prefetch per-tick cap: the cap bounds the
+    // enqueue per tick, the rest drops (the next prediction re-offers) ---
+    {
+        g_mock.reset();
+        env e(1, 16, RB, 1, 0.0, 16 * (int64_t) RB, 0, 0, 0, 0, 4); // the pred cap 4
+        CHECK(e.tier.ok());
+        // 8 distinct fresh predicted keys; the cap 4 enqueues the first 4 only
+        e.tier.set_pred_source([](std::vector<uint32_t> & out, std::vector<float> & conf) {
+            for (uint32_t k = 0; k < 8; ++k) {
+                out.push_back(k);
+                conf.push_back(1.0f);
+            }
+        });
+        e.tier.tick_once(1.0);
+        CHECK(e.tier.in_ram(0));
+        CHECK(e.tier.in_ram(3));
+        CHECK(!e.tier.in_ram(4)); // the cap stops here
+        CHECK_EQ(e.tier.dbg_snap().fill_pred_enq, (uint64_t) 4);
     }
 
     std::printf("test_tier: %d checks, %d failures\n", g_checks, g_fail);

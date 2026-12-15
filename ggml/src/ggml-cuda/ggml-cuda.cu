@@ -6,6 +6,10 @@
 // the only PCIe transfer chokepoints of the CUDA backend
 #include "kvex_byte_counter.h"
 
+#include <map>
+#include <mutex>
+#include <utility>
+
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -182,6 +186,41 @@ static bool ggml_cuda_fusion_disabled() {
 static bool ggml_cuda_p2p_enabled() {
     static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
     return enabled;
+}
+
+// T1: cached P2P capability between two physical devices. Consumer GeForce
+// cards have no PCIe P2P: cudaMemcpyPeerAsync then stages through host memory
+// and the physical PCIe traffic is h2d + d2h, not a single p2p crossing.
+static bool ggml_cuda_p2p_supported(int src, int dst) {
+    static std::mutex mtx;
+    static std::map<std::pair<int, int>, bool> cache;
+    const std::pair<int, int> key(src, dst);
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            return it->second;
+        }
+    }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(src);
+    int can = 0;
+    cudaDeviceCanAccessPeer(&can, src, dst);
+    cudaSetDevice(prev);
+    std::lock_guard<std::mutex> lock(mtx);
+    cache[key] = (can != 0);
+    return can != 0;
+}
+
+// T1: count a peer copy with the physical PCIe traffic it produces
+static void ggml_cuda_count_peer_copy(uint64_t nbytes, int src, int dst) {
+    if (ggml_cuda_p2p_supported(src, dst)) {
+        kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::P2P, nbytes);
+    } else {
+        kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::H2D, nbytes);
+        kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::D2H, nbytes);
+    }
 }
 
 static int ggml_cuda_op_offload_min_batch() {
@@ -902,7 +941,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #else
-            kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::P2P, ggml_nbytes(src));
+            ggml_cuda_count_peer_copy(ggml_nbytes(src), src_physical, dst_physical);
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
 #endif
         }
@@ -953,7 +992,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #ifdef GGML_CUDA_NO_PEER_COPY
             GGML_ABORT("peer copy not supported");
 #else
-            kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::P2P, ggml_nbytes(srcs[i]));
+            ggml_cuda_count_peer_copy(ggml_nbytes(srcs[i]), src_physical, dst_physical);
             CUDA_CHECK(cudaMemcpyPeerAsync(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]), cudaStreamPerThread));
 #endif
         }
@@ -2818,7 +2857,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #else
-            kvex::on_copy(kvex::TransferClass::HIDDEN, kvex::TransferDir::P2P, ggml_nbytes(dst));
+            ggml_cuda_count_peer_copy(ggml_nbytes(dst), src_physical, dst_physical);
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
 #endif // GGML_CUDA_NO_PEER_COPY
         }

@@ -50,7 +50,12 @@ bool llama_moe_loader::load(uint32_t key) {
     if (ptr == nullptr) {
         return false; // bounded (the cap or the OS); the caller evicts and retries
     }
-    t0 = std::chrono::steady_clock::now();
+    return load_bound(desc, key, ptr, bytes);
+}
+
+bool llama_moe_loader::load_bound(const llama_moe_expert_desc * desc, uint32_t key, void * ptr, size_t bytes) {
+    // mu_ held; the slot is allocated (the caller's reserved slot or the load's)
+    auto t0 = std::chrono::steady_clock::now();
     for (const auto & reg : desc->regions) {
         if (!reader.read(reg.file_idx, reg.offset, reg.length, (char *) ptr + reg.dest, reader.user)) {
             ram.free_list_put(ptr, bytes); // the rollback: back to the free list
@@ -71,6 +76,26 @@ bool llama_moe_loader::load(uint32_t key) {
         ram.free_list_put(ptr, bytes); // a concurrent loader bound it: the winner slot holds the same bytes
     }
     return true;
+}
+
+bool llama_moe_loader::load_reserved(uint32_t key, void * ptr, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (in_ram(key)) {
+        ram.free_list_put(ptr, bytes); // a concurrent loader bound it: the winner slot holds the same bytes
+        return true;
+    }
+    if (ram.pending_refs(key) > 0) {
+        // a reader is still on the old slot: a rebind would break its
+        // release_ref; the reserved slot goes back to the free list
+        ram.free_list_put(ptr, bytes);
+        return false;
+    }
+    const llama_moe_expert_desc * desc = src.desc(key, src.user);
+    if (desc == nullptr) {
+        ram.free_list_put(ptr, bytes);
+        return false;
+    }
+    return load_bound(desc, key, ptr, bytes);
 }
 
 bool llama_moe_loader::in_ram(uint32_t key) const {

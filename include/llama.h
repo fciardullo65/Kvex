@@ -407,6 +407,11 @@ extern "C" {
         double moe_score_window; // score decay window in seconds for the tiered expert ranking [EXPERIMENTAL]
         int32_t moe_hyst_ticks; // hysteresis in manager ticks for the tier boundary crossing [EXPERIMENTAL]
         double moe_cooldown_s; // cooldown in seconds between the moves of one expert between tiers [EXPERIMENTAL]
+        // Strata adaptive tier (batch-decay alternative to EMA score) [EXPERIMENTAL]
+        bool moe_use_strata;           // use Strata counts instead of EMA score
+        int32_t moe_strata_adapt_every; // windows between adaptations (in 1.5s units)
+        double moe_strata_decay_factor; // count decay per adaptation (0.3 = aggressive)
+        double moe_strata_min_gain;     // minimum gain ratio for a swap
         bool moe_no_vram;      // the no-VRAM mode: the pool and the regions are off, the experts compute on the CPU [EXPERIMENTAL]
 
         // Kvex Module B: host-resident KV streaming attention. When enabled, the

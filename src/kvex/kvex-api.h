@@ -132,6 +132,34 @@ KVEX_API bool kvex_kv_host_attn_gather_pool(int32_t handle,
         const void ** k_base, const void ** v_base,
         uint32_t * pool_ctx_k, uint32_t * pool_ctx_v);
 
+// D2D migrate a gather pool from an old buffer to a new (larger) one, for grow:
+// copies the used region of each stream (old_pool_ctx tokens) and remaps the
+// per-stream stride. the device is derived from old_k. counted as MIGRATION
+// (D2D, not PCIe). synchronous: returns only when the copy is complete
+KVEX_API bool kvex_kv_host_attn_gather_migrate(const void * old_k, const void * old_v,
+        uint32_t old_pool_ctx_k, uint32_t old_pool_ctx_v,
+        const void * new_k, const void * new_v,
+        uint32_t new_pool_ctx_k, uint32_t new_pool_ctx_v,
+        uint32_t n_stream, size_t bpt_k, size_t bpt_v);
+
+// the gather-FA tier split of the layer (raw pool mode): the tokens [0, n_vram)
+// live in the VRAM pool (clamp per stream with the stream n_kv: the GPU branch
+// attends over [0, min(n_kv, n_vram))), the tokens [n_vram, n_kv) in the pinned
+// RAM arena (ram_base: its host pointer, ram_ctx: capacity in tokens per
+// stream, the local index of token t is t - n_vram). the arena is null when no
+// spill happened yet. false when the layer has no gather pool
+KVEX_API bool kvex_kv_host_attn_gather_tiers(int32_t handle,
+        uint32_t * n_vram_k, uint32_t * n_vram_v,
+        const void ** ram_k_base, const void ** ram_v_base,
+        uint32_t * ram_ctx_k, uint32_t * ram_ctx_v);
+
+// make sure the pinned RAM arena of the layer can hold the tokens [n_vram,
+// n_tok) per stream (n_vram = the pool capacity from gather_tiers). the graph
+// calls this at build time, before the CPU attention views are created, so the
+// arena cannot grow (and move) during the fill of the same step. false on
+// error (the layer has no gather pool or the allocation failed)
+KVEX_API bool kvex_kv_host_attn_arena_reserve(int32_t handle, uint32_t n_tok);
+
 // the llama_kv_cache object that owns this cache (registered by the cache
 // itself at init): the graph uses it to grow the materialized buffer on
 // demand. null when the cache did not register one (tests)
@@ -142,6 +170,11 @@ KVEX_API void * kvex_kv_host_attn_cache_obj(int32_t handle);
 // measurement phases and dump the per-class / per-direction bytes as JSON
 KVEX_API void kvex_byte_counter_reset(void);
 KVEX_API bool kvex_byte_counter_dump(const char * path);
+
+// T1 token accounting: add n tokens to the counter (called once per decode
+// batch from llama_decode, so the JSON carries the exact prompt + gen token
+// count for the bytes/token ratios of the spec gates)
+KVEX_API void kvex_byte_counter_add_tokens(uint64_t n);
 
 #ifdef __cplusplus
 }

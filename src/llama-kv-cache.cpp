@@ -483,15 +483,56 @@ llama_kv_cache::llama_kv_cache(
                     };
                     const uint32_t cblk_k = (uint32_t) pool_cblk(bpt_k);
                     const uint32_t cblk_v = (uint32_t) pool_cblk(bpt_v);
-                    const uint32_t pool_ctx_k = (uint32_t) ((kv_size + cblk_k - 1) / cblk_k) * cblk_k;
-                    const uint32_t pool_ctx_v = (uint32_t) ((kv_size + cblk_v - 1) / cblk_v) * cblk_v;
+                    // the pool starts small and grows on demand (see
+                    // llama_kv_cache::kvex_gather_grow): the allocated bytes
+                    // track the served context (gate A), not the full ctx. the
+                    // initial capacity is a multiple of the chunk size, capped at
+                    // the full-ctx capacity. KVEX_GATHER_INIT overrides it (a
+                    // value >= the full ctx disables the growth: static pool)
+                    uint32_t gather_init = 2048;
+                    if (const char * e = getenv("KVEX_GATHER_INIT")) {
+                        const int v = atoi(e);
+                        if (v > 0) {
+                            gather_init = (uint32_t) v;
+                        }
+                    }
+                    // hard cap on the pool capacity (env KVEX_GATHER_MAX, 0 = no
+                    // cap): the pool stops growing at the cap, the excess tokens
+                    // spill into the RAM arena. rounded down to the chunk size
+                    // (the pool capacity must stay cblk-aligned)
+                    if (const char * e = getenv("KVEX_GATHER_MAX")) {
+                        const int v = atoi(e);
+                        if (v > 0) {
+                            kvex_gather_max = (uint32_t) v;
+                        }
+                    }
+                    if (kvex_gather_max > 0) {
+                        const uint32_t cap_k = (kvex_gather_max / cblk_k) * cblk_k;
+                        const uint32_t cap_v = (kvex_gather_max / cblk_v) * cblk_v;
+                        if (cap_k < cblk_k || cap_v < cblk_v) {
+                            LLAMA_LOG_WARN("%s: KVEX_GATHER_MAX %u is below the chunk size - ignoring\n", __func__, kvex_gather_max);
+                            kvex_gather_max = 0;
+                        }
+                    }
+                    const uint32_t gather_init_k = (uint32_t) (((gather_init + cblk_k - 1) / cblk_k) * cblk_k);
+                    const uint32_t gather_init_v = (uint32_t) (((gather_init + cblk_v - 1) / cblk_v) * cblk_v);
+                    const uint32_t full_pool_ctx_k = (uint32_t) ((kv_size + cblk_k - 1) / cblk_k) * cblk_k;
+                    const uint32_t full_pool_ctx_v = (uint32_t) ((kv_size + cblk_v - 1) / cblk_v) * cblk_v;
+                    uint32_t pool_ctx_k = std::min(full_pool_ctx_k, gather_init_k);
+                    uint32_t pool_ctx_v = std::min(full_pool_ctx_v, gather_init_v);
+                    if (kvex_gather_max > 0) {
+                        pool_ctx_k = std::min(pool_ctx_k, (kvex_gather_max / cblk_k) * cblk_k);
+                        pool_ctx_v = std::min(pool_ctx_v, (kvex_gather_max / cblk_v) * cblk_v);
+                    }
 
                     bool all_ok = true;
                     for (auto & [dev, ils] : dev_layers) {
                         const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
                         for (uint32_t il : ils) {
                             ggml_init_params p = {
-                                /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                                // 4 tensors: the pool k/v plus the lazily created
+                                // RAM arena k/v (kvex_gather_arena)
+                                /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
                                 /*.mem_buffer =*/ NULL,
                                 /*.no_alloc   =*/ true,
                             };
@@ -521,6 +562,10 @@ llama_kv_cache::llama_kv_cache(
                             g.il = il;
                             g.pool_ctx_k = pool_ctx_k;
                             g.pool_ctx_v = pool_ctx_v;
+                            g.cblk_k = cblk_k;
+                            g.cblk_v = cblk_v;
+                            g.full_pool_ctx_k = full_pool_ctx_k;
+                            g.full_pool_ctx_v = full_pool_ctx_v;
                             kvex_gather.push_back(std::move(g));
                         }
                     }
@@ -546,9 +591,12 @@ llama_kv_cache::llama_kv_cache(
                             total_k += (size_t) n_stream * (size_t) g.pool_ctx_k * bpt_k;
                             total_v += (size_t) n_stream * (size_t) g.pool_ctx_v * bpt_v;
                         }
-                        fprintf(stderr, "[KVEX] %s: dense raw pool for gather-FA: %.2f GiB total (%zu layers, %u streams x %u pool tokens x %zu B K / %zu B V, %s K / %s V)\n",
+                        fprintf(stderr, "[KVEX] %s: dense raw pool for gather-FA: %.2f GiB initial (%zu layers, %u streams x %u pool tokens, grows on demand to %u%s, %zu B K / %zu B V, %s K / %s V)\n",
                                 __func__, (float) (total_k + total_v) / (1024.0f * 1024.0f * 1024.0f),
-                                kvex_gather.size(), (unsigned) n_stream, (unsigned) pool_ctx_k, bpt_k, bpt_v,
+                                kvex_gather.size(), (unsigned) n_stream, (unsigned) pool_ctx_k,
+                                (unsigned) (kvex_gather_max > 0 ? kvex_gather_max : full_pool_ctx_k),
+                                kvex_gather_max > 0 ? " (KVEX_GATHER_MAX cap, excess spills to the RAM arena)" : "",
+                                bpt_k, bpt_v,
                                 ggml_type_name(type_k), ggml_type_name(type_v));
                     }
                 }
@@ -761,6 +809,241 @@ uint32_t llama_kv_cache::kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed
     m.buf_k = std::move(buf_k_new);
     m.buf_v = std::move(buf_v_new);
     return new_size;
+}
+
+uint32_t llama_kv_cache::kvex_gather_grow(int32_t handle, uint32_t n_needed, ggml_backend_sched_t sched) {
+    // the manager holds the pool ggml tensor: match it against the kvex_gather
+    // entries to find the owner of the buffers
+    const void * k_g = nullptr;
+    const void * v_g = nullptr;
+    uint32_t cur_k = 0;
+    uint32_t cur_v = 0;
+    if (!kvex_kv_host_attn_gather_pool(handle, &k_g, &v_g, nullptr, nullptr, &cur_k, &cur_v)) {
+        return 0;
+    }
+
+    kvex_gather_layer * g = nullptr;
+    for (auto & e : kvex_gather) {
+        if ((const void *) e.k == k_g) {
+            g = &e;
+            break;
+        }
+    }
+    if (!g) {
+        return 0;
+    }
+    if (n_needed <= cur_k && n_needed <= cur_v) {
+        return std::min(cur_k, cur_v);
+    }
+
+    // grow by 2x (rounded up to the chunk size), capped at the full-ctx capacity.
+    // unlike the mat buffer the pool is data (it holds the context): the used
+    // region is migrated D2D to the new buffer before the old one is released
+    const uint32_t round_k = ((n_needed + g->cblk_k - 1) / g->cblk_k) * g->cblk_k;
+    const uint32_t round_v = ((n_needed + g->cblk_v - 1) / g->cblk_v) * g->cblk_v;
+    uint32_t new_k = g->pool_ctx_k;
+    uint32_t new_v = g->pool_ctx_v;
+    if (round_k > g->pool_ctx_k) {
+        new_k = std::min(g->full_pool_ctx_k, std::max(2 * g->pool_ctx_k, round_k));
+    }
+    if (round_v > g->pool_ctx_v) {
+        new_v = std::min(g->full_pool_ctx_v, std::max(2 * g->pool_ctx_v, round_v));
+    }
+    // KVEX_GATHER_MAX cap: the pool stops at the cap (cblk-aligned), the excess
+    // tokens spill into the RAM arena (kvex_gather_arena)
+    if (kvex_gather_max > 0) {
+        new_k = std::max(g->pool_ctx_k, std::min(new_k, (kvex_gather_max / g->cblk_k) * g->cblk_k));
+        new_v = std::max(g->pool_ctx_v, std::min(new_v, (kvex_gather_max / g->cblk_v) * g->cblk_v));
+    }
+    if (new_k == g->pool_ctx_k && new_v == g->pool_ctx_v) {
+        return std::min(cur_k, cur_v);
+    }
+
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(g->buf_k.get());
+    const uint32_t n_stream = (uint32_t) g->k->ne[3];
+    const size_t bpt_k = (size_t) g->k->nb[2];
+    const size_t bpt_v = (size_t) g->v->nb[2];
+
+    // grow-to-fit: clamp the 2x target to the device's free VRAM so a nearly-full
+    // device grows to what fits instead of failing the alloc and freezing the pool.
+    // uses more VRAM, not a cap; the clamp is chunk-aligned and never shrinks.
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        // the fresh K + V buffers must both fit in the free VRAM (the old ones are
+        // still allocated until the migration below releases them)
+        const size_t cpt = (size_t) n_stream * (bpt_k + bpt_v);
+        if (free_bytes > 0 && cpt > 0) {
+            const int64_t fit   = (int64_t) (free_bytes / cpt);
+            const int64_t cap_k = (fit / (int64_t) g->cblk_k) * (int64_t) g->cblk_k;
+            const int64_t cap_v = (fit / (int64_t) g->cblk_v) * (int64_t) g->cblk_v;
+            new_k = (uint32_t) std::min((int64_t) new_k, std::max(cap_k, (int64_t) g->pool_ctx_k));
+            new_v = (uint32_t) std::min((int64_t) new_v, std::max(cap_v, (int64_t) g->pool_ctx_v));
+        }
+    }
+    if (new_k == g->pool_ctx_k && new_v == g->pool_ctx_v) {
+        return std::min(cur_k, cur_v); // no room for even one chunk: spill to the RAM arena
+    }
+
+    ggml_backend_buffer_ptr buf_k_new(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * new_k * bpt_k));
+    ggml_backend_buffer_ptr buf_v_new(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * new_v * bpt_v));
+    if (!buf_k_new || !buf_v_new) {
+        LLAMA_LOG_ERROR("%s: failed to grow the gather pool to %u tokens - out of memory\n", __func__, new_k);
+        return 0;
+    }
+
+    // the in-flight compute of the previous ubatch may still read the old pool
+    // (graph_compute is async): synchronize before migrating
+    if (sched) {
+        ggml_backend_sched_synchronize(sched);
+    }
+
+    void * new_k_base = ggml_backend_buffer_get_base(buf_k_new.get());
+    void * new_v_base = ggml_backend_buffer_get_base(buf_v_new.get());
+    if (!kvex_kv_host_attn_gather_migrate(g->k->data, g->v->data, g->pool_ctx_k, g->pool_ctx_v,
+                                          new_k_base, new_v_base, new_k, new_v, n_stream, bpt_k, bpt_v)) {
+        LLAMA_LOG_ERROR("%s: gather pool migration failed - staying on the old pool\n", __func__);
+        return 0;
+    }
+
+    // re-point the tensors in place: the views of the current graph build are
+    // created after this, so they pick up the new capacity
+    g->k->ne[2]  = new_k;
+    g->k->nb[3]  = (size_t) new_k * g->k->nb[2];
+    g->k->buffer = buf_k_new.get();
+    g->k->data   = new_k_base;
+    g->v->ne[2]  = new_v;
+    g->v->nb[3]  = (size_t) new_v * g->v->nb[2];
+    g->v->buffer = buf_v_new.get();
+    g->v->data   = new_v_base;
+    g->pool_ctx_k = new_k;
+    g->pool_ctx_v = new_v;
+
+    // the manager writes the dense chunks and strides the fill from its own copy
+    // of the base / capacity: update it so the next append lands in the new pool
+    kvex_kv_host_attn_set_gather_pool(handle, g->k, g->k->data, g->v, g->v->data, new_k, new_v);
+
+    fprintf(stderr, "[KVEX] %s: gather pool grew %u -> %u tokens (%8.2f MiB K + %8.2f MiB V, %u streams)\n",
+            __func__, std::max(cur_k, cur_v), new_k,
+            (float) (n_stream * (size_t) new_k * bpt_k) / (1024.0f * 1024.0f),
+            (float) (n_stream * (size_t) new_v * bpt_v) / (1024.0f * 1024.0f),
+            n_stream);
+
+    g->buf_k = std::move(buf_k_new);
+    g->buf_v = std::move(buf_v_new);
+    return std::max(new_k, new_v);
+}
+
+uint32_t llama_kv_cache::kvex_gather_arena(int32_t handle, uint32_t n_kv, ggml_backend_sched_t sched,
+                                           ggml_tensor ** k_out, ggml_tensor ** v_out, uint32_t * ram_ctx_out) {
+    // the manager holds the pool ggml tensor: match it against the kvex_gather
+    // entries to find the owner of the buffers (same match as kvex_gather_grow)
+    const void * k_g = nullptr;
+    const void * v_g = nullptr;
+    uint32_t cur_k = 0;
+    uint32_t cur_v = 0;
+    if (!kvex_kv_host_attn_gather_pool(handle, &k_g, &v_g, nullptr, nullptr, &cur_k, &cur_v)) {
+        return 0;
+    }
+
+    kvex_gather_layer * g = nullptr;
+    for (auto & e : kvex_gather) {
+        if ((const void *) e.k == k_g) {
+            g = &e;
+            break;
+        }
+    }
+    if (!g) {
+        return 0;
+    }
+
+    // the reserve may move the arena (realloc when it must grow): the in-flight
+    // compute of the previous ubatch may still read it (graph_compute is async),
+    // so synchronize before the reserve frees the old base. the move happens
+    // only when the capacity does not cover the needed range
+    uint32_t n_vram_k = 0;
+    uint32_t n_vram_v = 0;
+    uint32_t ram_ctx_k = 0;
+    uint32_t ram_ctx_v = 0;
+    const bool may_move = g->k_arena && sched &&
+        kvex_kv_host_attn_gather_tiers(handle, &n_vram_k, &n_vram_v, nullptr, nullptr, &ram_ctx_k, &ram_ctx_v) &&
+        ((n_kv > n_vram_k && n_kv - n_vram_k > ram_ctx_k) ||
+         (n_kv > n_vram_v && n_kv - n_vram_v > ram_ctx_v));
+    if (may_move) {
+        ggml_backend_sched_synchronize(sched);
+    }
+
+    // ensure the arena capacity at build time: the arena cannot grow (and move)
+    // during the fill of the same step
+    if (!kvex_kv_host_attn_arena_reserve(handle, n_kv)) {
+        return 0;
+    }
+
+    // re-query: the reserve may have moved the arena to a new base / capacity
+    const void * ram_k = nullptr;
+    const void * ram_v = nullptr;
+    if (!kvex_kv_host_attn_gather_tiers(handle, &n_vram_k, &n_vram_v, &ram_k, &ram_v, &ram_ctx_k, &ram_ctx_v)) {
+        return 0;
+    }
+    if (!ram_k || !ram_v || ram_ctx_k == 0 || ram_ctx_v == 0) {
+        // no spill happened yet (the context fits the pool): nothing to wrap
+        return 0;
+    }
+
+    const uint32_t n_stream = (uint32_t) g->k->ne[3];
+    const size_t bpt_k = (size_t) g->k->nb[2];
+    const size_t bpt_v = (size_t) g->v->nb[2];
+
+    if (!g->k_arena) {
+        // first spill: create the tensors in the layer ctx (headroom reserved
+        // at init) and wrap the pinned arena (the buffer does not own the
+        // pointer: the manager owns the arena and frees it)
+        const int64_t ne_k[4] = { g->k->ne[0], g->k->ne[1], (int64_t) ram_ctx_k, (int64_t) n_stream };
+        const int64_t ne_v[4] = { g->v->ne[0], g->v->ne[1], (int64_t) ram_ctx_v, (int64_t) n_stream };
+        g->k_arena = ggml_new_tensor(g->ctx.get(), g->k->type, 4, ne_k);
+        g->v_arena = ggml_new_tensor(g->ctx.get(), g->v->type, 4, ne_v);
+        if (!g->k_arena || !g->v_arena) {
+            LLAMA_LOG_ERROR("%s: failed to create the RAM arena tensors\n", __func__);
+            return 0;
+        }
+    } else if (g->k_arena->data != ram_k || g->v_arena->data != ram_v) {
+        // the arena moved: re-wrap (the old wrapper does not own the pointer)
+        g->buf_arena_k.reset();
+        g->buf_arena_v.reset();
+    }
+
+    if (!g->buf_arena_k) {
+        g->buf_arena_k = ggml_backend_buffer_ptr(ggml_backend_cpu_buffer_from_ptr((void *) ram_k, (size_t) n_stream * ram_ctx_k * bpt_k));
+    }
+    if (!g->buf_arena_v) {
+        g->buf_arena_v = ggml_backend_buffer_ptr(ggml_backend_cpu_buffer_from_ptr((void *) ram_v, (size_t) n_stream * ram_ctx_v * bpt_v));
+    }
+    if (!g->buf_arena_k || !g->buf_arena_v) {
+        LLAMA_LOG_ERROR("%s: failed to wrap the RAM arena (%u tokens)\n", __func__, std::min(ram_ctx_k, ram_ctx_v));
+        return 0;
+    }
+
+    // re-point in place: the views of the current graph build are created after
+    // this, so they pick up the new base / capacity
+    g->k_arena->ne[2]  = ram_ctx_k;
+    g->k_arena->nb[3]  = (size_t) ram_ctx_k * g->k_arena->nb[2];
+    g->k_arena->buffer = g->buf_arena_k.get();
+    g->k_arena->data   = const_cast<void *>(ram_k);
+    g->v_arena->ne[2]  = ram_ctx_v;
+    g->v_arena->nb[3]  = (size_t) ram_ctx_v * g->v_arena->nb[2];
+    g->v_arena->buffer = g->buf_arena_v.get();
+    g->v_arena->data   = const_cast<void *>(ram_v);
+    g->arena_ctx_k = ram_ctx_k;
+    g->arena_ctx_v = ram_ctx_v;
+
+    *k_out = g->k_arena;
+    *v_out = g->v_arena;
+    if (ram_ctx_out) {
+        *ram_ctx_out = std::min(ram_ctx_k, ram_ctx_v);
+    }
+    return std::min(ram_ctx_k, ram_ctx_v);
 }
 
 void llama_kv_cache::init_rotation(const char * name_tag) {

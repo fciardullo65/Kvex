@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -1549,6 +1550,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
+    reserve          (params.reserve),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
@@ -2408,14 +2410,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // the fill op runs only on the device backend (it would abort on CPU)
         ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_stream->backend(il));
 
-        // TEMP debug (removed before the final acceptance): the first
-        // creations only (the graph is rebuilt every step)
-        static int n_moe_fill = 0;
-        if (n_moe_fill < 96) {
-            std::fprintf(stderr, "MOE_NODE fill il=%d n_tokens=%ld\n", il, (long) n_tokens);
-            n_moe_fill++;
-        }
-
         return moe_out;
     }
 
@@ -2427,14 +2421,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * moe_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         cb(moe_out, "ffn_moe_out", il);
         ggml_build_forward_expand(gf, moe_out);
-
-        // TEMP debug (removed before the final acceptance): the placeholder
-        // runs in the contexts without the engine (fit, MTP)
-        static int n_moe_ph = 0;
-        if (n_moe_ph < 48) {
-            std::fprintf(stderr, "MOE_NODE placeholder il=%d n_tokens=%ld\n", il, (long) n_tokens);
-            n_moe_ph++;
-        }
 
         return moe_out;
     }
@@ -3102,6 +3088,182 @@ static void kvex_pin_attn_backend(ggml_backend_sched_t sched, ggml_tensor * node
         }
     }
 }
+
+// the CPU backend of the scheduler (null when missing: the CPU FA branch needs it)
+static ggml_backend_t kvex_sched_cpu_backend(ggml_backend_sched_t sched) {
+    if (!sched) {
+        return nullptr;
+    }
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int b = 0; b < n; ++b) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, b);
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return backend;
+        }
+    }
+    return nullptr;
+}
+
+static void kvex_pin_node_backend(ggml_backend_sched_t sched, ggml_tensor * node, ggml_backend_t backend) {
+    if (!sched || !backend || !ggml_backend_supports_op(backend, node)) {
+        return;
+    }
+    ggml_backend_sched_set_tensor_backend(sched, node, backend);
+}
+
+// ---- KVEX_DUMP_ATTN: dev-only diagnostic dump of the attention output ----
+// dumps the gather-FA attention output (single-branch FA result or 2-branch
+// merge result) of every gather layer, for the rows whose n_kv falls in the
+// window [KVEX_DUMP_ATTN_LO, KVEX_DUMP_ATTN_HI] (default 513..528), to a
+// binary file written at exit. compares a single-branch run against a
+// 2-branch run per layer: a ~1e-3 per-layer delta is FP amplification of the
+// split, a ~0.3 delta is a real bug in the 2-branch path. never enable it
+// for correctness or timing gates.
+// mechanism: a cpy node into a host tensor over persistent malloc memory
+// (the arena buffer pattern). the scheduler computes every plan node,
+// consumers or not, and copies the GPU source into the CPU split first.
+struct kvex_attn_dump_slot {
+    int32_t il;
+    int32_t n_kv;
+    int32_t type;
+    int64_t ne[4];
+    int64_t nbytes;
+    size_t  off;
+};
+
+struct kvex_attn_dump {
+    char                  path[512] = {0};
+    int64_t               lo        = 513;
+    int64_t               hi        = 528;
+    void                 *buf       = nullptr;
+    ggml_backend_buffer_t buf_be    = nullptr;
+    size_t                cap       = 0;
+    size_t                used      = 0;
+    int                   n_slots   = 0;
+    bool                  full_warn = false;
+    kvex_attn_dump_slot   slots[4096];
+};
+
+static kvex_attn_dump & kvex_attn_dump_state() {
+    static kvex_attn_dump d;
+    return d;
+}
+
+static void kvex_attn_dump_write() {
+    kvex_attn_dump & d = kvex_attn_dump_state();
+    if (!d.buf) {
+        return;
+    }
+    FILE * f = fopen(d.path, "wb");
+    if (!f) {
+        fprintf(stderr, "[KVEX] KVEX_DUMP_ATTN: cannot open %s for writing\n", d.path);
+        return;
+    }
+    fwrite("KVEXDMP1", 1, 8, f);
+    const uint32_t n_slots = (uint32_t) d.n_slots;
+    fwrite(&n_slots, sizeof(n_slots), 1, f);
+    fwrite(&d.lo, sizeof(d.lo), 1, f);
+    fwrite(&d.hi, sizeof(d.hi), 1, f);
+    for (int i = 0; i < d.n_slots; ++i) {
+        const kvex_attn_dump_slot & s = d.slots[i];
+        const int32_t hdr[3] = { s.il, s.n_kv, s.type };
+        fwrite(hdr, sizeof(hdr), 1, f);
+        fwrite(s.ne, sizeof(s.ne[0]), 4, f);
+        fwrite(&s.nbytes, sizeof(s.nbytes), 1, f);
+        fwrite((const char *) d.buf + s.off, 1, (size_t) s.nbytes, f);
+    }
+    fclose(f);
+    fprintf(stderr, "[KVEX] KVEX_DUMP_ATTN: wrote %d slots to %s\n", d.n_slots, d.path);
+}
+
+static void kvex_attn_dump_init() {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+
+    kvex_attn_dump & d = kvex_attn_dump_state();
+    const char * path = getenv("KVEX_DUMP_ATTN");
+    if (!path || !path[0]) {
+        return;
+    }
+    snprintf(d.path, sizeof(d.path), "%s", path);
+    if (const char * lo = getenv("KVEX_DUMP_ATTN_LO")) {
+        d.lo = atoll(lo);
+    }
+    if (const char * hi = getenv("KVEX_DUMP_ATTN_HI")) {
+        d.hi = atoll(hi);
+    }
+    d.cap = 64ull * 1024 * 1024;
+    void * raw = malloc(d.cap + 64);
+    if (raw) {
+        // the from-ptr buffer requires a TENSOR_ALIGNMENT (32) aligned base
+        d.buf    = (void *) (((uintptr_t) raw + 63) & ~(uintptr_t) 63);
+        d.buf_be = ggml_backend_cpu_buffer_from_ptr(d.buf, d.cap);
+    }
+    if (!d.buf || !d.buf_be) {
+        fprintf(stderr, "[KVEX] KVEX_DUMP_ATTN: buffer allocation failed, dump disabled\n");
+        d.buf    = nullptr;
+        d.buf_be = nullptr;
+        d.cap    = 0;
+        return;
+    }
+    std::atexit(kvex_attn_dump_write);
+    fprintf(stderr, "[KVEX] KVEX_DUMP_ATTN: dumping the attention output to %s for n_kv in [%lld, %lld]\n",
+            d.path, (long long) d.lo, (long long) d.hi);
+}
+
+// src: the attention output tensor (GPU, before the 2d reshape). records a
+// slot and adds the cpy node; the data lands in the buffer when the graph runs
+static void kvex_attn_dump_mha(
+        ggml_backend_sched_t sched,
+        ggml_context       * ctx,
+        ggml_cgraph        * gf,
+        ggml_tensor        * src,
+        int                  il,
+        int64_t              n_kv) {
+    kvex_attn_dump_init();
+    kvex_attn_dump & d = kvex_attn_dump_state();
+
+    if (!d.buf || n_kv < d.lo || n_kv > d.hi) {
+        return;
+    }
+    const size_t nbytes = ggml_nbytes(src);
+    const size_t off    = (d.used + 63) & ~(size_t) 63;
+    if (off + nbytes > d.cap || d.n_slots >= (int) (sizeof(d.slots) / sizeof(d.slots[0]))) {
+        if (!d.full_warn) {
+            d.full_warn = true;
+            fprintf(stderr, "[KVEX] KVEX_DUMP_ATTN: the dump buffer is full, no further slots\n");
+        }
+        return;
+    }
+    d.used = off + nbytes;
+
+    ggml_tensor * dst = ggml_new_tensor(ctx, src->type, 4, src->ne);
+    if (!dst) {
+        return;
+    }
+    ggml_format_name(dst, "kvex_dump_il%d_nkv%d", il, (int) n_kv);
+    dst->buffer = d.buf_be;
+    dst->data   = (char *) d.buf + off;
+
+    ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
+    ggml_format_name(cpy, "kvex_dump_cpy_il%d_nkv%d", il, (int) n_kv);
+    kvex_pin_node_backend(sched, cpy, kvex_sched_cpu_backend(sched));
+    ggml_build_forward_expand(gf, cpy);
+
+    kvex_attn_dump_slot & s = d.slots[d.n_slots++];
+    s.il     = il;
+    s.n_kv   = (int32_t) n_kv;
+    s.type   = (int32_t) src->type;
+    s.nbytes = (int64_t) nbytes;
+    s.off    = off;
+    for (int i = 0; i < 4; ++i) {
+        s.ne[i] = src->ne[i];
+    }
+}
 #endif
 
 ggml_tensor * llm_graph_context::build_attn_mha(
@@ -3184,6 +3346,51 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                             (int) n_stream, (unsigned) k_g->ne[2]);
                 }
 
+                // the pool grows on demand: if the ubatch KV count exceeds the
+                // current capacity, migrate the used region D2D to a larger
+                // buffer before the fill op and the FA views are created below
+                // (they read the re-pointed tensor and pick up the new capacity).
+                // the reserve build uses a worst-case full-ctx mask that is never
+                // computed: skip the grow (and the assert below) for it.
+                // on grow failure the pool freezes at its current capacity (no
+                // abort): the tokens above it spill into the RAM arena (2-branch)
+                const int64_t n_kv = kq_mask->ne[0];
+                if (!reserve && (n_kv > (int64_t) k_g->ne[2] || n_kv > (int64_t) v_g->ne[2])) {
+                    auto * kv = static_cast<llama_kv_cache *>(kvex_kv_host_attn_cache_obj(handle));
+                    if (kv) {
+                        kv->kvex_gather_grow(handle, (uint32_t) n_kv, sched);
+                    }
+                }
+
+                // tier split: the tokens [0, n_vram) live in the VRAM pool, the
+                // tokens [n_vram, n_kv) in the pinned RAM arena (CPU FA + LSE
+                // merge below). the reserve build stays single-branch (clamped
+                // view, no arena): its worst-case mask is never computed.
+                ggml_tensor * k_arena = nullptr;
+                ggml_tensor * v_arena = nullptr;
+                int64_t n_vram = 0;
+                bool two_branch = false;
+                if (!reserve && n_kv > (int64_t) std::min(k_g->ne[2], v_g->ne[2])) {
+                    uint32_t n_vram_k = 0, n_vram_v = 0, ram_ctx_k = 0, ram_ctx_v = 0;
+                    GGML_ASSERT(kvex_kv_host_attn_gather_tiers(handle, &n_vram_k, &n_vram_v, nullptr, nullptr, &ram_ctx_k, &ram_ctx_v) &&
+                                n_vram_k == n_vram_v && n_vram_k == (uint32_t) k_g->ne[2] && n_vram_v == (uint32_t) v_g->ne[2]);
+                    auto * kv = static_cast<llama_kv_cache *>(kvex_kv_host_attn_cache_obj(handle));
+                    uint32_t arena_ctx = 0;
+                    if (kv && kv->kvex_gather_arena(handle, (uint32_t) n_kv, sched, &k_arena, &v_arena, &arena_ctx) > 0) {
+                        two_branch = true;
+                        n_vram = n_vram_k;
+                    }
+                    if (!two_branch) {
+                        GGML_ABORT("kvex gather-FA: the pool cannot grow to %d tokens and the RAM arena allocation failed - reduce -c or free host memory", (int) n_kv);
+                    }
+                    static bool kvex_two_branch_logged = false;
+                    if (!kvex_two_branch_logged) {
+                        kvex_two_branch_logged = true;
+                        fprintf(stderr, "[KVEX] gather-FA 2-branch active: GPU FA over the pool [0, %u) + CPU FA over the RAM arena [%u, n_kv) + LSE merge\n",
+                                (unsigned) n_vram, (unsigned) n_vram);
+                    }
+                }
+
                 ggml_tensor * fill = ggml_kv_host_attn_fill(ctx0, q, handle, k_g, v_g);
                 kvex_pin_attn_backend(sched, fill, q);
                 ggml_build_forward_expand(gf, fill);
@@ -3191,12 +3398,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 // the pool is the store layout per stream ([head_dim, n_head_kv,
                 // pool_ctx, streams] base): swap dim 1 and 2 to get the flash
                 // attention layout [head_dim, n_kv, n_head_kv, streams]; n_kv
-                // comes from the mask and fits the pool (the pool holds the full
-                // ctx). the pool slices are indexed by the absolute stream, the
-                // graph K covers the ubatch range s0..s0+ns-1: the cache view
-                // data is offset by s0 stream strides from the store base
-                const int64_t n_kv = kq_mask->ne[0];
-                GGML_ASSERT(n_kv <= k_g->ne[2] && n_kv <= v_g->ne[2]);
+                // comes from the mask and fits the pool (it grew on demand above).
+                // the pool slices are indexed by the absolute stream, the graph K
+                // covers the ubatch range s0..s0+ns-1: the cache view data is
+                // offset by s0 stream strides from the store base
+                GGML_ASSERT(reserve || two_branch || (n_kv <= k_g->ne[2] && n_kv <= v_g->ne[2]));
                 // walk to the store base: get_k returns a view, its view_src has no further view_src
                 const ggml_tensor * k_base = k;
                 while (k_base->view_src) {
@@ -3204,9 +3410,140 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 }
                 const int64_t s0 = (int64_t) ((const char *) k->data - (const char *) k_base->data) / k_base->nb[3];
                 const size_t stream_off = (size_t) s0 * (size_t) k_g->nb[3];
-                ggml_tensor * k_fa = ggml_view_4d(ctx0, k_g, k_g->ne[0], n_kv, k_g->ne[1], n_stream,
+
+                // the dump keys rows by the valid (unpadded) KV count: the mask
+                // n_kv is padded to a multiple of 256 (llama_kv_cache::get_n_kv),
+                // so it only ever takes values 256, 512, 768, ... and would hide
+                // the row identity from the dump window
+                int64_t n_kv_dump = n_kv;
+                if (auto * kv_dump = static_cast<llama_kv_cache *>(kvex_kv_host_attn_cache_obj(handle))) {
+                    n_kv_dump = (int64_t) kv_dump->get_n_kv_stream((uint32_t) s0);
+                }
+
+                if (two_branch) {
+                    const int64_t n_ram = n_kv - n_vram;
+                    GGML_ASSERT(n_ram > 0 && n_ram <= (int64_t) k_arena->ne[2]);
+
+                    // ---- GPU branch: FA over the pool view [0, n_vram) ----
+                    // the full mask goes to the GPU FA: the dense kernel reads
+                    // only the first k->ne[1] mask rows (the sparse path, which
+                    // requires mask->ne[0] == k->ne[1], disables itself)
+                    ggml_tensor * k_fa = ggml_view_4d(ctx0, k_g, k_g->ne[0], n_vram, k_g->ne[1], n_stream,
+                                                       k_g->nb[2], k_g->nb[1], k_g->nb[3], stream_off);
+                    ggml_tensor * v_fa = ggml_view_4d(ctx0, v_g, v_g->ne[0], n_vram, v_g->ne[1], n_stream,
+                                                       v_g->nb[2], v_g->nb[1], v_g->nb[3], stream_off);
+
+                    // the LSE outputs: every FA kernel family writes the LSE with
+                    // the flat order seq*(n_q*H) + row*H + head (head fastest,
+                    // ops.cpp / fattn-common.cuh). a contiguous [H, n_q, S, 1]
+                    // tensor has exactly that raw layout; permute(1, 2, 3, 0)
+                    // gives the [1, H, n_q, S] view the merge broadcasts against
+                    // the FA output [head_dim, H, n_q, S]
+                    const int64_t ne_lse[4] = { q->ne[2], q->ne[1], q->ne[3], 1 };
+                    ggml_tensor * l_v = ggml_new_tensor(ctx0, GGML_TYPE_F32, 4, ne_lse);
+
+                    ggml_tensor * cur_v = ggml_flash_attn_ext(ctx0, q, k_fa, v_fa, kq_mask, kq_scale, 0.0f, 0.0f);
+                    ggml_flash_attn_ext_add_lse(cur_v, l_v);
+                    ggml_flash_attn_ext_set_n_kv_max(cur_v, 0);
+                    ggml_prec_set_acc(cur_v, GGML_PREC_F32);
+                    kvex_pin_attn_backend(sched, cur_v, q);
+                    kvex_pin_attn_backend(sched, l_v, q);
+                    ggml_build_forward_expand(gf, cur_v);
+
+                    // ---- CPU branch: FA over the arena view [0, n_ram) ----
+                    ggml_backend_t cpu_be = kvex_sched_cpu_backend(sched);
+                    GGML_ASSERT(cpu_be && "kvex gather-FA: the CPU backend is missing from the scheduler");
+                    kvex_pin_node_backend(sched, k_arena, cpu_be);
+                    kvex_pin_node_backend(sched, v_arena, cpu_be);
+
+                    // q is a permuted view: materialize it (the cont is pinned to
+                    // the GPU so the view never crosses as a split input; the plain
+                    // result crosses D2H into the CPU FA - the query, not KV)
+                    ggml_tensor * q_cpu = ggml_cont(ctx0, q);
+                    kvex_pin_attn_backend(sched, q_cpu, q);
+
+                    const size_t arena_stream_off = (size_t) s0 * (size_t) k_arena->nb[3];
+                    ggml_tensor * k_r = ggml_view_4d(ctx0, k_arena, k_arena->ne[0], n_ram, k_arena->ne[1], n_stream,
+                                                      k_arena->nb[2], k_arena->nb[1], k_arena->nb[3], arena_stream_off);
+                    ggml_tensor * v_r = ggml_view_4d(ctx0, v_arena, v_arena->ne[0], n_ram, v_arena->ne[1], n_stream,
+                                                      v_arena->nb[2], v_arena->nb[1], v_arena->nb[3], arena_stream_off);
+
+                    // the mask slice [n_vram, n_kv): non-contiguous for n_q > 1
+                    // (nb[1] still spans the full n_kv) and the FA asserts
+                    // contiguity -> materialize it on the CPU
+                    ggml_tensor * mask_r = ggml_view_4d(ctx0, kq_mask, n_ram, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                                                         kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3],
+                                                         (size_t) n_vram * (size_t) kq_mask->nb[0]);
+                    ggml_tensor * mask_r_c = ggml_cont(ctx0, mask_r);
+                    kvex_pin_node_backend(sched, mask_r_c, cpu_be);
+
+                    ggml_tensor * l_r = ggml_new_tensor(ctx0, GGML_TYPE_F32, 4, ne_lse);
+                    kvex_pin_node_backend(sched, l_r, cpu_be);
+
+                    ggml_tensor * cur_r = ggml_flash_attn_ext(ctx0, q_cpu, k_r, v_r, mask_r_c, kq_scale, 0.0f, 0.0f);
+                    ggml_flash_attn_ext_add_lse(cur_r, l_r);
+                    ggml_flash_attn_ext_set_n_kv_max(cur_r, 0);
+                    ggml_prec_set_acc(cur_r, GGML_PREC_F32);
+                    kvex_pin_node_backend(sched, cur_r, cpu_be);
+                    ggml_build_forward_expand(gf, cur_r);
+
+                    // ---- D2b merge (GPU, existing ops only) ----
+                    // out = (exp(l_v - m)*o_v + exp(l_r - m)*o_r) / (exp(l_v - m) + exp(l_r - m))
+                    // with m = max(l_v, l_r) = l_v + relu(l_r - l_v). the LSE aligns
+                    // to the FA output layout [head_dim, H, n_q, S] with
+                    // permute(1, 2, 3, 0) of the [H, n_q, S, 1] flat buffer.
+                    // the GPU LSE stays a view (the merge reads it in place); the
+                    // CPU LSE is materialized on the CPU (a plain tensor crosses
+                    // H2D safely into the merge)
+                    //
+                    // m is referenced to l_v, not l_r: a query below the pool
+                    // boundary has no arena keys (all mask rows -inf), the CPU FA
+                    // writes l_r = -inf for it, and l_r + relu(l_v - l_r) would
+                    // give -inf + inf = NaN. l_v + relu(l_r - l_v) is the same
+                    // max for finite LSE and yields m = l_v, w_r = 0, out = o_v
+                    // for l_r = -inf (l_v is always finite: the causal diagonal
+                    // guarantees at least one pool key per query)
+                    ggml_tensor * l_v_al = ggml_permute(ctx0, l_v, 1, 2, 3, 0);
+                    ggml_tensor * l_r_al = ggml_cont(ctx0, ggml_permute(ctx0, l_r, 1, 2, 3, 0));
+                    kvex_pin_node_backend(sched, l_r_al, cpu_be);
+
+                    ggml_tensor * d     = ggml_sub(ctx0, l_r_al, l_v_al);
+                    ggml_tensor * relu_d = ggml_relu(ctx0, d);
+                    ggml_tensor * m     = ggml_add(ctx0, l_v_al, relu_d);
+                    ggml_tensor * dv    = ggml_sub(ctx0, l_v_al, m);
+                    ggml_tensor * w_v   = ggml_exp(ctx0, dv);
+                    ggml_tensor * dr    = ggml_sub(ctx0, l_r_al, m);
+                    ggml_tensor * w_r   = ggml_exp(ctx0, dr);
+                    ggml_tensor * den   = ggml_add(ctx0, w_v, w_r);
+                    // the weight broadcasts over the FA output: the repeated
+                    // operand must be src[1] (ggml_mul checks a->ne % b->ne)
+                    ggml_tensor * nv    = ggml_mul(ctx0, cur_v, w_v);
+                    ggml_tensor * nr    = ggml_mul(ctx0, cur_r, w_r);
+                    ggml_tensor * num   = ggml_add(ctx0, nv, nr);
+                    ggml_tensor * out   = ggml_div(ctx0, num, den);
+                    for (ggml_tensor * t : { d, relu_d, m, dv, w_v, dr, w_r, den, nv, nr, num, out }) {
+                        kvex_pin_attn_backend(sched, t, q);
+                    }
+
+                    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, out, il});
+
+                    kvex_attn_dump_mha(sched, ctx0, gf, out, il, n_kv_dump);
+
+                    cur = ggml_reshape_2d(ctx0, out, out->ne[0]*out->ne[1], out->ne[2]*out->ne[3]);
+                    ggml_build_forward_expand(gf, cur);
+                    return cur;
+                }
+
+                // single-branch (no spill, or the reserve build): clamp to the
+                // pool capacity. ggml bounds-checks views, and the reserve build
+                // pairs the worst-case full-context mask with the smaller,
+                // non-growing pool. safe: the reserve view is never computed and
+                // the FA output is sized by q; the real build keeps n_kv <=
+                // capacity via the grow (or spills to the arena above)
+                const int64_t n_kv_view = std::min(n_kv, std::min(k_g->ne[2], v_g->ne[2]));
+                ggml_tensor * k_fa = ggml_view_4d(ctx0, k_g, k_g->ne[0], n_kv_view, k_g->ne[1], n_stream,
                                                    k_g->nb[2], k_g->nb[1], k_g->nb[3], stream_off);
-                ggml_tensor * v_fa = ggml_view_4d(ctx0, v_g, v_g->ne[0], n_kv, v_g->ne[1], n_stream,
+                ggml_tensor * v_fa = ggml_view_4d(ctx0, v_g, v_g->ne[0], n_kv_view, v_g->ne[1], n_stream,
                                                    v_g->nb[2], v_g->nb[1], v_g->nb[3], stream_off);
 
                 cur = ggml_flash_attn_ext(ctx0, q, k_fa, v_fa, kq_mask, kq_scale, 0.0f, 0.0f);
@@ -3214,6 +3551,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 ggml_flash_attn_ext_set_n_kv_max(cur, 0);
                 ggml_prec_set_acc(cur, GGML_PREC_F32);
                 kvex_pin_attn_backend(sched, cur, q);
+                // the reserve build pairs the worst-case mask with the clamped
+                // view and is never computed: never dump it
+                if (!reserve) {
+                    kvex_attn_dump_mha(sched, ctx0, gf, cur, il, n_kv_dump);
+                }
                 cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
                 ggml_build_forward_expand(gf, cur);
                 return cur;

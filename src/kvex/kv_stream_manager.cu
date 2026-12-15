@@ -187,6 +187,80 @@ uint64_t kv_stream_manager::ram_slab_end(const ram_pool & p, uint64_t off) {
     return s.off0 + s.size;
 }
 
+// dense tier-1 arena: pinned host memory with the dense pool layout (per-stream
+// slices, token-major). the arena holds the tokens at or above the pool capacity,
+// contiguous from bound: token t of stream s at (s*ram_ctx + t - bound)*bpt.
+// grows by doubling (floor: one chunk), capped at the context size
+bool kv_stream_manager::arena_ensure(layer_entry & l, const cache_entry & c, bool is_k, uint32_t bound, uint32_t n_tok) {
+    const uint32_t need = n_tok - bound;   // tokens per stream the arena must hold
+    if (need == 0) {
+        return true;
+    }
+    const size_t bpt  = is_k ? c.bpt_k : c.bpt_v;
+    const uint32_t floor_ = is_k ? (uint32_t) c.cblk_k : (uint32_t) c.cblk_v;
+    void ** base = is_k ? &l.ram_k_base : &l.ram_v_base;
+    uint32_t * ctx = is_k ? &l.ram_ctx_k : &l.ram_ctx_v;
+
+    // called on every append: keep the arena when the capacity already covers
+    // the range (otherwise it would realloc + move on every token)
+    if (*ctx >= need) {
+        return true;
+    }
+
+    if (c.ctx_size <= bound || need > c.ctx_size - bound) {
+        fprintf(stderr, "[KVEX] RAM arena: %u tokens past the pool capacity exceed the context (%u)\n",
+                need, c.ctx_size);
+        return false;
+    }
+    uint32_t new_ctx = std::max(std::max(2u * *ctx, need), floor_);
+    new_ctx = std::min(new_ctx, c.ctx_size - bound);
+
+    const size_t nb = (size_t) c.n_stream * new_ctx * bpt;
+    void * nb_base = nullptr;
+    if (cudaHostAlloc(&nb_base, nb, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        fprintf(stderr, "[KVEX] RAM arena alloc failed (%zu bytes)\n", nb);
+        return false;
+    }
+    // the per-stream slice stride changes with the capacity: remap the tokens
+    // already in the arena (they stay contiguous from the same bound)
+    if (*base && *ctx > 0) {
+        for (uint32_t s = 0; s < (uint32_t) c.n_stream; ++s) {
+            memcpy((char *) nb_base + (size_t) s * new_ctx * bpt,
+                   (const char *) *base + (size_t) s * *ctx * bpt,
+                   (size_t) *ctx * bpt);
+        }
+        kvex::track_alloc(AllocTier::RAM, -(int64_t) ((size_t) c.n_stream * *ctx * bpt));
+        cudaFreeHost(*base);
+    }
+    kvex::track_alloc(AllocTier::RAM, (int64_t) nb);
+    *base = nb_base;
+    *ctx  = new_ctx;
+    return true;
+}
+
+// free the arenas of the layer (shutdown): untrack the byte usage with the
+// cache entry (bpt, n_stream)
+void kv_stream_manager::arena_free(layer_entry & l) {
+    if ((size_t) l.cache_id >= caches.size()) {
+        return;
+    }
+    const cache_entry & c = caches[l.cache_id];
+    for (int i = 0; i < 2; ++i) {
+        void ** base = i == 0 ? &l.ram_k_base : &l.ram_v_base;
+        uint32_t * ctx = i == 0 ? &l.ram_ctx_k : &l.ram_ctx_v;
+        if (!*base || *ctx == 0) {
+            continue;
+        }
+        const size_t bpt = i == 0 ? c.bpt_k : c.bpt_v;
+        const size_t nb  = (size_t) c.n_stream * *ctx * bpt;
+        kvex::track_alloc(AllocTier::RAM, -(int64_t) nb);
+        cudaFreeHost(*base);
+        *base = nullptr;
+        *ctx  = 0;
+    }
+}
+
 bool kv_stream_manager::gpu_comp_enabled(int dev) const {
     auto it = gpu_comp_ok.find(dev);
     return it == gpu_comp_ok.end() || it->second;
@@ -315,6 +389,11 @@ void kv_stream_manager::shutdown() {
         cudaEventDestroy((cudaEvent_t) e.second);
     }
     anchor_events.clear();
+    // the dense tier-1 arenas are pinned host memory: free them (untracking the
+    // byte usage needs the cache entry, still alive here)
+    for (auto & l : layers) {
+        arena_free(l);
+    }
     caches.clear();
     layers.clear();
     initialized = false;
@@ -555,6 +634,7 @@ void kv_stream_manager::reset(int32_t cache_id) {
             cs.n_compressed = 0;
             cs.n_seen = -1;
             cs.mat_dirty = true;
+            cs.arena_upto = 0;   // the dense arenas stay allocated, reused from the bound
         }
     }
     // the RAM slabs stay allocated, reused from offset 0
@@ -569,10 +649,13 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_ab
     auto dc_it = c.comp_dev.find(dev);
     // dense pool (gather-FA): the chunks are at their fixed offsets in the
     // pool, no per-chunk free
-    const bool dense_k = lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
-        (size_t) c.layer_handles[lidx] < layers.size() && layers[c.layer_handles[lidx]].k_gather_base;
-    const bool dense_v = lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
-        (size_t) c.layer_handles[lidx] < layers.size() && layers[c.layer_handles[lidx]].v_gather_base;
+    const layer_entry * le = nullptr;
+    if (lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
+        (size_t) c.layer_handles[lidx] < layers.size()) {
+        le = &layers[c.layer_handles[lidx]];
+    }
+    const bool dense_k = le && le->k_gather_base;
+    const bool dense_v = le && le->v_gather_base;
     for (int i = 0; i < 2; ++i) {
         comp_stream & cs = i == 0 ? c.cs_k[idx] : c.cs_v[idx];
         const int cblk = i == 0 ? c.cblk_k : c.cblk_v;
@@ -599,18 +682,25 @@ void kv_stream_manager::comp_rewind(cache_entry & c, int dev, int lidx, int s_ab
             cs.n_comp.resize(n_keep_ch);
             cs.tier.resize(n_keep_ch);
         }
-        // the RAM chunks are appended in order, so the last kept one holds the
-        // write position of the next; the dropped tail space is reused. the VRAM
-        // usage is the running sum in the entry tracker (already updated by the
-        // frees above)
-        uint64_t used_r = 0;
-        for (size_t j = 0; j < n_keep_ch; ++j) {
-            if (cs.tier[j] == 1) {
-                used_r = cs.off[j] + cs.n_comp[j];
+        // dense tier 1: the arena tokens past the truncation are dropped
+        // logically (the pinned memory stays, reused from the bound). the comp
+        // path recomputes the slab usage instead: its RAM chunks are appended
+        // in order, so the last kept one holds the write position of the next
+        // (dense chunks hold pool/arena pointers, not slab offsets)
+        if (i == 0 ? dense_k : dense_v) {
+            const uint32_t bound = i == 0 ? le->pool_ctx_k : le->pool_ctx_v;
+            const uint32_t keep  = n_kv_new > (int) bound ? (uint32_t) (n_kv_new - bound) : 0u;
+            cs.arena_upto = std::min(cs.arena_upto, keep);
+        } else {
+            uint64_t used_r = 0;
+            for (size_t j = 0; j < n_keep_ch; ++j) {
+                if (cs.tier[j] == 1) {
+                    used_r = cs.off[j] + cs.n_comp[j];
+                }
             }
-        }
-        if (idx < (int) c.ram_k.size()) {
-            (i == 0 ? c.ram_k[idx] : c.ram_v[idx]).used = used_r;
+            if (idx < (int) c.ram_k.size()) {
+                (i == 0 ? c.ram_k[idx] : c.ram_v[idx]).used = used_r;
+            }
         }
         cs.n_compressed = n_keep;
         cs.n_seen = n_kv_new;
@@ -776,6 +866,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
                                              int cblk, size_t bpt, size_t chunk_raw, size_t chunk_bound,
                                              entry_vram & ev, ram_pool & pool_ram,
                                              const char * dense_base, uint32_t pool_ctx, int s_abs,
+                                             const char * arena_base, uint32_t arena_ctx,
                                              int n_kv_new, void * stream) {
     const int n_full = n_kv_new > cs.n_compressed ? (n_kv_new - cs.n_compressed) / cblk : 0;
     if (n_full <= 0) {
@@ -794,15 +885,15 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
     const bool   is_ring = c.ring_size > 0;
     const int    ring_sz = c.ring_size;
     const int    n_comp0 = cs.n_compressed;
-    auto ring_copy = [&](const char * ring, void * dst, int p0, int n_tok, cudaMemcpyKind kind) -> bool {
+    auto ring_copy = [&](const char * ring, void * dst, int p0, int n_tok, cudaMemcpyKind kind, TransferClass cls) -> bool {
         const int phys0 = p0 % ring_sz;
         const int first = std::min(n_tok, ring_sz - phys0);
-        if (!kvex_counted_copy(TransferClass::KV_POOL, dst, ring + (size_t) phys0 * bpt, (size_t) first * bpt, kind, s)) {
+        if (!kvex_counted_copy(cls, dst, ring + (size_t) phys0 * bpt, (size_t) first * bpt, kind, s)) {
             return false;
         }
         if (first < n_tok) {
             const int second = n_tok - first;
-            if (!kvex_counted_copy(TransferClass::KV_POOL, (char *) dst + (size_t) first * bpt, ring, (size_t) second * bpt, kind, s)) {
+            if (!kvex_counted_copy(cls, (char *) dst + (size_t) first * bpt, ring, (size_t) second * bpt, kind, s)) {
                 return false;
             }
         }
@@ -810,17 +901,38 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
     };
 
     // dense pool (gather-FA): the chunks land at their fixed offsets in the
-    // pool (token t of stream s at (s*pool_ctx + t)*bpt), no staging, no
-    // tiering: the pool holds the full ctx
+    // pool (token t of stream s at (s*pool_ctx + t)*bpt); the chunks at or
+    // above the pool capacity go to the RAM arena instead (token t at
+    // (s*arena_ctx + t - pool_ctx)*bpt), a one-shot D2H append per chunk
     if (dense_base) {
         const int c0 = n_comp0 / cblk;
         for (int j = 0; j < n_full; ++j) {
-            const char * dst = dense_base + (size_t) ((size_t) s_abs * (size_t) pool_ctx + (size_t) (c0 + j) * (size_t) cblk) * bpt;
+            const int tok0 = (c0 + j) * cblk;
+            if (tok0 < (int) pool_ctx && tok0 + cblk > (int) pool_ctx) {
+                // unreachable while the capacity is chunk-aligned: fail loud
+                fprintf(stderr, "[KVEX] dense chunk %d straddles the pool capacity %u\n", c0 + j, pool_ctx);
+                return false;
+            }
+            const char * dst;
+            uint8_t tier;
+            if (arena_base && tok0 >= (int) pool_ctx) {
+                dst  = arena_base + ((size_t) s_abs * arena_ctx + (size_t) (tok0 - pool_ctx)) * bpt;
+                tier = 1;
+            } else {
+                dst  = dense_base + ((size_t) s_abs * (size_t) pool_ctx + (size_t) tok0) * bpt;
+                tier = 0;
+            }
             bool ok;
             if (is_ring) {
-                ok = ring_copy(h_base, (void *) dst, (c0 + j) * cblk, cblk, cudaMemcpyDeviceToDevice);
-            } else {
+                ok = ring_copy(h_base, (void *) dst, tok0, cblk,
+                               tier == 0 ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost,
+                               tier == 0 ? TransferClass::KV_POOL : TransferClass::KV_APPEND);
+            } else if (tier == 0) {
                 ok = kvex_counted_copy(TransferClass::KV_POOL, (void *) dst, src + (size_t) j * chunk_raw, chunk_raw, cudaMemcpyHostToDevice, s);
+            } else {
+                // host store (pinned): the arena append is host-to-host, no PCIe
+                memcpy((void *) dst, src + (size_t) j * chunk_raw, chunk_raw);
+                ok = true;
             }
             if (!ok) {
                 fprintf(stderr, "[KVEX] dense pool write failed (chunk %d)\n", c0 + j);
@@ -828,7 +940,10 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             }
             cs.off.push_back((uint64_t) (uintptr_t) dst);
             cs.n_comp.push_back((uint32_t) chunk_raw);
-            cs.tier.push_back(0);
+            cs.tier.push_back(tier);
+            if (tier == 1) {
+                cs.arena_upto = std::max(cs.arena_upto, (uint32_t) (tok0 + cblk - (int) pool_ctx));
+            }
         }
         cs.n_compressed += n_full * cblk;
         cs.mat_dirty = true;
@@ -874,7 +989,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
             // the ring is circular: copy each chunk, handling the wrap
             for (int j = 0; j < m; ++j) {
                 const int p0 = n_comp0 + (base + j) * cblk;
-                if (!ring_copy(h_base, (char *) dc.d_comp_in + (size_t) j * chunk_raw, p0, cblk, cudaMemcpyDeviceToDevice)) {
+                if (!ring_copy(h_base, (char *) dc.d_comp_in + (size_t) j * chunk_raw, p0, cblk, cudaMemcpyDeviceToDevice, TransferClass::KV_POOL)) {
                     fprintf(stderr, "[KVEX] D2D of the ring chunk failed (chunk %d)\n", base + j);
                     return false;
                 }
@@ -981,7 +1096,7 @@ bool kv_stream_manager::comp_stream_compress(cache_entry & c, device_comp & dc, 
         const char * lsrc = src + (size_t) i * chunk_raw;
         if (is_ring) {
             const int p0 = n_comp0 + i * cblk;
-            if (!ring_copy(h_base, c.h_raw, p0, cblk, cudaMemcpyDeviceToHost)) {
+            if (!ring_copy(h_base, c.h_raw, p0, cblk, cudaMemcpyDeviceToHost, TransferClass::KV_POOL)) {
                 fprintf(stderr, "[KVEX] D2H of the ring chunk failed (chunk %d)\n", i);
                 return false;
             }
@@ -1033,23 +1148,39 @@ bool kv_stream_manager::comp_compress_new(cache_entry & c, int dev, const char *
     c.cs_v[idx].n_seen = n_kv_new;
 
     // dense pool (gather-FA): the chunks of this layer land at their fixed
-    // offsets in the pool (null when the pool is not allocated)
+    // offsets in the pool (null when the pool is not allocated); the tokens at
+    // or above the pool capacity go to the RAM arena, which is made sure to
+    // hold the whole new range before the chunk write
     const char * dk = nullptr;
     const char * dv = nullptr;
     uint32_t pc_k = 0, pc_v = 0;
+    const char * ak = nullptr;
+    const char * av = nullptr;
+    uint32_t ac_k = 0, ac_v = 0;
     if (lidx < (int) c.layer_handles.size() && c.layer_handles[lidx] >= 0 &&
         (size_t) c.layer_handles[lidx] < layers.size()) {
-        const layer_entry & le = layers[c.layer_handles[lidx]];
+        layer_entry & le = layers[c.layer_handles[lidx]];
         dk   = (const char *) le.k_gather_base;
         dv   = (const char *) le.v_gather_base;
         pc_k = le.pool_ctx_k;
         pc_v = le.pool_ctx_v;
+        if (dk && n_kv_new > (int) pc_k && !arena_ensure(le, c, true, pc_k, (uint32_t) n_kv_new)) {
+            return false;
+        }
+        if (dv && n_kv_new > (int) pc_v && !arena_ensure(le, c, false, pc_v, (uint32_t) n_kv_new)) {
+            return false;
+        }
+        ak   = (const char *) le.ram_k_base;
+        av   = (const char *) le.ram_v_base;
+        ac_k = le.ram_ctx_k;
+        ac_v = le.ram_ctx_v;
     }
 
     if (!comp_stream_compress(c, dc, dev, k_s, c.cs_k[idx], c.cblk_k, c.bpt_k,
                               c.chunk_raw_k, c.chunk_bound_k,
                               dc.vram_k[idx], c.ram_k[idx],
                               dk, pc_k, s_abs,
+                              ak, ac_k,
                               n_kv_new, stream)) {
         return false;
     }
@@ -1057,6 +1188,7 @@ bool kv_stream_manager::comp_compress_new(cache_entry & c, int dev, const char *
                                 c.chunk_raw_v, c.chunk_bound_v,
                                 dc.vram_v[idx], c.ram_v[idx],
                                 dv, pc_v, s_abs,
+                                av, ac_v,
                                 n_kv_new, stream);
 }
 
@@ -1333,7 +1465,8 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
                                         comp_stream & cs, ram_pool & pool_ram,
                                         int cblk, size_t bpt, size_t chunk_raw,
                                         int n_kv, const char * store, void * stream,
-                                        bool dense) {
+                                        bool dense, int s_abs,
+                                        const char * arena_base, uint32_t arena_ctx, uint32_t bound) {
     cudaStream_t s = (cudaStream_t) stream;
     const bool   is_ring = c.ring_size > 0;
     const int    ring_sz = c.ring_size;
@@ -1469,8 +1602,11 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
         cs.mat_dirty = false;
     }
 
-    // the partial tail: the most recent tokens, raw from the store
-    const int n_tail = n_kv - n_full;
+    // the partial tail: the most recent tokens, raw from the store. dense +
+    // spill: the tokens below the pool capacity go to the pool, the tokens at
+    // or above it go to the RAM arena (next block), incrementally
+    const int n_pool_end = (dense && bound > 0) ? std::min(n_kv, (int) bound) : n_kv;
+    const int n_tail = n_pool_end - n_full;
     if (n_tail > 0) {
         if (is_ring) {
             // the tail is the most recent tokens, held in the device ring
@@ -1490,6 +1626,43 @@ bool kv_stream_manager::mat_fill_tensor(cache_entry & c, device_comp & dc, char 
                 fprintf(stderr, "[KVEX] H2D of the KV tail failed\n");
                 return false;
             }
+        }
+    }
+
+    // dense + spill: append the tail tokens at or above the pool capacity to
+    // the RAM arena. incremental: only the tokens past the arena write pointer
+    // (each token crosses PCIe once, at its append time)
+    if (dense && arena_base && bound > 0 && n_kv > (int) bound) {
+        const int a0 = (int) bound + (int) cs.arena_upto;   // next token to append
+        if (n_kv > a0) {
+            // the source tokens must still be in the ring window (defensive:
+            // the normal flow appends every ubatch and the ring has headroom)
+            if (is_ring && a0 < n_kv - ring_sz) {
+                fprintf(stderr, "[KVEX] arena append: tokens [%d, %d) already evicted from the ring\n",
+                        a0, n_kv - ring_sz);
+                return false;
+            }
+            char * dst = (char *) arena_base + ((size_t) s_abs * arena_ctx + (size_t) (a0 - bound)) * bpt;
+            bool ok;
+            if (is_ring) {
+                const int n_a   = n_kv - a0;
+                const int phys0 = a0 % ring_sz;
+                const int first = std::min(n_a, ring_sz - phys0);
+                ok = kvex_counted_copy(TransferClass::KV_APPEND, dst, store + (size_t) phys0 * bpt,
+                                       (size_t) first * bpt, cudaMemcpyDeviceToHost, s) &&
+                     (first >= n_a ||
+                      kvex_counted_copy(TransferClass::KV_APPEND, dst + (size_t) first * bpt, store,
+                                        (size_t) (n_a - first) * bpt, cudaMemcpyDeviceToHost, s));
+            } else {
+                // host store (pinned): the append is host-to-host, no PCIe
+                memcpy(dst, store + (size_t) a0 * bpt, (size_t) (n_kv - a0) * bpt);
+                ok = true;
+            }
+            if (!ok) {
+                fprintf(stderr, "[KVEX] D2H of the arena tail append failed\n");
+                return false;
+            }
+            cs.arena_upto = (uint32_t) (n_kv - bound);
         }
     }
     return true;
@@ -1528,14 +1701,20 @@ bool kv_stream_manager::fill_core(cache_entry & c, device_comp & dc, int32_t han
         // pool is indexed by the absolute stream
         const size_t off_k = dense ? (size_t) s_abs * stride_k : (size_t) st * stride_k;
         const size_t off_v = dense ? (size_t) s_abs * stride_v : (size_t) st * stride_v;
+        // dense + spill: the tail tokens at or above the pool capacity go to
+        // the RAM arena (comp_compress_new made sure it is allocated)
+        const char * ak = dense ? (const char *) l.ram_k_base : nullptr;
+        const char * av = dense ? (const char *) l.ram_v_base : nullptr;
         if (!mat_fill_tensor(c, dc, (char *) k_out + off_k,
                              c.cs_k[idx], c.ram_k[idx], c.cblk_k, c.bpt_k, c.chunk_raw_k,
-                             n_kv_s, k_s, stream, dense)) {
+                             n_kv_s, k_s, stream, dense, s_abs,
+                             ak, l.ram_ctx_k, dense ? l.pool_ctx_k : 0u)) {
             return false;
         }
         if (!mat_fill_tensor(c, dc, (char *) v_out + off_v,
                              c.cs_v[idx], c.ram_v[idx], c.cblk_v, c.bpt_v, c.chunk_raw_v,
-                             n_kv_s, v_s, stream, dense)) {
+                             n_kv_s, v_s, stream, dense, s_abs,
+                             av, l.ram_ctx_v, dense ? l.pool_ctx_v : 0u)) {
             return false;
         }
     }
@@ -1766,6 +1945,69 @@ void kv_stream_manager::set_gather_pool(int32_t handle, const void * k_tensor, c
         return;
     }
     layer_entry & l = layers[handle];
+
+    // grow over the RAM arena: the arena tokens below the new capacity move
+    // back into the (larger) pool, the rest of the arena shifts to the new
+    // bound. structurally this does not happen (the pool grows to the cap
+    // while the arena is empty: the spill starts at the cap), but keep the
+    // invariant "arena = [bound, n_kv)" unconditional so the tier query stays
+    // simple. counted as MIGRATION, synchronous like gather_migrate
+    if (l.cache_id >= 0 && (size_t) l.cache_id < caches.size()) {
+        cache_entry & c = caches[l.cache_id];
+        auto migrate = [&](bool is_k) {
+            const uint32_t old_b = is_k ? l.pool_ctx_k : l.pool_ctx_v;
+            const uint32_t new_b = is_k ? pool_ctx_k : pool_ctx_v;
+            if (new_b <= old_b) {
+                return;
+            }
+            void ** base = is_k ? &l.ram_k_base : &l.ram_v_base;
+            uint32_t * ctx = is_k ? &l.ram_ctx_k : &l.ram_ctx_v;
+            const char * new_pool = is_k ? (const char *) k_base : (const char *) v_base;
+            const size_t bpt = is_k ? c.bpt_k : c.bpt_v;
+            if (!*base || *ctx == 0 || !new_pool) {
+                return;
+            }
+            // phase 1: H2D the arena tokens below the new bound into the pool
+            // (token t of stream s: pool (s*new_b + t)*bpt, arena (s*ctx + t - old_b)*bpt)
+            for (uint32_t s = 0; s < (uint32_t) c.n_stream; ++s) {
+                const int n_kv_s = c.n_kv[s];
+                const int n_move = n_kv_s > (int) old_b ? std::min<int>((int) (new_b - old_b), n_kv_s - (int) old_b) : 0;
+                if (n_move <= 0) {
+                    continue;
+                }
+                if (!kvex_counted_copy(TransferClass::MIGRATION,
+                                       (void *) (new_pool + ((size_t) s * new_b + old_b) * bpt),
+                                       (const char *) *base + (size_t) s * *ctx * bpt,
+                                       (size_t) n_move * bpt, cudaMemcpyHostToDevice, (cudaStream_t) 0)) {
+                    fprintf(stderr, "[KVEX] arena grow migration failed (H2D)\n");
+                    return;
+                }
+            }
+            if (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) {
+                fprintf(stderr, "[KVEX] arena grow migration: stream sync failed\n");
+                return;
+            }
+            // phase 2: shift the remaining arena tokens to the new bound and
+            // update the arena write pointers
+            for (uint32_t s = 0; s < (uint32_t) c.n_stream; ++s) {
+                const int n_kv_s = c.n_kv[s];
+                if (n_kv_s > (int) new_b) {
+                    const size_t shift = (size_t) (new_b - old_b) * bpt;
+                    const size_t nb    = (size_t) (n_kv_s - (int) new_b) * bpt;
+                    char * slice = (char *) *base + (size_t) s * *ctx * bpt;
+                    memmove(slice, slice + shift, nb);
+                }
+                const int cs_idx = l.lidx * c.n_stream + s;
+                if (cs_idx < (int) (is_k ? c.cs_k.size() : c.cs_v.size())) {
+                    comp_stream & cs = is_k ? c.cs_k[cs_idx] : c.cs_v[cs_idx];
+                    cs.arena_upto = n_kv_s > (int) new_b ? (uint32_t) (n_kv_s - (int) new_b) : 0u;
+                }
+            }
+        };
+        migrate(true);
+        migrate(false);
+    }
+
     l.k_gather      = k_tensor;
     l.v_gather      = v_tensor;
     l.k_gather_base = k_base;
@@ -1802,6 +2044,109 @@ bool kv_stream_manager::get_gather_pool(int32_t handle, const void ** k_tensor, 
     if (pool_ctx_v) {
         *pool_ctx_v = l.pool_ctx_v;
     }
+    return true;
+}
+
+bool kv_stream_manager::get_gather_tiers(int32_t handle,
+                                         uint32_t * n_vram_k, uint32_t * n_vram_v,
+                                         const void ** ram_k_base, const void ** ram_v_base,
+                                         uint32_t * ram_ctx_k, uint32_t * ram_ctx_v) const {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    const layer_entry & l = layers[handle];
+    if (!l.k_gather_base || !l.v_gather_base) {
+        return false;
+    }
+    // the boundary is the pool capacity: the tokens [0, n_vram) are VRAM
+    // resident, the caller clamps per stream with the stream n_kv
+    if (n_vram_k) {
+        *n_vram_k = l.pool_ctx_k;
+    }
+    if (n_vram_v) {
+        *n_vram_v = l.pool_ctx_v;
+    }
+    if (ram_k_base) {
+        *ram_k_base = l.ram_k_base;
+    }
+    if (ram_v_base) {
+        *ram_v_base = l.ram_v_base;
+    }
+    if (ram_ctx_k) {
+        *ram_ctx_k = l.ram_ctx_k;
+    }
+    if (ram_ctx_v) {
+        *ram_ctx_v = l.ram_ctx_v;
+    }
+    return true;
+}
+
+bool kv_stream_manager::arena_reserve(int32_t handle, uint32_t n_tok) {
+    if (!initialized || handle < 0 || (size_t) handle >= layers.size()) {
+        return false;
+    }
+    layer_entry & l = layers[handle];
+    if (!l.k_gather_base || !l.v_gather_base) {
+        return false;
+    }
+    if ((size_t) l.cache_id >= caches.size()) {
+        return false;
+    }
+    cache_entry & c = caches[l.cache_id];
+    // only the tensors whose pool capacity is below n_tok spill: ensure their
+    // arena holds the tokens [bound, n_tok) (arena_ensure underflows below)
+    if (n_tok > l.pool_ctx_k && !arena_ensure(l, c, true,  l.pool_ctx_k, n_tok)) {
+        return false;
+    }
+    if (n_tok > l.pool_ctx_v && !arena_ensure(l, c, false, l.pool_ctx_v, n_tok)) {
+        return false;
+    }
+    return true;
+}
+
+// D2D migrate a gather pool to a new (larger) buffer for grow. the caller has
+// already synchronized the scheduler, so no compute reads the old pool anymore.
+// per stream s, copy old_pool_ctx tokens from old_base + s*old_ctx*bpt to
+// new_base + s*new_ctx*bpt (the unused tail holds garbage, FA never reads it).
+// counted as MIGRATION / D2D (same-device, not PCIe). synchronous on return.
+bool kv_stream_manager::gather_migrate(const void * old_k, const void * old_v,
+                                       uint32_t old_pool_ctx_k, uint32_t old_pool_ctx_v,
+                                       const void * new_k, const void * new_v,
+                                       uint32_t new_pool_ctx_k, uint32_t new_pool_ctx_v,
+                                       uint32_t n_stream, size_t bpt_k, size_t bpt_v) {
+    if (!old_k || !old_v || !new_k || !new_v || n_stream == 0) {
+        return false;
+    }
+    // the device that owns the old pool: derive it from the pointer (the caller
+    // runs during graph build, where the current device is not the pool device)
+    cudaPointerAttributes attr;
+    KVEX_CUDA_CHECK(cudaPointerGetAttributes(&attr, old_k), false);
+    KVEX_CUDA_CHECK(cudaSetDevice(attr.device), false);
+
+    const char * ok = (const char *) old_k;
+    const char * ov = (const char *) old_v;
+    char * nk = (char *) new_k;
+    char * nv = (char *) new_v;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const char * src_k = ok + (size_t) s * old_pool_ctx_k * bpt_k;
+        char * dst_k = nk + (size_t) s * new_pool_ctx_k * bpt_k;
+        if (!kvex_counted_copy(TransferClass::MIGRATION, dst_k, src_k,
+                               (size_t) old_pool_ctx_k * bpt_k, cudaMemcpyDeviceToDevice, (cudaStream_t) 0)) {
+            fprintf(stderr, "[KVEX] gather pool migrate failed (K stream %u)\n", s);
+            return false;
+        }
+        const char * src_v = ov + (size_t) s * old_pool_ctx_v * bpt_v;
+        char * dst_v = nv + (size_t) s * new_pool_ctx_v * bpt_v;
+        if (!kvex_counted_copy(TransferClass::MIGRATION, dst_v, src_v,
+                               (size_t) old_pool_ctx_v * bpt_v, cudaMemcpyDeviceToDevice, (cudaStream_t) 0)) {
+            fprintf(stderr, "[KVEX] gather pool migrate failed (V stream %u)\n", s);
+            return false;
+        }
+    }
+    // the copies are async on the null stream: wait so the caller can free the
+    // old buffer as soon as this returns
+    KVEX_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t) 0), false);
     return true;
 }
 

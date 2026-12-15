@@ -27,6 +27,7 @@ typedef void (* fattn_kernel_t)(
         const int  * __restrict__ KV_max,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
+        float      * __restrict__ lse,
         const float scale,
         const float max_bias,
         const float m0,
@@ -779,6 +780,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse_ptr,
         const int ne01, const int ne02,
         const int ne12, const int nblocks_stream_k,
         const int gqa_ratio,
@@ -790,6 +792,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     ggml_cuda_pdl_lc();
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
+    float        * GGML_CUDA_RESTRICT lse       = lse_ptr;
 
     const int tile_idx = blockIdx.x; // One block per output tile.
     const int j        = blockIdx.y;
@@ -854,6 +857,10 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
 
     // Write back final result:
     *dst = dst_val / rowsum;
+
+    if (lse && tid == 0) {
+        lse[sequence*ne02*ne01 + (jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -863,6 +870,7 @@ __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_general(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float * lse_ptr,
         const int ne01, const int ne02,
         const int gqa_ratio,
         const int total_work,
@@ -872,6 +880,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
         const uint3 fd_iter_k) {
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
+    float        * GGML_CUDA_RESTRICT lse       = lse_ptr;
     constexpr int ncols = ncols1*ncols2;
 
     const int bidx0 = blockIdx.x;
@@ -965,6 +974,10 @@ static __global__ void flash_attn_stream_k_fixup_general(
 
     // Write back final result:
     *dst = dst_val / rowsum;
+
+    if (lse && tid == 0) {
+        lse[sequence*ne02*ne01 + (jt*ncols1 + j)*ne02 + zt_Q + c] = max_val + logf(rowsum);
+    }
 }
 
 template<int D> // D == head size
@@ -973,11 +986,13 @@ static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
         const float2 * VKQ_meta_ptr,
         float * dst_ptr,
+        float * lse_ptr,
         const int parallel_blocks) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
+    float        * GGML_CUDA_RESTRICT lse       = lse_ptr;
     // Dimension 0: threadIdx.x
     // Dimension 1: blockIdx.x
     // Dimension 2: blockIdx.y
@@ -1023,13 +1038,17 @@ static __global__ void flash_attn_combine_results(
     }
 
     dst[tid] = VKQ_numerator / VKQ_denominator;
+
+    if (lse && tid == 0) {
+        lse[j_dst_unrolled] = kqmax + logf(VKQ_denominator);
+    }
 }
 
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool support_lse_direct = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1041,6 +1060,7 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * lse   = dst->src[5];
 
     ggml_tensor * KQV = dst;
 
@@ -1052,6 +1072,8 @@ void launch_fattn(
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!lse || lse->type == GGML_TYPE_F32);
+    GGML_ASSERT(!lse || ggml_nelements(lse) >= Q->ne[1]*Q->ne[2]*Q->ne[3]);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1211,7 +1233,19 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+
+        // Kvex: the LSE merge needs the LSE output. Kernels without direct-write
+        // support (support_lse_direct == false) produce it only in the fixup
+        // kernels. The uniform fixup covers every tile only when each tile spans
+        // >= 2 blocks (blocks a multiple of ntiles_dst, > ntiles_dst): force
+        // stream-K with a uniform schedule when LSE is required. With a single
+        // KV tile there is nothing to split: leave the natural schedule and let
+        // the LSE support check below abort.
+        const bool lse_need_fixup = lse && !support_lse_direct;
+        if (lse_need_fixup && ntiles_KV > 1) {
+            use_stream_k = true;
+        }
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1226,9 +1260,19 @@ void launch_fattn(
             const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
                 ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
                 : 100;
-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
+            int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
                 ? nblocks_stream_k_rounded
                 : nblocks_stream_k_raw;
+
+            if (lse_need_fixup && ntiles_KV > 1) {
+                // uniform schedule with blocks_per_tile >= 2: every tile spans
+                // several blocks, so the uniform fixup writes dst and LSE for
+                // all of them. Cap at the total work: empty blocks would leave
+                // the fixup with garbage partial results.
+                int blocks_per_tile = std::max(2, max_blocks / ntiles_dst);
+                blocks_per_tile = std::min(blocks_per_tile, (int) ntiles_KV);
+                nblocks_stream_k = blocks_per_tile*ntiles_dst;
+            }
 
             blocks_num.x = nblocks_stream_k;
         }
@@ -1262,6 +1306,13 @@ void launch_fattn(
             }
         }
 
+        // Kvex: the LSE merge needs the LSE output. These kernel families have
+        // no direct-write support: the combine kernel writes the LSE on the
+        // split path only, force the split when needed
+        if (lse && !support_lse_direct && parallel_blocks <= 1 && ntiles_KV > 1) {
+            parallel_blocks = 2;
+        }
+
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
@@ -1270,6 +1321,16 @@ void launch_fattn(
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
+    }
+
+    // LSE output: the fixup/combine kernels write it on the split path. The direct-write path
+    // needs kernel support; abort instead of leaving lse uninitialized.
+    const bool lse_split_path = stream_k
+        ? ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst || ntiles_dst % blocks_num.x != 0)
+        : parallel_blocks > 1;
+
+    if (lse && !lse_split_path && !support_lse_direct) {
+        GGML_ABORT("flash_attn_ext: LSE output not supported for this kernel/config in the direct-write path");
     }
 
     float scale         = 1.0f;
@@ -1304,6 +1365,7 @@ void launch_fattn(
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        lse ? (float *) lse->data : nullptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1328,7 +1390,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                (float *) KQV->data, dst_tmp_meta.ptr, lse ? (float *) lse->data : nullptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
                  gqa_ratio, bpt, fd0, fd1, fd2);
         } else if (ntiles_dst % blocks_num.x != 0) {
@@ -1345,7 +1407,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                (float *) KQV->data, dst_tmp_meta.ptr, lse ? (float *) lse->data : nullptr,
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
@@ -1356,7 +1418,7 @@ void launch_fattn(
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, lse ? (float *) lse->data : nullptr, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

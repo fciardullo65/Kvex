@@ -15,6 +15,8 @@ export const ROUTES = {
 	MCP_SERVERS: '#/mcp-servers',
 	/** Models manager. */
 	MODELS: '#/models',
+	/** MoE monitor. */
+	MONITOR: '#/monitor',
 	/** Search — mobile-only full-page conversation search. */
 	SEARCH: '#/search',
 	/** Root — start of the app. */
@@ -23,3 +25,6 @@ export const ROUTES = {
 
 /** SvelteKit route id of the models manager, as `page.route.id` reports it. */
 export const MODELS_ROUTE_ID = '/models';
+
+/** SvelteKit route id of the monitor, as `page.route.id` reports it. */
+export const MONITOR_ROUTE_ID = '/monitor';

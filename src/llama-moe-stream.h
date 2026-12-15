@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -16,12 +17,14 @@
 struct llama_model;
 struct llama_cparams;
 struct ggml_context;
+struct llama_moe_stats;
 
 // llama_moe_ram / loader / tier, forward declared
 class llama_moe_ram;
 class llama_moe_loader;
 class llama_moe_tier;
 class llama_moe_expert_index;
+class llama_moe_predictor;
 
 // the score-driven tiered streaming MoE engine (the tiered design). Owns the
 // RAM pool, the SSD loader, the per-layer VRAM regions and the tier manager
@@ -58,9 +61,60 @@ public:
                    struct ggml_tensor * weights, struct ggml_tensor * cur,
                    int32_t il, void * comp_stream);
 
+    // leva D (the GPU dispatch): the one-shot setup behind the MOE_GPU_DISPATCH
+    // env gate (the per-device maps, the host shadow, the pinned miss list);
+    // any failure leaves gpu_dispatch false (the old path, logged)
+    void build_gpu_dispatch();
+    // leva D: drain the layer's delta queue and apply it to the shadow map.
+    // The GPU dispatch on: the deltas update the shadow and set the dirty flag
+    // (the H2D happens at the next leva D visit); the gate off: the deltas are
+    // discarded (the shadow is unused, the queue stays bounded)
+    void apply_deltas(int32_t il);
+    // the leva D decode layer: the GPU hit/miss decision (the dispatch kernel)
+    // + the event wait. True when the layer was handled; false when the setup
+    // failed and the caller falls back to the old path (the partial enqueue is
+    // inert, see the body)
+    bool run_layer_gpu_dispatch(struct ggml_tensor * moe_out, struct ggml_tensor * selected_experts,
+                                struct ggml_tensor * weights, struct ggml_tensor * cur,
+                                int32_t il, void * comp_stream);
+    // the decode tail of run_layer (the layer ns + the periodic dumps), shared
+    // by the old path and the leva D path
+    void dbg_layer_end(const std::chrono::steady_clock::time_point & t_start);
+
+    // head 184 predictive prefetch (step 2): the drafter loads when
+    // head184.gguf sits next to the model; false = the prediction is off and
+    // the capture stays idle
+    bool predict_on() const { return predictor != nullptr; }
+
+    // one decode step's capture row, called by the context after the
+    // extraction. tap_rows[q] = the router input of the tap layer q for the
+    // row (nullptr when absent), stat_rows[l] = the 5 stats of layer l.
+    // The forward runs on the worker thread (latest capture wins); the main
+    // thread never waits. The training convention: the prediction of step r
+    // uses the capture of step r-1 with the ids (r-1, r)
+    void predict_capture(const float * const * tap_rows, const float * const * stat_rows,
+                         int32_t token);
+
     // TEMP (expert-stream debug): dump the decode hit histogram and the tier
     // move counters to a file (removed before the final acceptance)
     void dbg_dump(const char * path);
+
+    // TEMP (expert-stream debug): the periodic timing probe (removed before the
+    // final acceptance): appends the cumulative decode timing breakdown (the
+    // gate cost + the regions) to moe-timing-dump.txt every ~60 s of decode, so
+    // the gate cost is visible over time even in a long or killed run. The call
+    // site is run_layer (the inference thread, the single writer of the plain
+    // counters below), not the tier tick (a cross-thread read would race)
+    void dbg_dump_timing();
+
+    // TEMP (expert-stream debug): the periodic 10 s report (removed before the
+    // final acceptance): appends one temporal-report line to moe-report-dump.txt
+    // every ~10 s of decode: the residency (the VRAM / RAM expert count + the
+    // resident share), the decode hit rates (the VRAM / RAM / SSD), the output
+    // tokens/s and the fetch load time, all over the last 10 s window. The call
+    // site is run_layer (the inference thread, the single writer of the plain
+    // counters), like dbg_dump_timing; it needs the tier, so it is gated on it
+    void dbg_dump_report();
 
     // TEMP (expert-stream debug): the context registers an extra census
     // fragment (the KV and the compute graph allocations); the tick thread
@@ -68,6 +122,12 @@ public:
     void dbg_set_census_extra(std::function<std::string()> fn) {
         census_extra_ = std::move(fn);
     }
+
+    // the monitor snapshot: the decode counters, the residency and the move
+    // ops. The tier counters are atomic; the stream timing counters are plain
+    // (the inference thread writes them), so a concurrent monitor read is
+    // informational only
+    void get_stats(llama_moe_stats & st) const;
 
 private:
     // the per-layer geometry (the shapes are uniform across the MoE layers of
@@ -158,6 +218,9 @@ private:
     static void   gate_release(int32_t il, void * user);
     // the cuLaunchHostFunc callback (the gate release, the compute stream)
     static void gate_release_host(void * ud);
+    // the cuLaunchHostFunc callback (the MMQ probe: it timestamps the GPU
+    // completion of the hit subgraph, the compute stream)
+    static void mmq_stamp_host(void * ud);
 
     void build_index_and_layers();
     void build_tier();
@@ -191,6 +254,40 @@ private:
     std::unique_ptr<llama_moe_ram>    ram;
     std::unique_ptr<llama_moe_loader> loader;
     std::unique_ptr<llama_moe_tier>   tier;
+
+    // head 184 predictive prefetch: the drafter and its async worker. The main
+    // thread copies the capture row into the pending slot (latest wins); the
+    // worker runs the forward and publishes the top-24 result (step 3 consumes
+    // it). The training convention: the job of step r carries the pending
+    // capture (step r-1) with the ids (r-1, r)
+    std::unique_ptr<llama_moe_predictor> predictor;
+    std::thread       pred_thread;
+    std::atomic<bool> pred_running{false};
+    std::mutex        pred_mu;
+    std::condition_variable pred_cv;
+
+    std::vector<float> pred_pending_taps;   // [n_taps * dim_tap]
+    std::vector<float> pred_pending_stats;  // [nstats], stat-major q * n_layer + l
+    int32_t pred_pending_id = -1;
+    bool pred_pending_valid = false;
+
+    std::vector<float> pred_job_taps;       // the job the worker takes
+    std::vector<float> pred_job_stats;
+    int32_t pred_job_id_prev = -1;
+    int32_t pred_job_id_cur  = -1;
+    bool pred_job_valid = false;
+
+    std::vector<int32_t> pred_result;       // [gamma][n_layer][topk], the latest
+    std::vector<float> pred_margin;         // [gamma * n_layer], the top1-top2 logit margin (the confidence proxy)
+    uint64_t pred_result_seq = 0;           // bumped on every publish (pred_mu)
+    uint64_t pred_last_seq = 0;             // the seq the tier last pulled (tick thread only)
+
+    std::atomic<uint64_t> dbg_predict_posted{0};
+    std::atomic<uint64_t> dbg_predict_done{0};
+    std::atomic<uint64_t> dbg_predict_fail{0};
+
+    void build_predictor();
+    void pred_worker();
 
     bool no_vram = false; // the no-VRAM mode: the pool and the regions are off
     void * tier_state = nullptr; // the tier transport state (the CUDA state)
@@ -236,6 +333,17 @@ private:
     host_stage<int32_t> sel_host;     // the D2H of selected_experts [k * T]
     host_stage<int32_t> ids_host;     // the GPU group ids (the region row; rows 0..k-1 are the per-rank zero rows)
     host_stage<float>   contrib_host; // the CPU miss group contribution [n_embd * T]
+
+    // leva D (the GPU dispatch): the per-device residency maps (the full
+    // [n_layer * n_expert] layout, the layers of a device index it by the
+    // global il), the host shadow (the H2D source) and the pinned miss list
+    // (the kernel writes it straight from the device)
+    bool gpu_dispatch = false;       // the env gate passed and the setup succeeded
+    std::vector<ggml_backend_buffer_ptr> dev_map_buf;
+    std::vector<char *> dev_map;
+    std::vector<int32_t> shadow_map;
+    std::vector<char> map_dirty;
+    host_stage<int32_t> miss_host;    // [k] the kernel miss list (-1 = hit)
     // the host scratch of the CPU group (the ggml subgraph of one expert key,
     // the views over the quantized expert bytes; sized for the max n_ff)
     std::vector<float> cpu_x;      // [n_embd * T_max] the gathered token columns
@@ -291,6 +399,8 @@ private:
     uint64_t dbg_t_budget_ns = 0;   // the free-VRAM budget query + the layer loop
     uint64_t dbg_t_rdsel_ns = 0;    // the selected_experts D2H + the stream drain (the router wait)
     uint64_t dbg_t_sync_ns = 0;     // the router D2H synchronize (the stream drain)
+    uint64_t dbg_t_map_ns = 0;      // leva D: the delta drain + the map H2D enqueue
+    uint64_t dbg_t_evt_ns = 0;      // leva D: the event record -> wait (the host stall)
     uint64_t dbg_t_dispatch_ns = 0; // the hit/miss dispatch loop
     uint64_t dbg_t_hit_ns = 0;      // the miss log + the subgraph build + the hit-group enqueue
     uint64_t dbg_t_hit_build_ns = 0; // the hit subgraph rebuild (reset + leaves + H2D + build)
@@ -308,6 +418,35 @@ private:
     uint64_t dbg_ssd_loads = 0;     // the on-demand SSD loads triggered by expert_host
     uint64_t dbg_prefill_d2d = 0;   // the prefill experts served by a D2D region-row copy (no RAM bind)
     uint64_t dbg_miss_pairs = 0;    // the (rank, token) miss pairs in the decode
+    // the MMQ probe: the hit subgraph GPU duration. The host callback that fills
+    // these runs on a CUDA worker thread (not the inference thread), so they are
+    // atomic; every other timing counter above is plain
+    std::atomic<uint64_t> dbg_t_mmq_ns{0};  // the cumulative MMQ GPU ns
+    std::atomic<uint64_t> dbg_t_mmq_cnt{0}; // the sampled decode layers
+
+    // TEMP: the periodic timing probe state (removed before the final
+    // acceptance): the steady_clock deadline of the next moe-timing-dump.txt
+    // snapshot (the first one ~60 s after the first decode layer) + the flag
+    // that the first snapshot truncated the file
+    std::chrono::steady_clock::time_point dbg_next_timing_dump_{};
+    bool dbg_timing_wrote_ = false;
+
+    // TEMP: the periodic 10 s report state (removed before the final
+    // acceptance): the steady_clock deadline of the next moe-report-dump.txt
+    // line + the flag that the first line truncated the file + the first-decode
+    // stamp (the t_s axis origin) + the previous-sample cumulative counters and
+    // stamp (the window deltas: the hit rates, the tps and the load time are
+    // per-window, the residency is the instantaneous point-in-time count)
+    std::chrono::steady_clock::time_point dbg_next_report_dump_{};
+    bool dbg_report_wrote_ = false;
+    bool dbg_report_have_prev_ = false;
+    std::chrono::steady_clock::time_point dbg_report_t0_{};
+    std::chrono::steady_clock::time_point dbg_report_prev_t{};
+    uint64_t dbg_report_prev_layers = 0;
+    uint64_t dbg_report_prev_fetch_ns = 0;
+    uint64_t dbg_report_prev_pairs = 0;
+    uint64_t dbg_report_prev_miss = 0;
+    uint64_t dbg_report_prev_ssd = 0;
 
     // the VRAM budget cache: the driver query + the layer sweep feed the tier
     // reconcile, which runs at the tick rate, so the budget is recomputed at

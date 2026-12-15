@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>    // std::fabs in the global divergence change gate
 #include <cstdio> // TEMP: the periodic debug log (removed before acceptance)
+#include <cstdlib> // TEMP: _fullpath in the score dump (removed before acceptance)
 #include <string> // TEMP: the per-device free VRAM in the debug log
 
 #if defined(_WIN32)
@@ -23,6 +25,25 @@
 namespace {
     const size_t ALIGN = 256;
     size_t align256(size_t v) { return (v + (ALIGN - 1)) & ~(ALIGN - 1); }
+
+    // the calibration bin of a top1-top2 logit margin (phase 1): geometric
+    // bins spanning 0.1..32 (the raw logit scale is unknown, the bins are wide
+    // so the offered distribution is visible even if the scale is off). Returns
+    // [0, PRED_NBINS-1]; a non-positive margin (should not happen, topk_of is
+    // descending) lands in bin 0
+    int pred_margin_bin(float margin) {
+        static constexpr float thr[llama_moe_tier::PRED_NBINS - 1] = {
+            0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f
+        };
+        if (!(margin > 0.0f)) {
+            return 0;
+        }
+        int b = 0;
+        while (b < (int) (sizeof(thr) / sizeof(thr[0])) && margin >= thr[b]) {
+            ++b;
+        }
+        return b;
+    }
 
 #if defined(_WIN32)
     void proc_mem(size_t * working_set, size_t * private_bytes) {
@@ -155,6 +176,18 @@ bool llama_moe_tier::init(const config & cfg, transport tr, gate gt) {
         }
     }
 
+    // the predictive evaluation (step 3): the selection stamp per key
+    pred_sel_step_n_ = (size_t) cfg.n_layer * cfg.n_expert;
+    pred_sel_step_.reset(new std::atomic<uint32_t>[pred_sel_step_n_]);
+    for (size_t i = 0; i < pred_sel_step_n_; ++i) {
+        pred_sel_step_[i].store(0, std::memory_order_relaxed);
+    }
+    // the calibration bins (phase 1)
+    for (int i = 0; i < PRED_NBINS; ++i) {
+        dbg_pred_bin_offered_[i].store(0, std::memory_order_relaxed);
+        dbg_pred_bin_hit_[i].store(0, std::memory_order_relaxed);
+    }
+
     llama_moe_score::config scfg = { cfg.n_layer, cfg.n_expert, cfg.tau };
     if (!score_.init(scfg)) {
         for (auto & r : regions_) {
@@ -163,10 +196,30 @@ bool llama_moe_tier::init(const config & cfg, transport tr, gate gt) {
         return false;
     }
 
+    // Strata adaptive tier: initialize if enabled (config flag, default off)
+    if (cfg.use_strata) {
+        llama_moe_strata::config stcfg = {
+            cfg.n_layer, cfg.n_expert,
+            cfg.strata_adapt_every, cfg.strata_decay_factor, cfg.strata_min_gain
+        };
+        if (!strata_.init(stcfg)) {
+            for (auto & r : regions_) {
+                r->release();
+            }
+            return false;
+        }
+        strata_enabled_ = true;
+    }
+    next_decay_t_ = cfg_.strata_decay_period_s; // the first turnover is after one period
+
     const size_t n = (size_t) cfg.n_layer * (size_t) cfg.n_expert;
     pend_.assign(n, 0);
     last_move_.assign(n, -1e300); // the cooldown always passes on the first move
     in_fill_.assign(n, 0);
+    deltas_.resize((size_t) cfg.n_layer); // the GPU map delta queues (leva D)
+    for (auto & d : deltas_) {
+        d = std::make_unique<delta_queue>();
+    }
 
     vram_budget_.assign((size_t) std::max(cfg.n_dev, 1), 0);
     if (vram_budget_.size() == 1) {
@@ -195,6 +248,10 @@ void llama_moe_tier::stop() {
             fill_thread_.join();
         }
     }
+    // TEMP: the end-of-run score dump (the offline allocation study). The tick
+    // threads are joined (the scores are stable); the regions are still alive
+    // (the n_rows / n_used read below), so dump before the release
+    dbg_dump_scores();
     for (auto & r : regions_) {
         if (r) {
             r->release();
@@ -213,12 +270,14 @@ void llama_moe_tier::tick_loop() {
     while (true) {
         {
             std::unique_lock<std::mutex> lock(mu_);
-            // wake early on a pending fill request (the one-shot block fill
-            // must not wait for the tick deadline; the request is one-shot,
-            // so the predicate is false again once the fill is done), or on
-            // the shutdown
+            // wake early on a layer-done event (the reconcile runs on the
+            // freshest scores) or on a pending fill request (the one-shot
+            // block fill must not wait for the tick deadline; the request is
+            // one-shot, so the predicate is false again once the fill is done),
+            // or on the shutdown
             cv_.wait_until(lock, next, [this] {
                 return !running_.load(std::memory_order_acquire) ||
+                       layer_events_.load(std::memory_order_acquire) > 0 ||
                        (fill_req_.load(std::memory_order_acquire) &&
                         !fill_done_.load(std::memory_order_acquire));
             });
@@ -229,18 +288,30 @@ void llama_moe_tier::tick_loop() {
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::chrono::duration<double>(now - last).count();
         last = now;
-        next += period;
+        // the deadline stays one period past the last tick: the early wakes
+        // (the layer events) must not push it away, else the fallback timer
+        // would drift and the requests waiting on a tick would stall
+        next = last + period;
         tick_once(dt);
-        // TEMP: the periodic occupancy log (every ~20 ticks = ~2 s)
-        if ((++dbg_tick_n_ % 20) == 0) {
-            dbg_log_tick();
-        }
     }
 }
 
 void llama_moe_tier::tick_once(double dt) {
-    score_.advance(dt);
+    // consume the layer-done events (the hits they carry fold in below); the
+    // events that arrive during the tick stay pending and wake the next one
+    layer_events_.store(0, std::memory_order_relaxed);
     t_ += dt;
+    score_.advance(dt);
+    // Strata: accumulate hits every tick; the count turnover (strata_decay on)
+    // multiplies every count by strata_decay_factor every strata_decay_period_s,
+    // so the experts no longer accessed fall out of the VRAM top-K faster
+    if (strata_enabled_) {
+        strata_.advance();
+        if (cfg_.strata_decay && t_ >= next_decay_t_) {
+            strata_.decay();
+            next_decay_t_ = t_ + cfg_.strata_decay_period_s;
+        }
+    }
     // the one-shot block fill at the prefill -> decode boundary (plan 2.7):
     // the main thread posted the request, the manager runs the fill, then the
     // steady state is active
@@ -251,6 +322,42 @@ void llama_moe_tier::tick_once(double dt) {
         cv_.notify_all(); // release the waiting main thread
     }
     reconcile();
+    // the VRAM flush: when requested, the main thread is blocked (or about to
+    // block). Run another reconcile pass to promote the pending experts (the
+    // gate is free for the idle layers). Then release the main thread
+    if (flush_req_.load(std::memory_order_acquire)) {
+        // the force pass: the main thread is blocked, so claim_layer succeeds
+        // for the idle layers. Run reconcile again to promote what we can
+        const std::vector<uint8_t> in_set2 = steady_.load(std::memory_order_acquire)
+            ? select_vram_set() : std::vector<uint8_t>();
+        if (!in_set2.empty()) {
+            for (int32_t il = 0; il < cfg_.n_layer; ++il) {
+                if (regions_[(size_t) il] == nullptr) {
+                    continue;
+                }
+                if (!claim_layer(il)) {
+                    continue; // the layer is still compute-active
+                }
+                // the force pass moves freely: it runs only when the divergence
+                // gate is off (the flush trigger is gated on threshold <= 0)
+                reconcile_layer(il, in_set2, true);
+                release_layer(il);
+            }
+        }
+        flush_done_.store(true, std::memory_order_release);
+        flush_req_.store(false, std::memory_order_release);
+        cv_.notify_all(); // release the waiting main thread
+    }
+    // TEMP (expert-stream debug): the periodic score dump for the offline
+    // allocation study (removed before the final acceptance). The dump in
+    // stop() depends on the full destructor chain running, which a hung or
+    // double-CTRL+C shutdown skips; dumping every ~60 s of tier time keeps
+    // the file present regardless of how the process exits. Inside
+    // tick_once (not the loop) so the tier tests can drive it.
+    if (t_ >= dbg_next_dump_t_) {
+        dbg_dump_scores();
+        dbg_next_dump_t_ = t_ + 60.0;
+    }
 }
 
 void llama_moe_tier::do_block_fill() {
@@ -298,8 +405,8 @@ void llama_moe_tier::block_fill_layer(int32_t il, const std::vector<uint8_t> & i
                 layer_keys.clear();
             } else if ((int64_t) layer_keys.size() > avail / row) {
                 std::sort(layer_keys.begin(), layer_keys.end(), [this](uint32_t a, uint32_t b) {
-                    const float sa = score_.score_of(a);
-                    const float sb = score_.score_of(b);
+                    const double sa = rank_of(a);
+                    const double sb = rank_of(b);
                     return sa > sb || (sa == sb && a < b);
                 });
                 layer_keys.resize((size_t) (avail / row));
@@ -328,6 +435,7 @@ void llama_moe_tier::block_fill_layer(int32_t il, const std::vector<uint8_t> & i
         wait_layer(il); // the async copy still reads the slot
         loader_.drop(key); // the pool slot returns to the free list
         mark_move(key);
+        emit_delta(il, DELTA_ADD, key, reg.row_of(key)); // the GPU map: resident now
     }
     release_layer(il);
 }
@@ -387,8 +495,9 @@ std::vector<uint8_t> llama_moe_tier::select_vram_set() const {
             keys[(size_t) e] = (uint32_t) il * (uint32_t) n_expert + (uint32_t) e;
         }
         std::sort(keys.begin(), keys.end(), [this](uint32_t a, uint32_t b) {
-            const float sa = score_.score_of(a);
-            const float sb = score_.score_of(b);
+            // the rank statistic: the counts (CUSTOM/strata) or the EMA score
+            const double sa = strata_enabled_ ? strata_.count_of(a) : score_.score_of(a);
+            const double sb = strata_enabled_ ? strata_.count_of(b) : score_.score_of(b);
             return sa > sb || (sa == sb && a < b);
         });
         int64_t used = 0;
@@ -403,7 +512,15 @@ std::vector<uint8_t> llama_moe_tier::select_vram_set() const {
     return in_set;
 }
 
+double llama_moe_tier::rank_of(uint32_t key) const {
+    return strata_enabled_ ? strata_.count_of(key) : score_.score_of(key);
+}
+
 bool llama_moe_tier::cross_ok(uint32_t key) const {
+    // Strata: skip hysteresis and cooldown (faster adaptation)
+    if (strata_enabled_) {
+        return true;
+    }
     if (pend_[(size_t) key] < cfg_.hyst_ticks) {
         return false;
     }
@@ -509,6 +626,44 @@ void llama_moe_tier::reconcile() {
                 pend_[(size_t) key] = 0;
             }
         }
+        // the GLOBAL divergence (one value for the whole engine, summed over
+        // every layer): the score of the target experts not yet resident (the
+        // unserved demand) over the score of the current residents (the served
+        // demand). This is the value the move gate compares against the
+        // threshold and the value traced on the log
+        double div_add = 0.0, div_res = 0.0;
+        for (size_t key = 0; key < n; ++key) {
+            const int32_t il = (int32_t)(key / (uint32_t) n_expert);
+            if (regions_[(size_t) il] == nullptr) {
+                continue; // an inert layer
+            }
+            const double s = rank_of((uint32_t) key);
+            if (regions_[(size_t) il]->row_of((uint32_t) key) > 0) {
+                div_res += s;
+            } else if (in_set[key] != 0) {
+                div_add += s;
+            }
+        }
+        double div;
+        if (div_res > 0.0) {
+            div = div_add / div_res;
+        } else if (div_add > 0.0) {
+            div = 1e18; // empty VRAM with demand: unbounded, the gate fills it
+        } else {
+            div = 0.0; // no demand
+        }
+        // trace the global divergence on the log at a fixed 5-second cadence
+        // (the old 1% change gate fired in bursts, the log unreadable). The
+        // empty-VRAM warm-up (div_res == 0, unbounded) is skipped: transient,
+        // not a threshold signal
+        if (div_res > 0.0 && t_ - div_logged_t_ >= 5.0) {
+            std::fprintf(stderr, "DBG_DIV t=%.2f div=%.6f\n", t_, div);
+            div_logged_t_ = t_;
+        }
+        // the global gate: the engine moves only when the divergence reaches the
+        // threshold (gate off = the per-tick trickle)
+        const bool gate_open = cfg_.move_divergence_threshold <= 0.0
+            || div >= cfg_.move_divergence_threshold;
         // the per-layer reconcile (skip the inert layers; the WORKER claim
         // defers the compute-active layer to the next tick)
         for (int32_t il = 0; il < n_layer; ++il) {
@@ -518,13 +673,55 @@ void llama_moe_tier::reconcile() {
             if (!claim_layer(il)) {
                 continue;
             }
-            reconcile_layer(il, in_set);
+            reconcile_layer(il, in_set, gate_open);
             release_layer(il);
         }
         // the hole recovery: consume the compaction demands posted by the
         // promotes that hit the region_full gate (after the layer reconcile,
         // so a demand posted this tick is acted on this tick)
         compact_requested();
+        // the VRAM flush: compare the average score of pending promotes (keys
+        // in the target set but not yet VRAM-resident) with the average score of
+        // the VRAM residents. When the pending average is higher, the swap would
+        // improve the quality, so request a flush (the main thread blocks, the
+        // manager promotes in batch). This avoids unnecessary flushes when the
+        // pending experts are colder than the current VRAM set. The divergence
+        // gate replaces it when enabled: the forced pass would move the layers
+        // below the threshold, bypassing the gate
+        if (cfg_.move_divergence_threshold <= 0.0) {
+            double score_sum_vram = 0, score_sum_pending = 0;
+            int32_t count_vram = 0, count_pending = 0;
+            for (size_t key = 0; key < n; ++key) {
+                const int32_t il = (int32_t)(key / (uint32_t) n_expert);
+                if (regions_[(size_t) il] == nullptr) {
+                    continue;
+                }
+                const bool resident = regions_[(size_t) il]->row_of((uint32_t) key) > 0;
+                const double s = strata_enabled_ ? strata_.count_of((uint32_t) key)
+                                                 : score_.score_of((uint32_t) key);
+                if (resident) {
+                    score_sum_vram += s;
+                    ++count_vram;
+                } else if (in_set[key] != 0) {
+                    score_sum_pending += s;
+                    ++count_pending;
+                }
+            }
+            if (count_pending > 0 && count_vram > 0) {
+                const double avg_pending = score_sum_pending / count_pending;
+                const double avg_vram = score_sum_vram / count_vram;
+                if (avg_pending > avg_vram && !flush_req_.load(std::memory_order_acquire)) {
+                    flush_req_.store(true, std::memory_order_release);
+                    cv_.notify_all();
+                }
+            } else if (count_pending > 0 && count_vram == 0) {
+                // VRAM empty: any pending promote should flush (fill the empty VRAM)
+                if (!flush_req_.load(std::memory_order_acquire)) {
+                    flush_req_.store(true, std::memory_order_release);
+                    cv_.notify_all();
+                }
+            }
+        }
     }
     reconcile_ram(in_set);
     // TEMP (expert-stream debug): the residency-invariant check. This is the
@@ -619,8 +816,8 @@ void llama_moe_tier::reconcile_ram(const std::vector<uint8_t> & in_set) {
     // RAM copy, a stale one is never evicted)
     if (pool > bound) {
         std::sort(bound_keys.begin(), bound_keys.end(), [this](uint32_t a, uint32_t b) {
-            const float sa = score_.score_of(a);
-            const float sb = score_.score_of(b);
+            const double sa = rank_of(a);
+            const double sb = rank_of(b);
             return sa < sb || (sa == sb && a < b);
         });
         for (uint32_t key : bound_keys) {
@@ -634,6 +831,12 @@ void llama_moe_tier::reconcile_ram(const std::vector<uint8_t> & in_set) {
             if (loader_.drop(key)) {
                 pool -= bytes;
                 dbg_evict_recon_.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> plk(pred_mu_);
+                    if (pred_fill_pending_.erase(key) != 0) {
+                        dbg_pred_fill_drop_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
             }
         }
     }
@@ -652,14 +855,14 @@ void llama_moe_tier::reconcile_ram(const std::vector<uint8_t> & in_set) {
             keys[i] = (uint32_t) i;
         }
         std::sort(keys.begin(), keys.end(), [this](uint32_t a, uint32_t b) {
-            const float sa = score_.score_of(a);
-            const float sb = score_.score_of(b);
+            const double sa = rank_of(a);
+            const double sb = rank_of(b);
             return sa > sb || (sa == sb && a < b);
         });
         int filled = 0; // the per-tick enqueue count (the cap below)
         std::vector<uint32_t> batch; // the candidates of this tick (the enqueue is one critical section)
         for (uint32_t key : keys) {
-            if (score_.score_of(key) <= 0.0f) {
+            if (rank_of(key) <= 0.0) {
                 break; // the untouched experts are not loaded proactively
             }
             // The pending targets (in_set, not yet in VRAM) ARE queued here:
@@ -715,6 +918,70 @@ void llama_moe_tier::reconcile_ram(const std::vector<uint8_t> & in_set) {
             fill_cv_.notify_one();
         }
     }
+
+    // the PREDICTIVE PREFETCH (step 3): the head 184 predicted keys enter
+    // after the score batch (the fill queue tail, the low priority: the fill
+    // thread serves them only after the score candidates). The source runs on
+    // the tick thread (the region/RAM reads are safe here, the tick is the only
+    // mutator); the filters match the score batch (the VRAM/RAM residency, the
+    // bound, the inert layer). The in_fill_ dedup coalesces the duplicates and
+    // a predicted expert the router then selects needs no action: its load (if
+    // any) is already queued or done, its score makes it a normal candidate
+    if (pred_source_) {
+        std::vector<uint32_t> pred;
+        std::vector<float> pred_conf;
+        pred_source_(pred, pred_conf);
+        if (!pred.empty()) {
+            pred_window_update(pred, pred_conf);
+        }
+        int filled_pred = 0;
+        std::vector<uint32_t> batch;
+        for (uint32_t key : pred) {
+            if (regions_[(size_t)(key / (uint32_t) n_expert)] != nullptr &&
+                regions_[(size_t)(key / (uint32_t) n_expert)]->row_of(key) > 0) {
+                continue; // VRAM-resident
+            }
+            if (loader_.in_ram(key)) {
+                continue; // already in RAM
+            }
+            const int32_t il = (int32_t)(key / (uint32_t) n_expert);
+            const int64_t cost = (int64_t) cfg_.row_bytes(il, cfg_.geom_user);
+            if (cost <= 0) {
+                continue; // an inert layer
+            }
+            if (pool + cost > bound) {
+                continue; // the bound: the predicted admission drops (min score)
+            }
+            if (cfg_.ram_fill_pred_per_tick > 0 && filled_pred >= cfg_.ram_fill_pred_per_tick) {
+                break; // the per-tick cap: the next prediction re-offers
+            }
+            batch.push_back(key);
+            pool += cost; // the optimistic estimate (the load runs on the fill thread)
+            ++filled_pred;
+        }
+        if (!batch.empty()) {
+            {
+                std::lock_guard<std::mutex> fl(fill_mu_);
+                for (uint32_t key : batch) {
+                    if (in_fill_[key] != 0) {
+                        continue; // already queued (the score batch or a prior prediction)
+                    }
+                    if (cfg_.ram_fill_queue > 0 &&
+                        fill_q_.size() >= (size_t) cfg_.ram_fill_queue) {
+                        break; // the queue is full
+                    }
+                    in_fill_[key] = 1;
+                    fill_q_.push_back(key);
+                    dbg_fill_pred_enq_.fetch_add(1, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> plk(pred_mu_);
+                        pred_fill_pending_.insert(key);
+                    }
+                }
+            }
+            fill_cv_.notify_one();
+        }
+    }
     if (!cfg_.background_thread) {
         drain_fill_queue(); // no fill thread (the tests): the tick drains
     }
@@ -762,10 +1029,20 @@ void llama_moe_tier::drain_fill_queue() {
     }
 }
 
-void llama_moe_tier::reconcile_layer(int32_t il, const std::vector<uint8_t> & in_set) {
+void llama_moe_tier::reconcile_layer(int32_t il, const std::vector<uint8_t> & in_set, bool gate_open) {
     const int32_t n_expert = cfg_.n_expert;
+    // the global gate is closed: the working set drifts, no move this tick
+    if (!gate_open) {
+        return;
+    }
     // the entering (target, not resident) and the leaving (resident, not target)
     std::vector<uint32_t> to_add, to_remove;
+    // the strata target boundary (the K-th count = the minimum count among the
+    // target members): the demote hysteresis keeps a resident until its count
+    // falls below boundary / min_gain, so a boundary expert does not oscillate
+    // in and out of the set on count noise
+    double boundary = 0.0;
+    bool  has_target = false;
     for (int32_t e = 0; e < n_expert; ++e) {
         const uint32_t key = (uint32_t) il * (uint32_t) n_expert + (uint32_t) e;
         const bool resident = regions_[(size_t) il]->row_of(key) > 0;
@@ -775,62 +1052,99 @@ void llama_moe_tier::reconcile_layer(int32_t il, const std::vector<uint8_t> & in
         } else if (resident && !target) {
             to_remove.push_back(key);
         }
+        if (strata_enabled_ && target) {
+            const double c = strata_.count_of(key);
+            if (!has_target || c < boundary) {
+                boundary = c;
+                has_target = true;
+            }
+        }
     }
     if (to_add.empty() && to_remove.empty()) {
         return;
     }
-    // entering by score desc, leaving by score asc (the swap pairs the best in
-    // with the worst out)
+    // entering by rank desc, leaving by rank asc (the swap pairs the best in
+    // with the worst out). The rank is the statistic the target is built from
+    // (the strata count in strata mode, the EMA score otherwise): an order or a
+    // guard that reads a different statistic converges the set to a mix of the
+    // two, and the mismatch reads as a miss
     std::sort(to_add.begin(), to_add.end(), [this](uint32_t a, uint32_t b) {
-        return score_.score_of(a) > score_.score_of(b);
+        return rank_of(a) > rank_of(b);
     });
     std::sort(to_remove.begin(), to_remove.end(), [this](uint32_t a, uint32_t b) {
-        return score_.score_of(a) < score_.score_of(b);
+        return rank_of(a) < rank_of(b);
     });
+    const double min_gain = strata_enabled_ ? strata_.min_gain() : 0.0;
     // the in-place swaps (no row-count change, no reallocation, plan 2.6)
     const int32_t n_swap = (int32_t) std::min(to_add.size(), to_remove.size());
+    int32_t n_moved = 0; // the COMPLETED transfers this tick (the deferred attempts are not counted)
     for (int32_t i = 0; i < n_swap; ++i) {
         const uint32_t key_in  = to_add[(size_t) i];
         const uint32_t key_out = to_remove[(size_t) i];
-        if (score_.score_of(key_in) <= score_.score_of(key_out)) {
+        if (strata_enabled_) {
+            // the min_gain gate: the swap needs a real count gap, not the noise
+            // at the top-K boundary (a near-tie swap moves two rows and the one
+            // moved out is often demanded again on the next token)
+            if (strata_.count_of(key_in) < min_gain * strata_.count_of(key_out)) {
+                continue;
+            }
+        } else if (score_.score_of(key_in) <= score_.score_of(key_out)) {
             continue; // no score-lowering swap
         }
         if (!cross_ok(key_in)) {
             continue; // the hysteresis or the cooldown is not met
         }
-        do_swap(il, key_in, key_out, in_set);
+        if (do_swap(il, key_in, key_out, in_set)) {
+            ++n_moved;
+        }
     }
     // the remaining entering: promote into a hole or a grow
     for (size_t i = (size_t) n_swap; i < to_add.size(); ++i) {
         if (cross_ok(to_add[i])) {
-            do_promote(il, to_add[i], in_set);
+            if (do_promote(il, to_add[i], in_set)) {
+                ++n_moved;
+            }
         }
     }
-    // the remaining leaving: demote to a hole
+    // the remaining leaving: demote to a hole. The strata band hysteresis keeps
+    // a resident until its count falls below boundary / min_gain, so a boundary
+    // expert does not leave on count noise (the promote side is target-driven:
+    // an expert enters the set when it is in the top-K, no extra gate)
     for (size_t i = (size_t) n_swap; i < to_remove.size(); ++i) {
-        if (cross_ok(to_remove[i])) {
-            do_demote(il, to_remove[i], in_set);
+        if (strata_enabled_ && has_target && boundary > 0.0 &&
+                strata_.count_of(to_remove[i]) >= boundary / min_gain) {
+            continue; // sticky: not cold enough to leave
         }
+        if (cross_ok(to_remove[i])) {
+            if (do_demote(il, to_remove[i], in_set)) {
+                ++n_moved;
+            }
+        }
+    }
+    // trace the transfers on the log: the global gate opened and rows ACTUALLY moved
+    if (n_moved > 0) {
+        std::fprintf(stderr, "DBG_MOVE t=%.2f layer=%d moved=%d\n", t_, il, n_moved);
     }
 }
 
 // the promote cascade (the I1 fix): the coldest resident of the layer is the
-// demote victim (the incoming expert must be strictly hotter; the score guard
-// is the ratchet, the composition only improves). No hysteresis gate on the
-// make-room demote (the capacity constraint is real, not a cutoff crossing);
-// the cooldown still gates the reverse promote, so a demoted expert does not
-// bounce back immediately
+// demote victim (the incoming expert must be strictly hotter; the rank guard
+// is the ratchet, the composition only improves). The rank is the statistic the
+// target is built from (the strata count in strata mode, the EMA score
+// otherwise). No hysteresis gate on the make-room demote (the capacity
+// constraint is real, not a cutoff crossing); the cooldown still gates the
+// reverse promote, so a demoted expert does not bounce back immediately
 bool llama_moe_tier::make_room(int32_t il, uint32_t key, const std::vector<uint8_t> & in_set) {
     moe_vram::region & reg = *regions_[(size_t) il];
-    const float sin = score_.score_of(key);
+    const double sin = rank_of(key);
     int32_t victim = -1;
-    float vscore = sin;
+    double vscore = sin;
     for (int32_t r = reg.min_rows(); r < reg.n_rows(); ++r) {
         const uint32_t k = reg.key_at(r);
         if (k == UINT32_MAX) {
             continue; // a hole: the region is full on the gate path, none here
         }
-        const float s = score_.score_of(k);
+        const double s = rank_of(k);
         if (s < vscore) {
             vscore = s;
             victim = (int32_t) k;
@@ -861,8 +1175,8 @@ void * llama_moe_tier::make_ram_room(size_t sz, const std::vector<uint8_t> & in_
     };
     ram_.for_each_bound(collect, &keys);
     std::sort(keys.begin(), keys.end(), [this](uint32_t a, uint32_t b) {
-        const float sa = score_.score_of(a);
-        const float sb = score_.score_of(b);
+        const double sa = rank_of(a);
+        const double sb = rank_of(b);
         return sa < sb || (sa == sb && a < b);
     });
     for (uint32_t key : keys) {
@@ -871,6 +1185,12 @@ void * llama_moe_tier::make_ram_room(size_t sz, const std::vector<uint8_t> & in_
         }
         if (loader_.drop(key)) {
             dbg_evict_room_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> plk(pred_mu_);
+                if (pred_fill_pending_.erase(key) != 0) {
+                    dbg_pred_fill_drop_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         slot = ram_.allocate(sz);
         if (slot != nullptr) {
@@ -880,7 +1200,93 @@ void * llama_moe_tier::make_ram_room(size_t sz, const std::vector<uint8_t> & in_
     return nullptr; // the eviction could not free the room (the pending refs)
 }
 
-void llama_moe_tier::do_promote(int32_t il, uint32_t key, const std::vector<uint8_t> & in_set) {
+namespace {
+// the for_each_bound context of the on-demand eviction: for_each_bound takes a
+// capture-less function pointer, so the tier and the output vector ride on user
+struct evict_victim {
+    float score;
+    uint32_t key;
+    size_t bytes; // the size class: a freed slot only returns to its own class
+};
+struct evict_collect_ctx {
+    llama_moe_tier * self;
+    std::vector<evict_victim> * out;
+};
+bool evict_collect_fn(uint32_t k, size_t bytes, void * user) {
+    auto * c = (evict_collect_ctx *) user;
+    c->out->push_back(evict_victim{c->self->score().score_of(k), k, bytes});
+    return true;
+}
+} // namespace
+
+// the on-demand RAM load with eviction (the compute-thread path). When the pool
+// is at its bound the load would fail and the expert would contribute 0; instead
+// drop the coldest RAM residents OF THE SAME SIZE (the lowest score) until the
+// key fits, then retry. The allocator's slots are per exact size (the class of
+// the requested bytes): a freed victim of another size returns to its own class
+// free list and cannot host this key, so the other-size residents are not worth
+// a drop here. The (score, key) pairs are collected once into a stable local
+// vector so the sort has a consistent comparator (the score floats are read
+// benignly: the manager is the sole writer, a stale read only shifts the
+// victim choice)
+bool llama_moe_tier::load_on_demand(uint32_t key) {
+    if (loader_.load(key)) {
+        return true;
+    }
+    // the deferred unbind: the key's old slot is still under a reader and a
+    // rebind would break its release_ref; the refs die with the matmul, so a
+    // bounded drain wait beats the eviction (the victims would not help)
+    for (int i = 0; i < 64 && ram_.pending_refs(key) > 0; ++i) {
+        std::this_thread::yield();
+    }
+    if (ram_.pending_refs(key) > 0) {
+        dbg_ol_pend_.fetch_add(1, std::memory_order_relaxed);
+        return false; // the reader has not drained: the next dispatch retries
+    }
+    const size_t bytes = loader_.alloc_bytes(key);
+    if (bytes == 0) {
+        return false; // no descriptor: the load cannot proceed
+    }
+    std::vector<evict_victim> victims; // coldest first
+    evict_collect_ctx ctx{this, &victims};
+    ram_.for_each_bound(evict_collect_fn, &ctx);
+    std::sort(victims.begin(), victims.end(),
+              [](const evict_victim & a, const evict_victim & b) { return a.score < b.score; });
+    // the drop cap: the compute thread must not stall on a long eviction; the
+    // next dispatch retries (the cold cache damage stays bounded per call)
+    int drops = 0;
+    bool evicted = false;
+    for (const auto & v : victims) {
+        const uint32_t k = v.key;
+        if (k == key || v.bytes != bytes) {
+            continue; // the key being loaded; or another size class (unusable slot)
+        }
+        if (++drops > 64) {
+            break;
+        }
+        if (loader_.drop(k)) {
+            evicted = true;
+        }
+        // reserve the freed slot BEFORE asking the loader: the fill thread
+        // (mu_ held for the whole SSD read) would otherwise take it before
+        // the blocked retry wakes; the reserved slot is outside the free list
+        void * slot = ram_.allocate(bytes);
+        if (slot == nullptr) {
+            continue; // stolen between the drop and the allocate: the next victim
+        }
+        if (loader_.load_reserved(key, slot, bytes)) {
+            if (evicted) {
+                dbg_ol_evict_ok_.fetch_add(1, std::memory_order_relaxed);
+            }
+            return true;
+        }
+        dbg_ol_resfail_.fetch_add(1, std::memory_order_relaxed);
+    }
+    dbg_ol_room_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool llama_moe_tier::do_promote(int32_t il, uint32_t key, const std::vector<uint8_t> & in_set) {
     dbg_promote_att_.fetch_add(1, std::memory_order_relaxed);
     moe_vram::region & reg = *regions_[(size_t) il];
     // the real-time grow cap: a full region's grow allocates the whole new
@@ -908,7 +1314,7 @@ void llama_moe_tier::do_promote(int32_t il, uint32_t key, const std::vector<uint
                     // to the backend, the grow can use it)
                     compact_req_mask_.fetch_or((int64_t) 1 << dev_of_layer(il),
                                                std::memory_order_acq_rel);
-                    return; // the device is full: defer to a later tick
+                    return false; // the device is full: defer to a later tick
                 }
             }
         }
@@ -921,74 +1327,105 @@ void llama_moe_tier::do_promote(int32_t il, uint32_t key, const std::vector<uint
     void * rptr = loader_.ram_ptr(key);
     if (rptr == nullptr) {
         dbg_promote_noram_.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     void * row = reg.row_alloc(key); // reuses a hole or grows
     if (row == nullptr) {
         dbg_promote_row_.fetch_add(1, std::memory_order_relaxed);
-        return; // the gate or the backend refused (defer)
+        return false; // the gate or the backend refused (defer)
     }
     const size_t sz = cfg_.row_bytes(il, cfg_.geom_user);
     if (!tr_.h2d(row, rptr, sz, &lctx_[(size_t) il])) {
         dbg_promote_h2d_.fetch_add(1, std::memory_order_relaxed);
         reg.row_free(key); // roll back the row
         wait_layer(il); // the row_alloc grow may have relocated: drain the copy
-        return;
+        return false;
     }
     wait_layer(il); // the async copy still reads the slot
     loader_.drop(key); // free the RAM copy (a VRAM expert has no RAM copy)
     dbg_promote_.fetch_add(1, std::memory_order_relaxed);
     mark_move(key);
+    emit_delta(il, DELTA_ADD, key, reg.row_of(key)); // the GPU map: resident now
+    return true;
 }
 
-void llama_moe_tier::do_demote(int32_t il, uint32_t key, const std::vector<uint8_t> & in_set) {
+bool llama_moe_tier::do_demote(int32_t il, uint32_t key, const std::vector<uint8_t> & in_set) {
     dbg_demote_att_.fetch_add(1, std::memory_order_relaxed);
     moe_vram::region & reg = *regions_[(size_t) il];
     const int32_t r0 = reg.row_of(key);
     if (r0 <= 0) {
-        return;
+        return false;
+    }
+    if (r0 >= reg.n_rows()) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            std::fprintf(stderr, "tier: do_demote: the row %d is outside the region (%d rows) at il=%d: skipped\n", r0, reg.n_rows(), il);
+            std::fflush(stderr);
+        }
+        return false;
     }
     const size_t sz = cfg_.row_bytes(il, cfg_.geom_user);
     const void * row = reg.row_ptr(key);
     // recreate the RAM copy from the device row (the D2H), then free the row
     void * slot = make_ram_room(sz, in_set);
     if (slot == nullptr) {
-        return; // bounded, defer
+        return false; // bounded, defer
     }
-    if (!tr_.d2h(slot, row, sz, &lctx_[(size_t) il])) {
+    // the D2H is a READ of the VRAM row and the compute reads the same row: two
+    // readers do not collide, so the layer claim is dropped for the copy drain
+    // and re-taken only for the row_free (the caller's claim is restored before
+    // the return on every path)
+    release_layer(il);
+    const bool d2h_ok = tr_.d2h(slot, row, sz, &lctx_[(size_t) il]);
+    if (d2h_ok) {
+        wait_layer(il); // the async copy still writes the slot
+    }
+    while (!claim_layer(il)) {
+        std::this_thread::yield(); // the compute may hold the layer: bounded wait
+    }
+    if (!d2h_ok) {
         ram_.free_list_put(slot, sz);
-        return;
+        return false;
     }
-    wait_layer(il); // the async copy still writes the slot
     if (!ram_.bind(key, slot, sz)) {
         ram_.free_list_put(slot, sz); // already bound: the existing slot holds the same bytes
     }
     reg.row_free(key); // the hole, reused by the next promotion
     dbg_demote_.fetch_add(1, std::memory_order_relaxed);
     mark_move(key);
+    emit_delta(il, DELTA_REMOVE, key, r0); // the GPU map: not resident anymore
+    return true;
 }
 
-void llama_moe_tier::do_swap(int32_t il, uint32_t key_in, uint32_t key_out, const std::vector<uint8_t> & in_set) {
+bool llama_moe_tier::do_swap(int32_t il, uint32_t key_in, uint32_t key_out, const std::vector<uint8_t> & in_set) {
     dbg_swap_att_.fetch_add(1, std::memory_order_relaxed);
     moe_vram::region & reg = *regions_[(size_t) il];
     const int32_t r = reg.row_of(key_out);
     if (r <= 0) {
-        return; // stale: key_out is not resident
+        return false; // stale: key_out is not resident
+    }
+    if (r >= reg.n_rows()) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            std::fprintf(stderr, "tier: do_swap: the row %d is outside the region (%d rows) at il=%d: skipped\n", r, reg.n_rows(), il);
+            std::fflush(stderr);
+        }
+        return false;
     }
     const size_t sz = cfg_.row_bytes(il, cfg_.geom_user);
     void * row = reg.row_ptr(key_out); // the row to reuse in place
     void * rptr_in = loader_.ram_ptr(key_in);
     if (rptr_in == nullptr) {
-        return; // stale: key_in is not in RAM
+        return false; // stale: key_in is not in RAM
     }
     // 1. D2H: key_out's row -> a fresh RAM slot (recreate its RAM copy)
     void * slot_out = make_ram_room(sz, in_set);
     if (slot_out == nullptr) {
-        return; // bounded, defer
+        return false; // bounded, defer
     }
     if (!tr_.d2h(slot_out, row, sz, &lctx_[(size_t) il])) {
         ram_.free_list_put(slot_out, sz);
-        return;
+        return false;
     }
     wait_layer(il); // the async copy still writes the slot
     const bool bound_out = ram_.bind(key_out, slot_out, sz);
@@ -1000,7 +1437,7 @@ void llama_moe_tier::do_swap(int32_t il, uint32_t key_in, uint32_t key_out, cons
         if (bound_out) {
             ram_.unbind(key_out); // roll back the recreated RAM copy
         }
-        return;
+        return false;
     }
     wait_layer(il); // the async copy still reads the slot
     // 3. the row now holds key_in; free key_in's RAM copy (VRAM has no RAM copy)
@@ -1009,10 +1446,96 @@ void llama_moe_tier::do_swap(int32_t il, uint32_t key_in, uint32_t key_out, cons
     dbg_swap_.fetch_add(1, std::memory_order_relaxed);
     mark_move(key_in);
     mark_move(key_out);
+    // the GPU map: key_out left row r, key_in took it (the same row, in place)
+    emit_delta(il, DELTA_REMOVE, key_out, r);
+    emit_delta(il, DELTA_ADD, key_in, r);
+    return true;
+}
+
+// the predictive window (step 3 evaluation): the tick thread keeps the last
+// gamma-1 prediction sets (the predictor predicts 4 positions, position 0 is
+// stale); the set made at step s covers the selection steps s+1..s+3. On each
+// new set: rotate the closed ones (their keys never selected expire), then
+// rebuild the active union
+void llama_moe_tier::pred_window_update(const std::vector<uint32_t> & pred, const std::vector<float> & conf) {
+    std::lock_guard<std::mutex> lk(pred_mu_);
+    ++pred_step_;
+    dbg_pred_offered_.fetch_add((uint64_t) pred.size(), std::memory_order_relaxed);
+    // the calibration binning at offer time (only when conf is parallel to pred;
+    // an empty conf skips it, the window/fill logic is unaffected)
+    const bool have_conf = (conf.size() == pred.size());
+    if (have_conf) {
+        for (size_t i = 0; i < pred.size(); ++i) {
+            dbg_pred_bin_offered_[pred_margin_bin(conf[i])].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    while (!pred_win_.empty() && pred_win_.front().first + 3 < pred_step_) {
+        const uint64_t s = pred_win_.front().first;
+        for (const auto & kc : pred_win_.front().second) {
+            if (pred_sel_step_[(size_t) kc.first].load(std::memory_order_relaxed) <= (uint32_t) s) {
+                dbg_pred_expired_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        pred_win_.erase(pred_win_.begin());
+    }
+    std::vector<std::pair<uint32_t, float>> set;
+    set.reserve(pred.size());
+    for (size_t i = 0; i < pred.size(); ++i) {
+        set.emplace_back(pred[i], have_conf ? conf[i] : 0.0f);
+    }
+    pred_win_.emplace_back(pred_step_, std::move(set));
+    // rebuild the active union: the key -> the latest margin (the newer set wins)
+    pred_active_.clear();
+    for (const auto & w : pred_win_) {
+        for (const auto & kc : w.second) {
+            pred_active_[kc.first] = kc.second;
+        }
+    }
 }
 
 void llama_moe_tier::record_hit(uint32_t key) {
     score_.record_hit(key);
+    // Strata: also record in the batch-decay counts
+    if (strata_enabled_) {
+        strata_.record_hit(key);
+    }
+    // the predictive evaluation (step 3): the selection stamp and the window
+    // and pending-fill membership (the counters are diagnostic, one lock per
+    // routed expert). The hit is binned by the offered key's margin (the
+    // calibration: does a bigger margin predict a higher hit rate)
+    {
+        std::lock_guard<std::mutex> lk(pred_mu_);
+        if (key < pred_sel_step_n_) {
+            pred_sel_step_[(size_t) key].store((uint32_t) pred_step_, std::memory_order_relaxed);
+        }
+        auto it = pred_active_.find(key);
+        if (it != pred_active_.end()) {
+            dbg_pred_hit_.fetch_add(1, std::memory_order_relaxed);
+            dbg_pred_bin_hit_[pred_margin_bin(it->second)].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (pred_fill_pending_.erase(key) != 0) {
+            dbg_pred_fill_used_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+// the GPU map delta (leva D): the worker emits under the layer claim, the
+// engine drains at its own claim (the gate serializes the two; the mutex only
+// guards the queue). The queue is per layer so the worker's reconcile over one
+// layer never blocks the engine's drain of another
+void llama_moe_tier::emit_delta(int32_t il, uint8_t op, uint32_t key, int32_t row) {
+    delta_queue & dq = *deltas_[(size_t) il];
+    std::lock_guard<std::mutex> lock(dq.mu);
+    dq.q.push_back(residency_delta{op, key, row});
+}
+
+int32_t llama_moe_tier::drain_deltas(int32_t il, std::vector<residency_delta> & out) {
+    out.clear();
+    delta_queue & dq = *deltas_[(size_t) il];
+    std::lock_guard<std::mutex> lock(dq.mu);
+    out.assign(dq.q.begin(), dq.q.end());
+    dq.q.clear();
+    return (int32_t) out.size();
 }
 
 // TEMP (expert-stream debug): the tier/RAM/VRAM occupancy snapshot (removed
@@ -1036,6 +1559,16 @@ llama_moe_tier::dbg_snapshot llama_moe_tier::dbg_snap() const {
     s.evict_room    = dbg_evict_room_.load(std::memory_order_relaxed);
     s.fill_enq      = dbg_fill_enq_.load(std::memory_order_relaxed);
     s.fill_blocked  = dbg_fill_blocked_.load(std::memory_order_relaxed);
+    s.fill_pred_enq = dbg_fill_pred_enq_.load(std::memory_order_relaxed);
+    s.pred_offered   = dbg_pred_offered_.load(std::memory_order_relaxed);
+    s.pred_hit       = dbg_pred_hit_.load(std::memory_order_relaxed);
+    s.pred_expired   = dbg_pred_expired_.load(std::memory_order_relaxed);
+    s.pred_fill_used = dbg_pred_fill_used_.load(std::memory_order_relaxed);
+    s.pred_fill_drop = dbg_pred_fill_drop_.load(std::memory_order_relaxed);
+    s.ol_pend       = dbg_ol_pend_.load(std::memory_order_relaxed);
+    s.ol_resfail    = dbg_ol_resfail_.load(std::memory_order_relaxed);
+    s.ol_room       = dbg_ol_room_.load(std::memory_order_relaxed);
+    s.ol_evict_ok   = dbg_ol_evict_ok_.load(std::memory_order_relaxed);
     s.ram_committed     = ram_.committed_bytes();
     s.ram_max_committed = ram_.max_committed_bytes();
     s.ram_block         = ram_.block_bytes();
@@ -1129,6 +1662,114 @@ void llama_moe_tier::dbg_log_tick() {
     if (dbg_census_fn_) {
         std::fprintf(stderr, "DBG_MEM t=%.1f %s\n", t_, dbg_census_fn_().c_str());
     }
+}
+
+// TEMP (expert-stream debug): the end-of-run score dump for the offline
+// allocation study (removed before the final acceptance). Writes the per-layer
+// score vectors + the geometry (row bytes, min rows, device, current rows) +
+// the decode stats to a text file, one line per layer:
+//   il dev row_bytes min_rows n_rows n_used s0 s1 ... s(n_expert-1)
+// The FIRST dump writes the file (the 3-line preamble + the first snapshot);
+// every later dump APPENDS a snapshot block: a "# SNAP t= pairs= miss= ssd=
+// ram= ram_bytes= ram_pending= vram= prom= dem= swap= fill= evict= ol=" marker
+// (the cumulative decode stats + the residency + the move counters) + the
+// same per-layer lines. The decay
+// is exact and invertible: hits(t1..t2) = S(t2) - S(t1) * exp(-(t2-t1)/tau),
+// so the snapshot series lets the offline study recover the per-window access
+// counts and the per-window real hit rate (the stat deltas), and compute the
+// DYNAMIC optimum (the single-snapshot replay only gives the static one).
+void llama_moe_tier::dbg_dump_scores() {
+    if (dbg_score_dump_path_.empty()) {
+        return;
+    }
+    const bool first = !dbg_dump_wrote_;
+    std::FILE * f = std::fopen(dbg_score_dump_path_.c_str(), first ? "w" : "a");
+    if (f == nullptr) {
+        std::fprintf(stderr, "DBG_SCORE_DUMP: failed to open %s\n",
+                     dbg_score_dump_path_.c_str());
+        return;
+    }
+    const int32_t n_layer  = cfg_.n_layer;
+    const int32_t n_expert = cfg_.n_expert;
+    if (first) {
+        std::fprintf(f, "# moe score dump\n");
+        std::fprintf(f, "# n_layer=%d n_expert=%d tau=%.1f t=%.1f\n",
+                     n_layer, n_expert, cfg_.tau, t_);
+        {
+            std::lock_guard<std::mutex> lock(budget_mu_);
+            std::fprintf(f, "# budget");
+            for (int32_t d = 0; d < cfg_.n_dev && d < (int32_t) vram_budget_.size(); ++d) {
+                std::fprintf(f, " dev%d=%lld", d, (long long) vram_budget_[d]);
+            }
+            std::fprintf(f, "\n");
+        }
+    }
+    // the snapshot marker: the tier time + the cumulative decode stats (the
+    // per-window deltas give the real hit rate of that window) + the
+    // residency (the RAM bound experts/committed bytes, the VRAM used/rows:
+    // the offline study calibrates the RAM pool size on these) + the move
+    // counters (the promote/demote/swap verdict, the fill churn, the RAM
+    // evictions: all cumulative, the per-window deltas give the move rate)
+    const dbg_snapshot ds = dbg_snap();
+    // the calibration bins (phase 1): the offered/hit per margin bin, the
+    // comma-separated lists appended to the SNAP marker (the offline study
+    // reads them to check the head calibration: hit rate vs the top1-top2 margin)
+    char binbuf[384];
+    int bino = 0;
+    bino += std::snprintf(binbuf + bino, sizeof(binbuf) - (size_t) bino, " pbo=");
+    for (int i = 0; i < PRED_NBINS; ++i) {
+        bino += std::snprintf(binbuf + bino, sizeof(binbuf) - (size_t) bino, "%s%llu",
+                              i ? "," : "", (unsigned long long) dbg_pred_bin_offered_[i].load(std::memory_order_relaxed));
+    }
+    bino += std::snprintf(binbuf + bino, sizeof(binbuf) - (size_t) bino, " pbh=");
+    for (int i = 0; i < PRED_NBINS; ++i) {
+        bino += std::snprintf(binbuf + bino, sizeof(binbuf) - (size_t) bino, "%s%llu",
+                              i ? "," : "", (unsigned long long) dbg_pred_bin_hit_[i].load(std::memory_order_relaxed));
+    }
+    std::fprintf(f, "# SNAP t=%.1f pairs=%llu miss=%llu ssd=%llu ram=%d ram_bytes=%lld ram_pending=%d vram=%d/%d prom=%llu dem=%llu swap=%llu fill=%llu fpred=%llu evict=%llu olpend=%llu olresf=%llu olroom=%llu olok=%llu poff=%llu phit=%llu pexp=%llu puse=%llu pdrop=%llu%s\n",
+                 t_,
+                 (unsigned long long) dbg_decode_stats_.pairs.load(std::memory_order_relaxed),
+                 (unsigned long long) dbg_decode_stats_.miss.load(std::memory_order_relaxed),
+                 (unsigned long long) dbg_decode_stats_.ssd.load(std::memory_order_relaxed),
+                 ds.ram_bound, (long long) ds.ram_committed, ds.ram_pending,
+                 ds.vram_used, ds.vram_rows,
+                 (unsigned long long) ds.promote, (unsigned long long) ds.demote,
+                 (unsigned long long) ds.swap, (unsigned long long) ds.fill_enq,
+                 (unsigned long long) ds.fill_pred_enq,
+                 (unsigned long long) (ds.evict_recon + ds.evict_room),
+                 (unsigned long long) ds.ol_pend, (unsigned long long) ds.ol_resfail,
+                 (unsigned long long) ds.ol_room, (unsigned long long) ds.ol_evict_ok,
+                  (unsigned long long) ds.pred_offered, (unsigned long long) ds.pred_hit,
+                  (unsigned long long) ds.pred_expired, (unsigned long long) ds.pred_fill_used,
+                  (unsigned long long) ds.pred_fill_drop, binbuf);
+    for (int32_t il = 0; il < n_layer; ++il) {
+        const int32_t dev  = dev_of_layer(il);
+        const int64_t cost = (int64_t) cfg_.row_bytes(il, cfg_.geom_user);
+        int32_t min_rows = 1, n_rows = 0, n_used = 0;
+        if (regions_[(size_t) il] != nullptr) {
+            min_rows = regions_[(size_t) il]->min_rows();
+            n_rows   = regions_[(size_t) il]->n_rows();
+            n_used   = regions_[(size_t) il]->n_used();
+        }
+        std::fprintf(f, "%d %d %lld %d %d %d", il, dev, (long long) cost,
+                     min_rows, n_rows, n_used);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const uint32_t key = (uint32_t) il * (uint32_t) n_expert + (uint32_t) e;
+            // the ranking statistic actually used (the CUSTOM counts by default)
+            std::fprintf(f, " %.6g", rank_of(key));
+        }
+        std::fprintf(f, "\n");
+    }
+    std::fclose(f);
+    dbg_dump_wrote_ = true;
+    // the absolute path (the CWD-relative name is hard to locate afterwards)
+    char abs_path[4096];
+    if (_fullpath(abs_path, dbg_score_dump_path_.c_str(), sizeof(abs_path)) != nullptr) {
+        std::fprintf(stderr, "DBG_SCORE_DUMP: wrote %s\n", abs_path);
+    } else {
+        std::fprintf(stderr, "DBG_SCORE_DUMP: wrote %s\n", dbg_score_dump_path_.c_str());
+    }
+    std::fflush(stderr);
 }
 
 // TEMP (expert-stream debug): the per-layer VRAM fill (removed before the
@@ -1227,6 +1868,17 @@ void llama_moe_tier::request_fill_and_wait() {
     std::unique_lock<std::mutex> lock(mu_);
     cv_.wait(lock, [this] {
         return fill_done_.load(std::memory_order_acquire) ||
+               !running_.load(std::memory_order_acquire);
+    });
+}
+
+void llama_moe_tier::wait_flush() {
+    if (!thread_.joinable()) {
+        return; // the background thread is off (the tests)
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [this] {
+        return flush_done_.load(std::memory_order_acquire) ||
                !running_.load(std::memory_order_acquire);
     });
 }

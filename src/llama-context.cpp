@@ -10,10 +10,15 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-predictor.h"
 #include "llama-moe-stream.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+
+#ifdef KVEX_HOST_ATTN
+#include "kvex-api.h"
+#endif
 
 #include <cinttypes>
 #include <cmath>
@@ -382,6 +387,10 @@ llama_context::llama_context(
     cparams.moe_score_window = params.moe_score_window;
     cparams.moe_hyst_ticks   = params.moe_hyst_ticks;
     cparams.moe_cooldown_s   = params.moe_cooldown_s;
+    cparams.moe_use_strata   = params.moe_use_strata;
+    cparams.moe_strata_adapt_every = params.moe_strata_adapt_every;
+    cparams.moe_strata_decay_factor = params.moe_strata_decay_factor;
+    cparams.moe_strata_min_gain = params.moe_strata_min_gain;
     cparams.moe_no_vram      = params.moe_no_vram;
 
     cparams.kv_host_attn       = params.kv_host_attn;
@@ -621,6 +630,20 @@ llama_context::llama_context(
         // no MOE_FILL op); the no_alloc fit context never transfers, the
         // engine there would only waste its VRAM banks
         if (cparams.moe_stream && !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            // head 184 predictive prefetch: the drafter next to the model turns
+            // the router capture on with MOE_PREDICT=1 (the engine loads the
+            // same file under the same condition; default off, section 76)
+            const char * pred_env = getenv("MOE_PREDICT");
+            if (pred_env != nullptr && (std::string(pred_env) == "1" || std::string(pred_env) == "on") &&
+                    !llama_moe_predictor::find_next_to(model.path, "head184.gguf").empty() &&
+                    model.hparams.n_embd == llama_moe_predictor::dim_tap &&
+                    model.hparams.n_layer() == llama_moe_predictor::n_layer) {
+                cparams.moe_predict = true;
+                for (const int32_t t : llama_moe_predictor::tap_layers) {
+                    cparams.moe_predict_layer[(size_t) t] = true;
+                }
+                LLAMA_LOG_INFO("%s: head184.gguf next to the model: the MoE router capture is on\n", __func__);
+            }
             if (!model.moe_expert_index) {
                 throw std::runtime_error("llama_context: --moe-stream requires a model with streamed MoE expert weights (the expert index)");
             }
@@ -2112,6 +2135,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    // head 184: the last single-token ubatch (the capture row for the drafter)
+    int32_t predict_row   = -1;
+    int32_t predict_token = -1;
+    bool    predict_row_valid = false; // the row captured a full set (n_outputs > 0)
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2258,6 +2286,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
         extract_moe_predict(res, n_tokens_prev, ubatch.n_tokens);
 
+        // head 184: remember the single-token ubatch (the decode step); the
+        // drafter is fed after the loop, when the extraction has settled
+        if (ubatch.n_tokens == 1) {
+            predict_row   = (int32_t) n_tokens_prev;
+            predict_token = (int32_t) ubatch.token[0];
+            // the last layer's tap and stats ride the output crop: a ubatch
+            // with no output token leaves them stale, the row is not a full capture
+            predict_row_valid = (n_outputs > 0);
+        }
+
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
         {
@@ -2298,6 +2336,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // head 184 predictive prefetch: feed the capture row to the drafter (the
+    // worker runs the forward, the main thread never waits)
+    if (moe_stream && predict_row >= 0 && predict_row_valid && moe_stream->predict_on()) {
+        const float * tap_rows[llama_moe_predictor::n_taps];
+        const float * stat_rows[llama_moe_predictor::n_layer];
+        bool capture_ok = true;
+        for (int32_t q = 0; q < llama_moe_predictor::n_taps; ++q) {
+            const size_t il = (size_t) llama_moe_predictor::tap_layers[q];
+            tap_rows[q] = (il < moe_predict_inp.size() && moe_predict_inp[il].has_data())
+                ? moe_predict_inp[il].data + (size_t) predict_row * model.hparams.n_embd
+                : nullptr;
+            capture_ok = capture_ok && tap_rows[q] != nullptr;
+        }
+        for (size_t l = 0; l < (size_t) llama_moe_predictor::n_layer; ++l) {
+            stat_rows[l] = (l < moe_predict_stats.size() && moe_predict_stats[l].has_data())
+                ? moe_predict_stats[l].data + (size_t) predict_row * 5
+                : nullptr;
+            capture_ok = capture_ok && stat_rows[l] != nullptr;
+        }
+        if (capture_ok) {
+            moe_stream->predict_capture(tap_rows, stat_rows, predict_token);
+        }
+    }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
@@ -2602,16 +2664,19 @@ bool llama_context::extract_moe_predict(const llm_graph_result * res, size_t tok
                 const size_t row_floats = t->ne[0];
                 GGML_ASSERT(nfloats % row_floats == 0);
 
+                // the last layer's tap rides on the output-cropped rows (crop_before_nextn):
+                // a ubatch with no output token has 0 rows there, nothing to capture
                 const size_t n_rows = nfloats / row_floats;
-                GGML_ASSERT(n_rows > 0 && n_rows <= n_tokens);
+                GGML_ASSERT(n_rows <= n_tokens);
+                if (n_rows > 0) {
+                    const size_t dst_offset = token_offset * row_floats;
+                    GGML_ASSERT(dst_offset + nfloats <= moe_predict_inp[il].size);
 
-                const size_t dst_offset = token_offset * row_floats;
-                GGML_ASSERT(dst_offset + nfloats <= moe_predict_inp[il].size);
-
-                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-                GGML_ASSERT(backend != nullptr);
-                ggml_backend_tensor_get_async(backend, t, moe_predict_inp[il].data + dst_offset, 0, nbytes);
-                extracted = true;
+                    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    GGML_ASSERT(backend != nullptr);
+                    ggml_backend_tensor_get_async(backend, t, moe_predict_inp[il].data + dst_offset, 0, nbytes);
+                    extracted = true;
+                }
             }
         }
 
@@ -2623,16 +2688,18 @@ bool llama_context::extract_moe_predict(const llm_graph_result * res, size_t tok
                 const size_t row_floats = 5;
                 GGML_ASSERT(nfloats % row_floats == 0);
 
+                // same crop as the tap above: 0 rows when the ubatch has no output token
                 const size_t n_rows = nfloats / row_floats;
-                GGML_ASSERT(n_rows > 0 && n_rows <= n_tokens);
+                GGML_ASSERT(n_rows <= n_tokens);
+                if (n_rows > 0) {
+                    const size_t dst_offset = token_offset * row_floats;
+                    GGML_ASSERT(dst_offset + nfloats <= moe_predict_stats[il].size);
 
-                const size_t dst_offset = token_offset * row_floats;
-                GGML_ASSERT(dst_offset + nfloats <= moe_predict_stats[il].size);
-
-                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-                GGML_ASSERT(backend != nullptr);
-                ggml_backend_tensor_get_async(backend, t, moe_predict_stats[il].data + dst_offset, 0, nbytes);
-                extracted = true;
+                    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    GGML_ASSERT(backend != nullptr);
+                    ggml_backend_tensor_get_async(backend, t, moe_predict_stats[il].data + dst_offset, 0, nbytes);
+                    extracted = true;
+                }
             }
         }
     }
@@ -2906,7 +2973,8 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.reserve = true;
 
     res->reset();
 
@@ -4311,6 +4379,10 @@ llama_context_params llama_context_default_params() {
         /*.moe_score_window            =*/ 300.0,
         /*.moe_hyst_ticks              =*/ 3,
         /*.moe_cooldown_s              =*/ 30.0,
+        /*.moe_use_strata              =*/ false,
+        /*.moe_strata_adapt_every      =*/ 40,
+        /*.moe_strata_decay_factor     =*/ 0.3,
+        /*.moe_strata_min_gain         =*/ 1.2,
         /*.moe_no_vram                 =*/ false,
         /*.kv_host_block_size          =*/ 1024,
         /*.kv_host_attn                =*/ false,
@@ -4643,6 +4715,18 @@ bool llama_context::dump_moe_debug(const char * path) {
 
 bool llama_dump_moe_debug(llama_context * ctx, const char * path) {
     return ctx->dump_moe_debug(path);
+}
+
+bool llama_context::moe_stats(llama_moe_stats & st) const {
+    if (moe_stream == nullptr) {
+        return false;
+    }
+    moe_stream->get_stats(st);
+    return true;
+}
+
+bool llama_get_moe_stats(llama_context * ctx, llama_moe_stats * out) {
+    return ctx->moe_stats(*out);
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
@@ -4978,6 +5062,11 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
+#ifdef KVEX_HOST_ATTN
+    // T1: count the tokens of this batch (prompt chunks + decode steps) so the
+    // byte-counter JSON carries the exact token count for the bytes/token gates
+    kvex_byte_counter_add_tokens(batch.n_tokens);
+#endif
     const int ret = ctx->decode(batch);
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
@@ -5055,7 +5144,13 @@ void llama_opt_epoch(
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
-        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        case LLAMA_PROCESS_TYPE_DECODE:
+#ifdef KVEX_HOST_ATTN
+            // T1: the embedded server decodes through this entry point, not
+            // llama_decode, so count the tokens here as well
+            kvex_byte_counter_add_tokens(batch->tokens.size());
+#endif
+            return ctx->decode(*batch);
     }
     return -1;
 }

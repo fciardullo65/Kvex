@@ -15,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <cinttypes>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -1234,6 +1235,7 @@ struct kvex_balance_dev {
     size_t layers = 0; // assigned slots (blk layers + the output slot)
     size_t base   = 0; // bytes of the assigned slots (weights + main KV pools)
     size_t pools  = 0; // main KV pool bytes among the assigned slots
+    size_t mmproj = 0; // estimated bytes of the multimodal projection model on this device
     int64_t extra = 0; // net bytes from the MTP move and the draft pool
 };
 
@@ -1244,7 +1246,7 @@ static std::vector<size_t> kvex_balance_solve(
         const std::vector<size_t> & slot_pool,
         int i_gpu_start, int act_gpu_layers,
         size_t f_tgt, int64_t mtp_weights, int64_t draft_pool,
-        size_t mtp, size_t extra_per_dev) {
+        size_t mtp, size_t extra_per_dev, size_t n_pinned) {
     const size_t n = d.size();
     const size_t tail = n - 1; // the split puts the tail slots (nextn layers, output) on the last device
 
@@ -1252,8 +1254,11 @@ static std::vector<size_t> kvex_balance_solve(
         // the F16 materialization buffer is a fixed cost of every device
         e.extra = (int64_t) extra_per_dev;
     }
-    d[mtp].extra += mtp_weights + draft_pool;
+    // the MTP block and the output live on the MTP device; the tail device's base includes them,
+    // so when the MTP device is not the tail the bytes move through the extra accounting
+    d[mtp].extra += draft_pool;
     if (tail != mtp) {
+        d[mtp].extra += mtp_weights;
         d[tail].extra -= mtp_weights;
     }
 
@@ -1263,6 +1268,8 @@ static std::vector<size_t> kvex_balance_solve(
         prefix[(size_t) k + 1] = prefix[(size_t) k] + (int64_t) slot[(size_t) i_gpu_start + (size_t) k];
     }
 
+    // the tail device keeps the pinned slots (nextn layers + output)
+    const size_t m_max = (size_t) act_gpu_layers - std::min(n_pinned, (size_t) act_gpu_layers);
     int64_t cum_target = 0;
     size_t cum_slots = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -1273,7 +1280,7 @@ static std::vector<size_t> kvex_balance_solve(
         // target base bytes of device i: the final free must be f_tgt on every device
         cum_target += std::max<int64_t>(0, (int64_t) d[i].free - (int64_t) f_tgt - d[i].extra);
         size_t m = cum_slots;
-        while (m < (size_t) act_gpu_layers && prefix[m] < cum_target) {
+        while (m < m_max && prefix[m] < cum_target) {
             ++m;
         }
         counts[i] = m - cum_slots;
@@ -1287,6 +1294,101 @@ static std::vector<size_t> kvex_balance_solve(
         d[i].pools  = 0;
         for (size_t k = 0; k < counts[i]; ++k) {
             d[i].pools += slot_pool[(size_t) i_gpu_start + off + k];
+        }
+        off += counts[i];
+    }
+    return counts;
+}
+
+// the per-device slot counts that maximize the smallest "free VRAM per full-ctx pool byte" ratio:
+// every device reaches the pool exhaust at the same context, so the RAM spill starts everywhere at
+// once. the pools grow on demand and spill to RAM (no cap), so this is the dynamic-regime objective
+static std::vector<size_t> kvex_balance_solve_proportional(
+        std::vector<kvex_balance_dev> & d,
+        const std::vector<size_t> & slot,
+        const std::vector<size_t> & slot_pool,
+        int i_gpu_start, int act_gpu_layers,
+        int64_t mtp_weights, int64_t draft_pool,
+        size_t mtp, size_t extra_per_dev, size_t n_pinned) {
+    const size_t n = d.size();
+    const size_t tail = n - 1;
+
+    for (auto & e : d) {
+        // the F16 materialization buffer is a fixed cost of every device
+        e.extra = (int64_t) extra_per_dev;
+    }
+    // the MTP block and the output live on the MTP device; the tail device's base includes them,
+    // so when the MTP device is not the tail the bytes move through the extra accounting
+    d[mtp].extra += draft_pool;
+    if (tail != mtp) {
+        d[mtp].extra += mtp_weights;
+        d[tail].extra -= mtp_weights;
+    }
+
+    // prefix sums of the static bytes (weights + SSM state) and of the full-ctx pool demand
+    const size_t act = (size_t) act_gpu_layers;
+    std::vector<int64_t> pref_static(act + 1, 0);
+    std::vector<int64_t> pref_pool(act + 1, 0);
+    for (size_t k = 0; k < act; ++k) {
+        const size_t il = (size_t) i_gpu_start + k;
+        pref_static[k + 1] = pref_static[k] + (int64_t) (slot[il] - slot_pool[il]);
+        pref_pool[k + 1]   = pref_pool[k]   + (int64_t) slot_pool[il];
+    }
+
+    // dp[i * (act + 1) + k]: best min-ratio after placing the first k slots on devices 0..i-1
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> dp((n + 1) * (act + 1), -inf);
+    std::vector<int64_t> back((n + 1) * (act + 1), -1);
+    auto & DP = [&](size_t i, size_t k) -> double & { return dp[i * (act + 1) + k]; };
+    DP(0, 0) = inf;
+
+    const size_t pinned = std::min(n_pinned, act);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t k = 0; k <= act; ++k) {
+            if (DP(i, k) == -inf) {
+                continue;
+            }
+            // the tail device keeps the pinned slots (nextn layers + output)
+            const size_t k_begin = (i + 1 == n) ? std::min(k + pinned, act + 1) : k;
+            for (size_t k2 = k_begin; k2 <= act; ++k2) {
+                // d[i].free already accounts for the mmproj estimate
+                const int64_t budget = (int64_t) d[i].free - d[i].extra
+                                     - (pref_static[k2] - pref_static[k]);
+                if (budget < 0) {
+                    continue; // the static part does not fit on this device
+                }
+                const int64_t pool = pref_pool[k2] - pref_pool[k];
+                const double ratio = pool > 0 ? (double) budget / (double) pool : inf;
+                const double cand = std::min(DP(i, k), ratio);
+                if (cand > DP(i + 1, k2)) {
+                    DP(i + 1, k2) = cand;
+                    back[(i + 1) * (act + 1) + k2] = (int64_t) k;
+                }
+            }
+        }
+    }
+
+    if (DP(n, act) == -inf) {
+        return {}; // no assignment leaves the static footprint inside the free VRAM
+    }
+
+    // backtrack the slot counts
+    std::vector<size_t> counts(n, 0);
+    size_t k = act;
+    for (size_t i = n; i-- > 0;) {
+        const int64_t pk = back[(i + 1) * (act + 1) + k];
+        counts[i] = k - (size_t) pk;
+        k = (size_t) pk;
+    }
+
+    size_t off = 0;
+    for (size_t i = 0; i < n; ++i) {
+        d[i].layers = counts[i];
+        d[i].base   = (size_t) ((pref_static[off + counts[i]] - pref_static[off])
+                              + (pref_pool[off + counts[i]] - pref_pool[off]));
+        d[i].pools  = 0;
+        for (size_t kk = 0; kk < counts[i]; ++kk) {
+            d[i].pools += slot_pool[(size_t) i_gpu_start + off + kk];
         }
         off += counts[i];
     }
@@ -1394,7 +1496,7 @@ void common_kvex_balance_vram(common_params & params,
             LOG_WRN("%s: device %s has no usable memory, keeping the default split\n", __func__, ggml_backend_dev_name(dev));
             return;
         }
-        d.push_back({dev, free, total, 0, 0, 0, 0});
+        d.push_back({dev, free, total, 0, 0, 0, 0, 0});
         if (free > d[mtp].free) {
             mtp = d.size() - 1;
         }
@@ -1403,6 +1505,24 @@ void common_kvex_balance_vram(common_params & params,
     const size_t n = d.size();
     if (n < 2) {
         return;
+    }
+
+    // the mmproj model loads on its own device after the split is decided: count the server's
+    // estimate against that device so the balance leaves room for it (the MTP choice above uses
+    // the raw free VRAM, the mmproj is not resident yet at that point)
+    for (const auto & kv : params.mmproj_mem_usage) {
+        for (auto & e : d) {
+            if (e.dev == kv.first) {
+                e.mmproj = kv.second;
+                e.free   = e.free > kv.second ? e.free - kv.second : 0;
+                LOG_INF("%s: mmproj estimate %zu MiB on %s\n", __func__, kv.second / 1048576, ggml_backend_dev_name(e.dev));
+                break;
+            }
+        }
+    }
+    total_free = 0;
+    for (const auto & e : d) {
+        total_free += e.free;
     }
 
     struct gguf_init_params gguf_params = {
@@ -1552,10 +1672,17 @@ void common_kvex_balance_vram(common_params & params,
         return;
     }
 
+    // the loader loads the MTP block only when it is requested: --spec-type draft-mtp sets
+    // mparams.load_mtp, without it the nextn tensors are skipped and their bytes must not
+    // be counted; granite-switch has a router instead of an MTP
+    const int n_mtp_first = n_layer_all - n_layer_nextn;
+    const bool mtp_loaded = mparams.load_mtp && n_layer_nextn > 0
+                         && n_mtp_first >= i_gpu_start && arch != "graniteswitch";
+
     std::vector<size_t> slot((size_t) n_layer_all + 1, 0);
     std::vector<size_t> slot_pool((size_t) n_layer_all + 1, 0);
     for (int il = 0; il < n_layer_all; ++il) {
-        slot[(size_t) il] = layer_bytes[(size_t) il];
+        slot[(size_t) il] = (mtp_loaded || il < n_mtp_first) ? layer_bytes[(size_t) il] : 0;
         if (il < n_layer) {
             if (is_attn[(size_t) il]) {
                 // the main cache pools only the attn layers of the main block
@@ -1570,11 +1697,10 @@ void common_kvex_balance_vram(common_params & params,
     slot[(size_t) n_layer_all] = output_bytes;
 
     // the model loader moves the MTP block (nextn layers + output) to the device with the most
-    // free VRAM and the draft pool follows it; granite-switch has a router, not an MTP
+    // free VRAM and the draft pool follows it, but only when the MTP block is loaded
     int64_t mtp_weights = 0;
     int64_t draft_pool  = 0;
-    const int n_mtp_first = n_layer_all - n_layer_nextn;
-    if (n_layer_nextn > 0 && n_mtp_first >= i_gpu_start && arch != "graniteswitch") {
+    if (mtp_loaded) {
         for (int il = n_mtp_first; il < n_layer_all; ++il) {
             mtp_weights += (int64_t) layer_bytes[(size_t) il];
         }
@@ -1608,35 +1734,66 @@ void common_kvex_balance_vram(common_params & params,
         }
     }
 
-    int64_t total_bytes = draft_pool;
+    // the KV pools grow on demand and spill to RAM when the VRAM runs out (no cap), so only the
+    // static footprint must fit: weights + SSM state + MTP + draft pool + F16 buffers
+    int64_t total_static = (int64_t) draft_pool;
     for (int il = i_gpu_start; il < i_gpu_start + act_gpu_layers; ++il) {
-        total_bytes += (int64_t) slot[(size_t) il];
+        total_static += (int64_t) (slot[(size_t) il] - slot_pool[(size_t) il]);
     }
     const int64_t total_f16 = (int64_t) n * (int64_t) f16_buf;
-    if (total_bytes + total_f16 >= (int64_t) total_free) {
-        LOG_WRN("%s: the model with the KV pools and the F16 buffers (%.2f GiB) does not fit the free VRAM (%.2f GiB), keeping the default split\n",
-                __func__, (double) (total_bytes + total_f16) / 1073741824.0, (double) total_free / 1073741824.0);
+    if (total_static + total_f16 >= (int64_t) total_free) {
+        LOG_WRN("%s: the static footprint with the F16 buffers (%.2f GiB) does not fit the free VRAM (%.2f GiB), keeping the default split\n",
+                __func__, (double) (total_static + total_f16) / 1073741824.0, (double) total_free / 1073741824.0);
         return;
     }
-    const size_t f_tgt = (size_t) ((total_free - (size_t) total_bytes - (size_t) total_f16) / n);
 
-    kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp, f16_buf);
+    // the pinned slots (nextn layers + output) stay on the tail device in the split bookkeeping
+    size_t n_pinned = 1;
+    if (mtp_loaded) {
+        n_pinned = (size_t) n_layer_nextn + 1;
+    }
+
+    size_t pool_total = 0;
+    for (int il = i_gpu_start; il < i_gpu_start + act_gpu_layers; ++il) {
+        pool_total += slot_pool[(size_t) il];
+    }
+
+    if (pool_total > 0) {
+        // dynamic regime: equalize the pool exhaust context on every device (same spill point)
+        auto counts = kvex_balance_solve_proportional(d, slot, slot_pool, i_gpu_start, act_gpu_layers,
+                mtp_weights, draft_pool, mtp, f16_buf, n_pinned);
+        if (counts.empty()) {
+            LOG_WRN("%s: no split leaves the static footprint inside the free VRAM, keeping the default split\n", __func__);
+            return;
+        }
+    } else {
+        // no dense pool: equalize the free VRAM
+        const size_t f_tgt = (size_t) ((total_free - (size_t) total_static - (size_t) total_f16) / n);
+        kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp, f16_buf, n_pinned);
+    }
 
     // write the per-device layer counts: the model loader normalizes them and assigns contiguous blocks
     for (size_t i = 0; i < n; ++i) {
         params.tensor_split[i] = (float) d[i].layers;
     }
 
-    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, F16 %zu MiB per device, SSM %zu MiB per DeltaNet layer, dense pool %s):\n",
+    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, F16 %zu MiB per device, SSM %zu MiB per DeltaNet layer, dense pool %s, objective %s):\n",
             __func__, kv_size, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v), n_stream,
-            kv_layer / 1048576, f16_buf / 1048576, ssm_layer / 1048576, pool_layer > 0 ? "on" : "off");
+            kv_layer / 1048576, f16_buf / 1048576, ssm_layer / 1048576, pool_layer > 0 ? "on" : "off",
+            pool_total > 0 ? "equalize the pool exhaust context" : "equalize the free VRAM");
     size_t off = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t free_expected = (int64_t) d[i].free - (int64_t) d[i].base - d[i].extra;
         const std::string range = d[i].layers > 0
             ? std::to_string(i_gpu_start + (int) off) + ".." + std::to_string(i_gpu_start + (int) off + (int) d[i].layers - 1)
             : "none";
-        LOG_INF("%s:   %s: %zu MiB total, %zu MiB free, %zu slots (%s), weights %zu MiB, pools %zu MiB, mtp %lld MiB -> %lld MiB free expected\n",
+        std::string cover = "n/a";
+        if (d[i].pools > 0) {
+            const double frac = (double) ((int64_t) d[i].free - d[i].extra
+                                        - ((int64_t) d[i].base - (int64_t) d[i].pools)) / (double) d[i].pools;
+            cover = std::to_string((long long) (frac * 100.0)) + "%";
+        }
+        LOG_INF("%s:   %s: %zu MiB total, %zu MiB free, %zu slots (%s), weights %zu MiB, pools %zu MiB, mtp %lld MiB, mmproj %zu MiB -> %lld MiB free expected, pools fit %s of the ctx\n",
                 __func__,
                 ggml_backend_dev_name(d[i].dev),
                 d[i].total / 1048576,
@@ -1646,7 +1803,9 @@ void common_kvex_balance_vram(common_params & params,
                 (d[i].base - d[i].pools) / 1048576,
                 d[i].pools / 1048576,
                 (long long) (d[i].extra / 1048576),
-                (long long) (free_expected / 1048576));
+                d[i].mmproj / 1048576,
+                (long long) (free_expected / 1048576),
+                cover.c_str());
         off += d[i].layers;
     }
     if (mtp_weights > 0) {

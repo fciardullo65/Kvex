@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: llama_moe_stats
 
 #include <string>
 #include <unordered_set>
@@ -616,6 +617,11 @@ struct server_task_result_metrics : server_task_result {
     int n_tasks_deferred = 0;
 
     server_metrics metrics;
+
+    // the MoE stream stats captured with the metrics (the monitor endpoint);
+    // has_moe is false when the context has no MoE stream
+    llama_moe_stats moe{};
+    bool has_moe = false;
 
     virtual json to_json() override;
 

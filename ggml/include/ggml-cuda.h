@@ -42,6 +42,15 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
+// expert-stream leva D: the decode dispatch kernel entry (the GPU hit/miss
+// decision). The MoE stream engine resolves it through GetProcAddress (the
+// core library does not link the backend DLL) and launches it on the compute
+// stream. The caller thread must have the layer's device current (the
+// GGML_OP_MOE_FILL hook sets it before the engine runs). k <= 1024.
+GGML_BACKEND_API void ggml_cuda_moe_dispatch_launch(
+        void * stream, const int32_t * sel, const int32_t * map,
+        int32_t * ids_out, int32_t * miss, int k, int n_expert, int n_rows);
+
 #ifdef  __cplusplus
 }
 #endif

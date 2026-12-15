@@ -2,11 +2,13 @@
 
 #include "llama-impl.h"
 #include "llama-cparams.h"
+#include "llama-ext.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-index.h"
 #include "llama-moe-ram.h"
 #include "llama-moe-loader.h"
+#include "llama-moe-predictor.h"
 #include "llama-moe-tier.h"
 
 #include <algorithm>
@@ -14,8 +16,10 @@
 #include <chrono>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -71,6 +75,17 @@ struct state {
     int (*p_mallochost)(void **, size_t, unsigned) = nullptr;
     int (*p_freehost)(void *) = nullptr;
     int (*p_memsetd8async)(void *, unsigned, size_t, void *) = nullptr;
+    // the event API (leva D): the per-layer miss notification (the event fires
+    // when the stream passes the dispatch kernel, the host waits on it)
+    int (*p_eventcreate)(void **, unsigned) = nullptr;
+    int (*p_eventrecord)(void *, void *) = nullptr;
+    int (*p_eventsync)(void *) = nullptr;
+    int (*p_eventdestroy)(void *) = nullptr;
+    // the dispatch kernel launch (leva D): the ggml-cuda export, resolved from
+    // the loaded backend DLL (the core library does not link it); null when
+    // the export is absent (the GPU dispatch stays off)
+    void (*p_dispatch)(void *, const int32_t *, const int32_t *, int32_t *, int32_t *, int, int, int) = nullptr;
+    HMODULE cuda_backend_lib = nullptr;
     // the error reporting exports (absent in the very old drivers; their
     // absence only degrades the failure message, never fails the init)
     int (*p_errname)(int, const char **) = nullptr;
@@ -82,6 +97,7 @@ struct state {
         ggml_backend_t backend = nullptr;
         void * stream = nullptr; // the copy stream
         void * ctx = nullptr;    // the retained primary context
+        void * event = nullptr;  // leva D: the dispatch miss-notification event
         std::mutex mu;
         std::map<void *, ggml_backend_buffer_t> bufs; // the region buffers
     };
@@ -128,6 +144,10 @@ static bool resolve(state & st) {
     st.p_mallochost        = (int (*)(void **, size_t, unsigned)) GetProcAddress(st.lib, "cuMemHostAlloc");
     st.p_freehost          = (int (*)(void *)) GetProcAddress(st.lib, "cuMemFreeHost");
     st.p_memsetd8async     = (int (*)(void *, unsigned, size_t, void *)) GetProcAddress(st.lib, "cuMemsetD8Async");
+    st.p_eventcreate       = (int (*)(void **, unsigned)) GetProcAddress(st.lib, "cuEventCreate");
+    st.p_eventrecord       = (int (*)(void *, void *)) GetProcAddress(st.lib, "cuEventRecord");
+    st.p_eventsync         = (int (*)(void *)) GetProcAddress(st.lib, "cuEventSynchronize");
+    st.p_eventdestroy      = (int (*)(void *)) GetProcAddress(st.lib, "cuEventDestroy");
     {
         struct ep { const char * name; void * p; };
         const ep ep_list[] = {
@@ -145,6 +165,10 @@ static bool resolve(state & st) {
             {"cuMemHostAlloc", (void *) st.p_mallochost},
             {"cuMemFreeHost", (void *) st.p_freehost},
             {"cuMemsetD8Async", (void *) st.p_memsetd8async},
+            {"cuEventCreate", (void *) st.p_eventcreate},
+            {"cuEventRecord", (void *) st.p_eventrecord},
+            {"cuEventSynchronize", (void *) st.p_eventsync},
+            {"cuEventDestroy", (void *) st.p_eventdestroy},
         };
         for (const auto & e : ep_list) {
             if (e.p == nullptr) {
@@ -163,6 +187,19 @@ static bool resolve(state & st) {
     // check above
     st.p_errname   = (int (*)(int, const char **)) GetProcAddress(st.lib, "cuGetErrorName");
     st.p_errstring = (int (*)(int, const char **)) GetProcAddress(st.lib, "cuGetErrorString");
+    // leva D: the dispatch kernel launch, resolved from the loaded ggml-cuda
+    // DLL (a ggml.dll import, loaded for the whole process; LoadLibraryA only
+    // bumps its refcount). The absence only disables the GPU dispatch (the
+    // old path stays), never fails the init
+    st.cuda_backend_lib = LoadLibraryA("ggml-cuda.dll");
+    if (st.cuda_backend_lib != nullptr) {
+        st.p_dispatch = (void (*)(void *, const int32_t *, const int32_t *, int32_t *, int32_t *, int, int, int))
+                GetProcAddress(st.cuda_backend_lib, "ggml_cuda_moe_dispatch_launch");
+        if (st.p_dispatch == nullptr) {
+            FreeLibrary(st.cuda_backend_lib);
+            st.cuda_backend_lib = nullptr;
+        }
+    }
     return true;
 }
 
@@ -419,12 +456,110 @@ static bool host_func(void * user, int32_t dev, void * stream, void (*fn)(void *
     return rc == 0;
 }
 
+// leva D: the map H2D on an explicit stream (the compute stream: ordered with
+// the dispatch kernel and the hit subgraph of the same stream). The host
+// source is the shadow slice (pageable): the driver stages it, the source is
+// free when the call returns
+static bool memcpy_to_device(void * user, int32_t dev, void * dst, const void * src, size_t bytes, void * stream) {
+    state & st = *(state *) user;
+    if (st.devs.empty() || dev < 0 || dev >= (int32_t) st.devs.size()) {
+        return false;
+    }
+    state::per_dev & d = *st.devs[dev];
+    if (!set_ctx(d)) {
+        return false;
+    }
+    const int rc = st.p_memcpyhtodasync(dst, src, bytes, stream);
+    if (rc != 0) {
+        cu_report(st, "memcpy_to_device cuMemcpyHtoDAsync", rc);
+    }
+    return rc == 0;
+}
+
+// leva D: the dispatch kernel launch (the ggml-cuda export, resolved at init;
+// false when the export is absent). The caller thread must have the layer's
+// device current (the MOE_FILL hook sets it right before the engine runs)
+static bool dispatch_available(void * user) {
+    const state & st = *(state *) user;
+    return st.p_dispatch != nullptr;
+}
+
+static bool dispatch_launch(void * user, int32_t dev, void * stream, const int32_t * sel,
+                            const int32_t * map, int32_t * ids_out, int32_t * miss, int k, int n_expert, int n_rows) {
+    state & st = *(state *) user;
+    if (st.p_dispatch == nullptr || st.devs.empty() || dev < 0 || dev >= (int32_t) st.devs.size()) {
+        return false;
+    }
+    state::per_dev & d = *st.devs[dev];
+    if (!set_ctx(d)) {
+        return false;
+    }
+    st.p_dispatch(stream, sel, map, ids_out, miss, k, n_expert, n_rows);
+    return true;
+}
+
+// leva D: the dispatch event (the per-device event of init). The record puts
+// it on the compute stream; the wait returns when the stream passes it (the
+// misses known, the hit subgraph not started yet)
+static bool event_record(void * user, int32_t dev, void * stream) {
+    state & st = *(state *) user;
+    if (st.devs.empty() || dev < 0 || dev >= (int32_t) st.devs.size()) {
+        return false;
+    }
+    state::per_dev & d = *st.devs[dev];
+    if (!set_ctx(d)) {
+        return false;
+    }
+    const int rc = st.p_eventrecord(d.event, stream);
+    if (rc != 0) {
+        cu_report(st, "event_record cuEventRecord", rc);
+    }
+    return rc == 0;
+}
+
+// leva D: the stream sync (the MOE_GPU_SYNC probe drains the stream up to
+// the dispatch kernel to read the ids back before the subgraph reads them)
+static bool stream_sync(void * user, int32_t dev, void * stream) {
+    state & st = *(state *) user;
+    if (st.devs.empty() || dev < 0 || dev >= (int32_t) st.devs.size()) {
+        return false;
+    }
+    state::per_dev & d = *st.devs[dev];
+    if (!set_ctx(d)) {
+        return false;
+    }
+    const int rc = st.p_streamsync(stream);
+    if (rc != 0) {
+        cu_report(st, "stream_sync cuStreamSynchronize", rc);
+    }
+    return rc == 0;
+}
+
+static bool event_wait(void * user, int32_t dev) {
+    state & st = *(state *) user;
+    if (st.devs.empty() || dev < 0 || dev >= (int32_t) st.devs.size()) {
+        return false;
+    }
+    state::per_dev & d = *st.devs[dev];
+    if (!set_ctx(d)) {
+        return false;
+    }
+    const int rc = st.p_eventsync(d.event);
+    if (rc != 0) {
+        cu_report(st, "event_wait cuEventSynchronize", rc);
+    }
+    return rc == 0;
+}
+
 // the failure cleanup of a partially initialized state
 static void cleanup(state & st) {
     for (auto & dev_ptr : st.devs) {
         if (dev_ptr != nullptr) {
             if (dev_ptr->stream != nullptr && dev_ptr->ctx != nullptr) {
                 st.p_ctxsetcurrent(dev_ptr->ctx);
+                if (dev_ptr->event != nullptr) {
+                    st.p_eventdestroy(dev_ptr->event);
+                }
                 st.p_streamdestroy(dev_ptr->stream);
             }
             if (dev_ptr->ctx != nullptr) {
@@ -433,6 +568,10 @@ static void cleanup(state & st) {
             delete dev_ptr;
             dev_ptr = nullptr;
         }
+    }
+    if (st.cuda_backend_lib != nullptr) {
+        FreeLibrary(st.cuda_backend_lib);
+        st.cuda_backend_lib = nullptr;
     }
     if (st.lib != nullptr) {
         FreeLibrary(st.lib);
@@ -498,6 +637,18 @@ static state * init(int32_t n_device, const ggml_backend_t * backends) {
             delete stp;
             return nullptr;
         }
+        // leva D: the dispatch miss-notification event (created once per
+        // device, re-recorded every decode layer)
+        r = stp->p_eventcreate(&dv->event, 0x2u /* CU_EVENT_DISABLE_TIMING */);
+        if (r != 0) {
+            g_err = "cuEventCreate failed for device " + std::to_string(d) + ", CUresult " + std::to_string(r);
+            stp->p_streamdestroy(dv->stream);
+            stp->p_primaryctxrelease(dv->ctx);
+            delete dv;
+            cleanup(*stp);
+            delete stp;
+            return nullptr;
+        }
         stp->devs[d] = dv;
         LLAMA_LOG_INFO("tier_tp::init: device %d: ctx + copy stream ready\n", d);
     }
@@ -512,12 +663,19 @@ static bool shutdown(void * user) {
         if (dv->stream != nullptr && dv->ctx != nullptr) {
             st->p_ctxsetcurrent(dv->ctx);
             st->p_streamsync(dv->stream);
+            if (dv->event != nullptr) {
+                st->p_eventdestroy(dv->event);
+            }
             st->p_streamdestroy(dv->stream);
         }
         if (dv->ctx != nullptr) {
             st->p_primaryctxrelease(dv->ctx);
         }
         delete dv;
+    }
+    if (st->cuda_backend_lib != nullptr) {
+        FreeLibrary(st->cuda_backend_lib);
+        st->cuda_backend_lib = nullptr;
     }
     if (st->lib != nullptr) {
         FreeLibrary(st->lib);
@@ -632,6 +790,8 @@ llama_moe_stream::llama_moe_stream(const llama_model & model, const llama_cparam
     build_index_and_layers();
     build_tier();
     build_scratch();
+    build_gpu_dispatch();
+    build_predictor();
     // the fill handler of the MOE_FILL op (the unified dispatch with the S2 cache)
     fill_handle = llama_moe_fill::register_fill([this](ggml_tensor * dst, void * stream) {
         this->run_layer(dst, dst->src[0], dst->src[1], dst->src[2], (int32_t) dst->op_params[1], stream);
@@ -649,6 +809,15 @@ llama_moe_stream::llama_moe_stream(const llama_model & model, const llama_cparam
 
 llama_moe_stream::~llama_moe_stream() {
     // the dtor must stay defensive about a partially constructed engine
+    // the predictor worker first: it reads the drafter, join before the teardown
+    if (pred_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(pred_mu);
+            pred_running = false;
+        }
+        pred_cv.notify_all();
+        pred_thread.join();
+    }
     if (fill_handle >= 0) {
         llama_moe_fill::unregister_fill(fill_handle);
         fill_handle = -1;
@@ -669,6 +838,7 @@ llama_moe_stream::~llama_moe_stream() {
     stage_free(sel_host);
     stage_free(ids_host);
     stage_free(contrib_host);
+    stage_free(miss_host);
 #if defined(GGML_USE_CUDA) && defined(_WIN32)
     if (staging != nullptr && tier_state != nullptr) {
         tier_tp::ram_free(staging, staging_bytes, tier_state);
@@ -699,6 +869,149 @@ llama_moe_stream::~llama_moe_stream() {
         ggml_free(ctx);
         ctx = nullptr;
     }
+}
+
+// head 184 predictive prefetch (step 2): load the drafter when its GGUF sits
+// next to the model AND MOE_PREDICT=1 (the measured precision is ~4% and the
+// predicted fills pollute the RAM pool, section 76; the path stays for a
+// future retrained head). The context enables the router capture with the
+// same condition, so the two stay in sync. v1: the CPU backend, 4 threads.
+void llama_moe_stream::build_predictor() {
+    const char * pred_env = std::getenv("MOE_PREDICT");
+    if (pred_env == nullptr || (std::string(pred_env) != "1" && std::string(pred_env) != "on")) {
+        return;
+    }
+    const std::string head_path = llama_moe_predictor::find_next_to(model.path, "head184.gguf");
+    if (head_path.empty()) {
+        return;
+    }
+    if (model.hparams.n_embd != llama_moe_predictor::dim_tap ||
+            model.hparams.n_layer() != llama_moe_predictor::n_layer ||
+            (int32_t) model.hparams.n_expert != llama_moe_predictor::n_expert) {
+        LLAMA_LOG_WARN("%s: head184.gguf found but the model geometry does not match "
+                       "(n_embd %d vs %d, n_layer %d vs %d, n_expert %d vs %d): prediction disabled\n",
+                       __func__,
+                       (int) model.hparams.n_embd, (int) llama_moe_predictor::dim_tap,
+                       (int) model.hparams.n_layer(), (int) llama_moe_predictor::n_layer,
+                       (int) model.hparams.n_expert, (int) llama_moe_predictor::n_expert);
+        return;
+    }
+    predictor = std::make_unique<llama_moe_predictor>();
+    if (!predictor->init(head_path, 4)) {
+        predictor.reset();
+        LLAMA_LOG_WARN("%s: failed to init the head 184 predictor: prediction disabled\n", __func__);
+        return;
+    }
+    pred_pending_taps.assign((size_t) llama_moe_predictor::n_taps * llama_moe_predictor::dim_tap, 0.0f);
+    pred_pending_stats.assign((size_t) llama_moe_predictor::nstats, 0.0f);
+    // the pred_source callback (the tier tick, already running) reads
+    // pred_result under pred_mu: the assign takes the same lock (no race with
+    // a tick that fires before the worker starts)
+    {
+        std::lock_guard<std::mutex> lk(pred_mu);
+        pred_result.assign((size_t) llama_moe_predictor::gamma * llama_moe_predictor::n_layer *
+                           llama_moe_predictor::topk, 0);
+        pred_margin.assign((size_t) llama_moe_predictor::gamma * llama_moe_predictor::n_layer, 0.0f);
+    }
+    pred_running = true;
+    pred_thread = std::thread([this]() { pred_worker(); });
+    LLAMA_LOG_INFO("%s: head 184 predictor loaded (%s), the router capture is on, "
+                   "the async worker runs\n", __func__, head_path.c_str());
+}
+
+// the worker: takes the latest job, runs one forward, publishes the top-24
+// result (layout [gamma][n_layer][topk], the step 3 consumer reads it under
+// pred_mu together with pred_result_seq)
+void llama_moe_stream::pred_worker() {
+    std::vector<float> out((size_t) llama_moe_predictor::gamma * llama_moe_predictor::nkeys);
+    while (true) {
+        std::vector<float> taps;
+        std::vector<float> stats;
+        int32_t id_prev = -1;
+        int32_t id_cur  = -1;
+        {
+            std::unique_lock<std::mutex> lk(pred_mu);
+            pred_cv.wait(lk, [this]() { return !pred_running.load() || pred_job_valid; });
+            if (!pred_running.load()) {
+                break;
+            }
+            taps.swap(pred_job_taps);
+            stats.swap(pred_job_stats);
+            id_prev = pred_job_id_prev;
+            id_cur  = pred_job_id_cur;
+            pred_job_valid = false;
+        }
+        if (!predictor->predict(taps.data(), stats.data(), id_prev, id_cur, out.data())) {
+            dbg_predict_fail += 1;
+            continue;
+        }
+        std::vector<int32_t> res((size_t) llama_moe_predictor::gamma * llama_moe_predictor::n_layer *
+                                 llama_moe_predictor::topk);
+        std::vector<float> margins((size_t) llama_moe_predictor::gamma * llama_moe_predictor::n_layer);
+        for (int32_t p = 0; p < llama_moe_predictor::gamma; ++p) {
+            for (int32_t l = 0; l < llama_moe_predictor::n_layer; ++l) {
+                const float * lg = out.data() + (size_t) p * llama_moe_predictor::nkeys +
+                                   (size_t) l * llama_moe_predictor::n_expert;
+                int32_t * rk = res.data() + ((size_t) p * llama_moe_predictor::n_layer + l) *
+                               llama_moe_predictor::topk;
+                llama_moe_predictor::topk_of(lg, llama_moe_predictor::topk, rk);
+                // the confidence proxy: the top1-top2 logit margin (the raw
+                // logits are uncalibrated, the margin is scale-robust)
+                margins[(size_t) p * llama_moe_predictor::n_layer + l] =
+                    (llama_moe_predictor::topk >= 2) ? (lg[rk[0]] - lg[rk[1]]) : 0.0f;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(pred_mu);
+            pred_result = std::move(res);
+            pred_margin = std::move(margins);
+            pred_result_seq += 1;
+        }
+        dbg_predict_done += 1;
+    }
+}
+
+// the main thread side: assemble the row into the pending slot and post the
+// job built from the previous step's pending (the training convention: the
+// prediction of step r uses the capture of step r-1 with the ids (r-1, r))
+void llama_moe_stream::predict_capture(const float * const * tap_rows, const float * const * stat_rows,
+                                       int32_t token) {
+    if (predictor == nullptr) {
+        return;
+    }
+    std::vector<float> taps((size_t) llama_moe_predictor::n_taps * llama_moe_predictor::dim_tap);
+    std::vector<float> stats((size_t) llama_moe_predictor::nstats);
+    for (int32_t q = 0; q < llama_moe_predictor::n_taps; ++q) {
+        if (tap_rows[q] == nullptr) {
+            return; // an incomplete capture: skip the step
+        }
+        std::memcpy(taps.data() + (size_t) q * llama_moe_predictor::dim_tap, tap_rows[q],
+                    (size_t) llama_moe_predictor::dim_tap * sizeof(float));
+    }
+    for (int32_t q = 0; q < llama_moe_predictor::nstats / llama_moe_predictor::n_layer; ++q) {
+        for (int32_t l = 0; l < llama_moe_predictor::n_layer; ++l) {
+            if (stat_rows[l] == nullptr) {
+                return;
+            }
+            // the stat-major order the head was trained on: q * n_layer + l
+            stats[(size_t) q * llama_moe_predictor::n_layer + l] = stat_rows[l][q];
+        }
+    }
+    std::lock_guard<std::mutex> lk(pred_mu);
+    if (pred_pending_valid) {
+        pred_job_taps    = std::move(pred_pending_taps);
+        pred_job_stats   = std::move(pred_pending_stats);
+        pred_job_id_prev = pred_pending_id;
+        pred_job_id_cur  = token;
+        pred_pending_valid = false;
+        pred_job_valid = true;
+        dbg_predict_posted += 1;
+        pred_cv.notify_one();
+    }
+    pred_pending_taps    = std::move(taps);
+    pred_pending_stats   = std::move(stats);
+    pred_pending_id      = token;
+    pred_pending_valid   = true;
 }
 
 void llama_moe_stream::build_index_and_layers() {
@@ -933,6 +1246,55 @@ void llama_moe_stream::build_tier() {
         cfg.tau               = cparams.moe_score_window;
         cfg.hyst_ticks        = cparams.moe_hyst_ticks;
         cfg.cooldown_s        = cparams.moe_cooldown_s;
+        // CUSTOM is the default ranking: the hit counts (not the EMA). The
+        // count turnover (the x0.3 every period, see strata_decay below) is
+        // on. MOE_STRATA=0 (or "off") falls back to the EMA score (the A/B)
+        cfg.use_strata        = true;
+        {
+            const char * st_env = std::getenv("MOE_STRATA");
+            if (st_env != nullptr && (std::string(st_env) == "0" || std::string(st_env) == "off")) {
+                cfg.use_strata = false;
+            }
+        }
+        cfg.strata_adapt_every = cparams.moe_strata_adapt_every;
+        // the window override for the A/B (seconds, the base window before
+        // the churn scaling; MOE_STRATA_ADAPT=120 or 300)
+        const char * sw_env = std::getenv("MOE_STRATA_ADAPT");
+        if (sw_env != nullptr) {
+            const int sw = std::atoi(sw_env);
+            if (sw > 0) {
+                cfg.strata_adapt_every = sw;
+            }
+        }
+        cfg.strata_decay_factor = cparams.moe_strata_decay_factor;
+        cfg.strata_min_gain   = cparams.moe_strata_min_gain;
+        // the count turnover: every strata_decay_period_s every count is
+        // multiplied by 0.3, so the experts no longer accessed leave the VRAM
+        // as fast as possible. MOE_STRATA_DECAY=0 (or "off") disables it
+        cfg.strata_decay          = true;
+        cfg.strata_decay_period_s = 2.0;
+        {
+            const char * sd_env = std::getenv("MOE_STRATA_DECAY");
+            if (sd_env != nullptr &&
+                    (std::string(sd_env) == "0" || std::string(sd_env) == "off")) {
+                cfg.strata_decay = false;
+            }
+        }
+        // the divergence move gate: a layer moves only when its weighted
+        // divergence (the unserved demand over the served demand) reaches the
+        // threshold; MOE_MOVE_DIVERGENCE overrides it. 0.02 = the best measured
+        // value (ctx 16384, 12.87 t/s, 2026-12-13); the curve ctx -> threshold
+        // is being measured (the checkpoint section 91)
+        cfg.move_divergence_threshold = 0.02;
+        {
+            const char * md_env = std::getenv("MOE_MOVE_DIVERGENCE");
+            if (md_env != nullptr) {
+                const double md = std::atof(md_env);
+                if (md >= 0.0) {
+                    cfg.move_divergence_threshold = md;
+                }
+            }
+        }
         cfg.ram_cap_bytes     = ram_cap; // the tier bound: the pool cap (never
                                          // the VRAM budget: the working set is
                                          // larger than the VRAM, a VRAM-sized
@@ -971,6 +1333,34 @@ void llama_moe_stream::build_tier() {
         tier->set_vram_budget_dev(budget_dev.data(), n_dev);
         // TEMP: the memory census (the non-pool overhead attribution)
         tier->dbg_set_census_fn([this] { return build_mem_census(); });
+        // TEMP: the score dump for the offline allocation study (the tick
+        // writes it at stop, in the CWD; removed before the final acceptance)
+        tier->dbg_set_score_dump_path("moe-score-dump.txt");
+        // the predictive prefetch (step 3): the tier tick pulls the latest
+        // prediction. Position 0 is the id_cur token (already decoded when the
+        // job was posted at the end of its step), so it is stale: the useful
+        // positions are 1..gamma-1 (the next tokens). Per layer the top-1 (the
+        // single most likely expert), position-major then layer order (the SPEC
+        // section 5 priority). The expert key = il * n_expert + e (the tier key
+        // space). Self-gating: with the predictor off the seq never advances
+        tier->set_pred_source([this](std::vector<uint32_t> & out, std::vector<float> & conf) {
+            std::lock_guard<std::mutex> lk(pred_mu);
+            if (pred_result.empty() || pred_result_seq == pred_last_seq) {
+                return; // no new prediction
+            }
+            pred_last_seq = pred_result_seq;
+            const int32_t n_expert = (int32_t) model.hparams.n_expert;
+            for (int32_t p = 1; p < llama_moe_predictor::gamma; ++p) {
+                for (int32_t il = 0; il < llama_moe_predictor::n_layer; ++il) {
+                    const int32_t e = pred_result[((size_t) p * llama_moe_predictor::n_layer + il) *
+                                                  llama_moe_predictor::topk];
+                    if (e >= 0 && e < n_expert) {
+                        out.push_back((uint32_t) ((size_t) il * n_expert + e));
+                        conf.push_back(pred_margin[(size_t) p * llama_moe_predictor::n_layer + il]);
+                    }
+                }
+            }
+        });
     }
 
     // the per-layer views over the region rows (the zero-rows base at init;
@@ -1034,13 +1424,17 @@ void llama_moe_stream::build_tier() {
     for (const int64_t b : budget_dev) {
         budget_total += b;
     }
+    // the n_ctx and the threshold in the startup log: every run self-documents
+    // its operating point (the threshold curve attribution)
     LLAMA_LOG_INFO("%s: tier: %d layers, %d experts, tau = %.0f s, hyst = %d ticks, cooldown = %.0f s, "
-                   "RAM cap %.1f MiB%s, VRAM budget %.1f MiB%s (%d devices)\n", __func__,
+                   "RAM cap %.1f MiB%s, VRAM budget %.1f MiB%s (%d devices), "
+                   "n_ctx = %u, move_divergence = %.4f\n", __func__,
                    n_layer, n_expert, cparams.moe_score_window, cparams.moe_hyst_ticks, cparams.moe_cooldown_s,
                    (double) ram->effective_cap() / (1024.0 * 1024.0),
                    cparams.moe_ram_cap > 0 ? "" : " (dynamic, 90% of the pool domain)",
                    (double) budget_total / (1024.0 * 1024.0),
-                   cparams.moe_vram_cap > 0 ? "" : " (free VRAM)", n_dev);
+                   cparams.moe_vram_cap > 0 ? "" : " (free VRAM)", n_dev,
+                   cparams.n_ctx, tier->move_divergence_threshold());
 }
 
 // the per-device scratch of the GPU group: the fixed offsets of the
@@ -1145,12 +1539,6 @@ void llama_moe_stream::build_scratch() {
                          (int) ids_host.pinned + (int) contrib_host.pinned;
     LLAMA_LOG_INFO("%s: the host staging: %d/5 buffers pinned (the async D2H/H2D, no driver staging)\n",
                    __func__, n_pinned);
-    // TEMP (expert-stream debug): the staging pin state on stderr (the INFO
-    // line above is filtered by the default log level; this one is not)
-    std::fprintf(stderr, "MOE_STAGE pinned cur=%d weights=%d sel=%d ids=%d contrib=%d ptrs cur=%p weights=%p sel=%p ids=%p contrib=%p\n",
-                 (int) cur_host.pinned, (int) weights_host.pinned, (int) sel_host.pinned,
-                 (int) ids_host.pinned, (int) contrib_host.pinned,
-                 cur_host.ptr, weights_host.ptr, sel_host.ptr, ids_host.ptr, contrib_host.ptr);
     // the CPU group scratch (the ggml subgraph of one expert key; the max
     // n_ff across the handled layers)
     int32_t n_ff_max = 0;
@@ -1184,6 +1572,101 @@ void llama_moe_stream::build_scratch() {
     if (transient_expert == nullptr) {
         throw std::runtime_error("llama_moe_stream: failed to allocate the transient expert buffer");
     }
+}
+
+// leva D (the GPU dispatch, expert-stream/design/GPU_DISPATCH_DESIGN.md): the
+// one-shot setup behind the MOE_GPU_DISPATCH env gate. The per-device
+// residency maps (the full [n_layer * n_expert] layout, the layers of a device
+// index it by the global il), the host shadow (the H2D source, the deltas of
+// the tier keep it in sync) and the pinned miss list (the kernel writes it
+// straight from the device). Any failure leaves gpu_dispatch false (the old
+// path, logged once)
+void llama_moe_stream::build_gpu_dispatch() {
+#if defined(GGML_USE_CUDA) && defined(_WIN32)
+    if (no_vram || tier == nullptr || tier_state == nullptr) {
+        return;
+    }
+    // leva D is the default decode path; MOE_GPU_DISPATCH=0 (or "off")
+    // disables it (the A/B against the old rdsel path)
+    const char * gd = std::getenv("MOE_GPU_DISPATCH");
+    if (gd != nullptr) {
+        const std::string gv(gd);
+        if (gv == "0" || gv == "off") {
+            return;
+        }
+    }
+    const layer_geom * g = nullptr;
+    for (const auto & lg : layer_geoms) {
+        if (lg.dev >= 0) {
+            g = &lg;
+            break;
+        }
+    }
+    if (g == nullptr) {
+        return; // no MoE layer, the ctor would have thrown
+    }
+    const int32_t k = g->n_expert_used;
+    const uint32_t n_expert = (uint32_t) model.hparams.n_expert;
+    const int32_t n_layer = (int32_t) layer_geoms.size();
+    if (k > 1024) {
+        LLAMA_LOG_ERROR("llama_moe_stream: the GPU dispatch is off: k = %d > 1024 (the kernel block bound)\n", k);
+        return;
+    }
+    if (!tier_tp::dispatch_available(tier_state)) {
+        LLAMA_LOG_ERROR("llama_moe_stream: the GPU dispatch is off: the ggml-cuda launch export is absent\n");
+        return;
+    }
+    // the maps: one buffer per device, the full layout (the contents are
+    // undefined until the first claim H2Ds the zero shadow: map_dirty starts
+    // set, the stream order puts the H2D before any kernel read)
+    const size_t map_bytes = (size_t) n_layer * n_expert * sizeof(int32_t);
+    dev_map_buf.resize(gpu_devices.size());
+    dev_map.assign(gpu_devices.size(), nullptr);
+    for (size_t d = 0; d < gpu_devices.size(); ++d) {
+        dev_map_buf[d].reset(ggml_backend_alloc_buffer(gpu_devices[d].backend, map_bytes));
+        if (!dev_map_buf[d]) {
+            LLAMA_LOG_ERROR("llama_moe_stream: the GPU dispatch is off: the map alloc of device %zu failed\n", d);
+            dev_map_buf.clear();
+            dev_map.assign(gpu_devices.size(), nullptr);
+            return;
+        }
+        dev_map[d] = (char *) ggml_backend_buffer_get_base(dev_map_buf[d].get());
+    }
+    // the miss list: the kernel writes it from the device, so it must be
+    // pinned (UVA); the pageable fallback would be an invalid write
+    stage_init(miss_host, (size_t) k);
+    if (!miss_host.pinned) {
+        LLAMA_LOG_ERROR("llama_moe_stream: the GPU dispatch is off: the miss list is not pinned\n");
+        stage_free(miss_host);
+        dev_map_buf.clear();
+        dev_map.assign(gpu_devices.size(), nullptr);
+        return;
+    }
+    shadow_map.assign((size_t) n_layer * n_expert, 0);
+    map_dirty.assign((size_t) n_layer, 1);
+    gpu_dispatch = true;
+    LLAMA_LOG_INFO("llama_moe_stream: the GPU dispatch is ON (MOE_GPU_DISPATCH): the decode hit/miss on the GPU, the event wait\n");
+#endif
+}
+
+// leva D: drain the layer's delta queue and apply it to the shadow map. The
+// caller holds the layer gate (the claim): the worker cannot move this layer's
+// rows meanwhile, so the drain sees a consistent state. The deltas travel in
+// stream order (the tier emits them when the move is realized); the shadow is
+// the single source of the GPU map (the H2D happens at the next leva D visit,
+// the dirty flag gates it). The gate off: the deltas are discarded (the shadow
+// is unused, the drain keeps the queue bounded)
+void llama_moe_stream::apply_deltas(int32_t il) {
+    std::vector<llama_moe_tier::residency_delta> deltas;
+    tier->drain_deltas(il, deltas);
+    if (!gpu_dispatch || deltas.empty()) {
+        return;
+    }
+    for (const auto & d : deltas) {
+        GGML_ASSERT((size_t) d.key < shadow_map.size());
+        shadow_map[(size_t) d.key] = (d.op == llama_moe_tier::DELTA_ADD) ? d.row : 0;
+    }
+    map_dirty[(size_t) il] = 1;
 }
 
 size_t llama_moe_stream::row_bytes_cb(int32_t il, void * user) {
@@ -1341,7 +1824,9 @@ char * llama_moe_stream::expert_host(uint32_t key) {
         if (dbg_load_hist != nullptr) {
             dbg_load_hist[key].fetch_add(1, std::memory_order_relaxed);
         }
-        if (!loader->load(key)) {
+        // the load with eviction: a full pool drops the coldest RAM resident
+        // instead of failing (the expert would otherwise contribute 0)
+        if (!tier->load_on_demand(key)) {
             LLAMA_LOG_WARN("%s: failed to load expert %u into the RAM pool\n", __func__, key);
             return nullptr;
         }
@@ -1486,8 +1971,396 @@ struct gate_release_arg {
 void llama_moe_stream::gate_release_host(void * ud) {
     gate_release_arg * g = (gate_release_arg *) ud;
     g->self->layer_state[(size_t) g->il].store(LAYER_IDLE, std::memory_order_release);
+    // the layer-done event: the manager recomputes the set and the global
+    // divergence on the freshest scores (the tick deadline is the fallback);
+    // the guard covers the shutdown window (the tier may be gone already)
+    if (g->self->tier != nullptr) {
+        g->self->tier->note_layer_done();
+    }
     delete g;
 }
+
+// TEMP (expert-stream debug): the MMQ probe. The host callback runs when the
+// compute stream reaches it, right after the hit subgraph (the MMQ): it
+// timestamps the GPU completion (now - the enqueue) into the atomic counter. The
+// callback runs on a CUDA worker thread, hence the atomics; it must not call any
+// CUDA API
+struct mmq_arg {
+    llama_moe_stream * self;
+    int64_t t_enq_ns; // the MMQ enqueue (the steady_clock epoch ns)
+};
+void llama_moe_stream::mmq_stamp_host(void * ud) {
+    mmq_arg * a = (mmq_arg *) ud;
+    const int64_t now_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    a->self->dbg_t_mmq_ns.fetch_add((uint64_t) (now_ns - a->t_enq_ns), std::memory_order_relaxed);
+    a->self->dbg_t_mmq_cnt.fetch_add(1, std::memory_order_relaxed);
+    delete a;
+}
+
+#if defined(GGML_USE_CUDA) && defined(_WIN32)
+// leva D (the GPU dispatch, GPU_DISPATCH_DESIGN.md section 4): the decode
+// layer with the GPU hit/miss decision. The map H2D (when the shadow
+// changed) + the dispatch kernel + the D2H copies go on the compute stream,
+// the event fires right after them, and the host builds + enqueues the hit
+// subgraph BEFORE waiting on the event (the host work overlaps the GPU drain;
+// the hits start with no host in the loop). The miss list comes from the
+// pinned buffer; the cpu_group overlaps the hits as today. True when the
+// layer was handled; false when the setup failed (the caller falls back to
+// the old path: the partial enqueue is inert, the old ids H2D overwrites the
+// kernel ids_out write and the miss buffer stays unread)
+bool llama_moe_stream::run_layer_gpu_dispatch(ggml_tensor * moe_out, ggml_tensor * selected_experts,
+                                              ggml_tensor * weights, ggml_tensor * cur,
+                                              int32_t il, void * comp_stream) {
+    const layer_geom & g = layer_geoms[il];
+    const int32_t dev = g.dev;
+    const int32_t k = g.n_expert_used;
+    const int32_t n_embd = g.n_embd;
+    const int32_t n_ff = g.n_ff;
+    const uint32_t T = 1;
+    const uint32_t n_expert = (uint32_t) model.hparams.n_expert;
+    const ggml_backend_t be = gpu_devices[dev].backend;
+
+    auto dbg_ns = [](std::chrono::steady_clock::time_point t0) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto dbg_t_start = std::chrono::steady_clock::now();
+    // leva D debug: the ids probe (MOE_GPU_SYNC, off by default: it drains
+    // the stream per visit and is a diagnostic, never a perf run setting)
+    static const bool dbg_sync = std::getenv("MOE_GPU_SYNC") != nullptr;
+
+    // 1. the delta drain + the shadow apply (the gate is held since the
+    // claim: the worker cannot move this layer's rows meanwhile) + the map
+    // H2D when dirty (the compute stream: ordered with the kernel below).
+    // The shadow source is pageable: the driver stages it, the slice is not
+    // touched until the next claim of this layer (a full token later)
+    auto t_map = std::chrono::steady_clock::now();
+    apply_deltas(il);
+    bool dirty = map_dirty[(size_t) il] != 0;
+    char * map_dev = dev_map[(size_t) dev] + (size_t) il * n_expert * sizeof(int32_t);
+    if (dirty) {
+        if (!tier_tp::memcpy_to_device(tier_state, dev, map_dev,
+                                       shadow_map.data() + (size_t) il * n_expert,
+                                       (size_t) n_expert * sizeof(int32_t), comp_stream)) {
+            return false; // the setup failed: the old path takes the layer
+        }
+        map_dirty[(size_t) il] = 0;
+    }
+    dbg_t_map_ns += dbg_ns(t_map);
+
+    // 2. the D2H of the router outputs (async, no host wait: the event below
+    // covers them; cur is unconditional, the miss is known only after it and
+    // the copy is one slab)
+    auto t_disp = std::chrono::steady_clock::now();
+    ggml_backend_tensor_get_async(be, selected_experts, sel_host.data(), 0, (size_t) k * sizeof(int32_t));
+    ggml_backend_tensor_get_async(be, weights, weights_host.data(), 0, (size_t) k * sizeof(float));
+    ggml_backend_tensor_get_async(be, cur, cur_host.data(), 0, (size_t) n_embd * sizeof(float));
+
+    // 3. the dispatch kernel (the compute stream, after the map H2D): it
+    // fills ids_out (the scratch ids) and the pinned miss list
+    device_scratch & sc = scratch[(size_t) dev];
+    const int32_t n_rows = tier->region(il).n_rows();
+    if (!tier_tp::dispatch_launch(tier_state, dev, comp_stream,
+                                  (const int32_t *) selected_experts->data,
+                                  (const int32_t *) map_dev,
+                                  (int32_t *) (sc.base + sc.off_ids),
+                                  miss_host.ptr, k, (int32_t) n_expert, n_rows)) {
+        return false;
+    }
+    dbg_t_dispatch_ns += dbg_ns(t_disp);
+
+    // 4. the event: it fires when the stream passes it (the misses known,
+    // the hits not started yet)
+    if (!tier_tp::event_record(tier_state, dev, comp_stream)) {
+        return false;
+    }
+
+    // 5. the hit subgraph: the same build as the old path in run_layer, minus
+    // the ids H2D (the kernel filled ids_out on the device). The build + the
+    // enqueue happen before the event wait: the host work overlaps the GPU
+    // drain (the win of the design)
+    const auto t_hit = std::chrono::steady_clock::now();
+    char * sbase = sc.base;
+    ggml_context * scctx = sc.ctx;
+    ggml_reset(scctx);
+    ggml_backend_buffer_t sbuf = sc.buf.get();
+
+    // leva D debug (MOE_GPU_SYNC): drain the stream up to the kernel and read
+    // the ids back: the map-driven row ids are validated against the region
+    // row count before the hit subgraph reads them (the illegal access of the
+    // gate-ON run 1/2 was an async read, the ids are the suspect)
+    if (dbg_sync) {
+        if (!tier_tp::stream_sync(tier_state, dev, comp_stream)) {
+            return false;
+        }
+        ggml_tensor * ids_dbg = ggml_new_tensor_2d(scctx, GGML_TYPE_I32, k, T);
+        ids_dbg->data = sbase + sc.off_ids;
+        ids_dbg->buffer = sbuf;
+        std::vector<int32_t> ids_back((size_t) k);
+        ggml_backend_tensor_get(ids_dbg, ids_back.data(), 0, (size_t) k * T * sizeof(int32_t));
+        const int32_t n_rows = tier->region(il).n_rows();
+        for (int32_t r = 0; r < k; ++r) {
+            const int32_t m = miss_host[r];
+            const bool ok   = (m == -1) ? (ids_back[r] > 0 && ids_back[r] < n_rows)
+                                        : (ids_back[r] == r);
+            if (!ok) {
+                static std::atomic<bool> ids_logged{false};
+                if (!ids_logged.exchange(true)) {
+                    LLAMA_LOG_ERROR("llama_moe_stream: leva D: bad ids at il=%d dev=%d n_rows=%d\n", il, dev, n_rows);
+                    std::fprintf(stderr, "LEVAD ids:");
+                    for (int32_t q = 0; q < k; ++q) {
+                        std::fprintf(stderr, " %d", ids_back[q]);
+                    }
+                    std::fprintf(stderr, "\nLEVAD miss:");
+                    for (int32_t q = 0; q < k; ++q) {
+                        std::fprintf(stderr, " %d", miss_host[q]);
+                    }
+                    std::fprintf(stderr, "\nLEVAD sel:");
+                    for (int32_t q = 0; q < k; ++q) {
+                        std::fprintf(stderr, " %d", sel_host[q]);
+                    }
+                    std::fprintf(stderr, "\n");
+                    std::fflush(stderr);
+                }
+            }
+        }
+    }
+
+    ggml_tensor * cur_t = ggml_new_tensor_3d(scctx, cur->type, cur->ne[0], cur->ne[1], cur->ne[2]);
+    cur_t->data   = cur->data;
+    cur_t->nb[0]  = cur->nb[0];
+    cur_t->nb[1]  = cur->nb[1];
+    cur_t->nb[2]  = cur->nb[2];
+    cur_t->buffer = cur->buffer;
+    ggml_tensor * w_dev = ggml_new_tensor_3d(scctx, GGML_TYPE_F32, 1, (int64_t) k, (int64_t) T);
+    w_dev->data   = sbase + sc.off_w;
+    w_dev->buffer = sbuf;
+    auto t_h2d = std::chrono::steady_clock::now();
+    ggml_backend_tensor_set_async(be, w_dev, weights_host.data(), 0, (size_t) k * T * sizeof(float));
+    dbg_t_hit_h2d_ns += dbg_ns(t_h2d);
+
+    repoint_views(il);
+    layer_view & lv = layer_views[il];
+
+    ggml_tensor * ids_t = ggml_new_tensor_2d(scctx, GGML_TYPE_I32, k, T);
+    ids_t->data = sbase + sc.off_ids;
+    ids_t->buffer = sbuf;
+
+    const int64_t n_ff_i = (int64_t) n_ff;
+    ggml_tensor * hidden;
+    if (g.fused) {
+        // the merged gate_up: one mul_mat_id, the gate/up views
+        ggml_tensor * gu = ggml_mul_mat_id(scctx, lv.gate_up, cur_t, ids_t); // [2n_ff, k, T]
+        gu->data = sbase + sc.off_gu;
+        gu->buffer = sbuf;
+        ggml_tensor * gate_v = ggml_view_3d(scctx, gu, n_ff_i, k, T, gu->nb[1], gu->nb[2], 0);
+        ggml_tensor * up_v   = ggml_view_3d(scctx, gu, n_ff_i, k, T, gu->nb[1], gu->nb[2], (size_t) n_ff_i * gu->nb[0]);
+        gate_v->buffer = sbuf;
+        up_v->buffer = sbuf;
+        hidden = ggml_swiglu_split(scctx, gate_v, up_v); // [n_ff, k, T]
+        hidden->data = sbase + sc.off_hidden;
+        hidden->buffer = sbuf;
+    } else {
+        // the separate gate and up
+        ggml_tensor * up_g   = ggml_mul_mat_id(scctx, lv.up, cur_t, ids_t);     // [n_ff, k, T]
+        up_g->data = sbase + sc.off_gu;
+        up_g->buffer = sbuf;
+        ggml_tensor * gate_g = ggml_mul_mat_id(scctx, lv.gate_up, cur_t, ids_t); // [n_ff, k, T]
+        gate_g->data = sbase + sc.off_up;
+        gate_g->buffer = sbuf;
+        hidden = ggml_swiglu_split(scctx, gate_g, up_g);
+        hidden->data = sbase + sc.off_hidden;
+        hidden->buffer = sbuf;
+    }
+    ggml_tensor * experts = ggml_mul_mat_id(scctx, lv.down, hidden, ids_t); // [n_embd, k, T]
+    experts->data = sbase + sc.off_experts;
+    experts->buffer = sbuf;
+    ggml_tensor * weighted = ggml_mul(scctx, experts, w_dev);      // [n_embd, k, T]
+    weighted->data = sbase + sc.off_weighted;
+    weighted->buffer = sbuf;
+
+    dbg_t_hit_build_ns += dbg_ns(t_hit);
+
+    // the hit group compute: the async enqueue (the CUDA backend is async, no
+    // stream sync here), the mmq probe as in the old path
+    {
+        const auto t_enq = std::chrono::steady_clock::now();
+        ggml_cgraph * graph = ggml_new_graph_custom(scctx, 32, false);
+        ggml_build_forward_expand(graph, weighted);
+        ggml_backend_graph_compute_async(be, graph);
+        dbg_t_hit_enq_ns += dbg_ns(t_enq);
+        mmq_arg * ma = new mmq_arg{this, (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              t_enq.time_since_epoch()).count()};
+        if (!tier_tp::host_func(tier_state, dev, comp_stream, &llama_moe_stream::mmq_stamp_host, ma)) {
+            delete ma; // the enqueue failed: no sample for this layer
+        }
+    }
+
+    // 6. the event wait (the host stall: the GPU drains the backlog + the
+    // router meanwhile; the hits start right after)
+    auto t_evt = std::chrono::steady_clock::now();
+    if (!tier_tp::event_wait(tier_state, dev)) {
+        GGML_ABORT("leva D: the dispatch event wait failed (the miss list would be unreadable)");
+    }
+    dbg_t_evt_ns += dbg_ns(t_evt);
+
+    // 7. the miss list + the hit records (the same counters as the old path).
+    // The list is validated before use: a garbage sel or miss (the router
+    // output not written yet, a stale map) would index record_hit and the
+    // histogram out of bounds; the clamp keeps the visit alive and logs once
+    bool bad = false;
+    for (int32_t r = 0; r < k; ++r) {
+        const int32_t e = sel_host[r];
+        const int32_t m = miss_host[r];
+        if (e < 0 || e >= (int32_t) n_expert || (m != -1 && (m < 0 || m >= (int32_t) n_expert))) {
+            bad = true;
+            break;
+        }
+    }
+    if (bad) {
+        static std::atomic<bool> bad_logged{false};
+        if (!bad_logged.exchange(true)) {
+            LLAMA_LOG_ERROR("llama_moe_stream: leva D: garbage router output or miss list at il=%d dev=%d: the layer falls back to the all-miss path (the tokens are wrong, the run stays alive)\n", il, dev);
+        }
+        for (int32_t r = 0; r < k; ++r) {
+            sel_host[r]  = 0;
+            miss_host[r] = 0;
+        }
+    }
+    // the stale row diagnostics (the kernel already turned them into misses):
+    // a map row outside (0, n_rows) is the root cause of the 700s
+    if (!bad) {
+        for (int32_t r = 0; r < k; ++r) {
+            const int32_t row = shadow_map[(size_t) il * n_expert + (size_t) sel_host[r]];
+            if (row > 0 && row >= n_rows) {
+                static std::atomic<bool> row_logged{false};
+                if (!row_logged.exchange(true)) {
+                    LLAMA_LOG_ERROR("llama_moe_stream: leva D: stale map row at il=%d dev=%d: row=%d n_rows=%d (the kernel treated it as a miss)\n", il, dev, row, n_rows);
+                }
+                break;
+            }
+        }
+    }
+    std::vector<std::pair<int32_t, int32_t>> missing;
+    for (int32_t r = 0; r < k; ++r) {
+        const uint32_t e   = (uint32_t) sel_host[r];
+        const uint32_t key = (uint32_t) il * n_expert + e;
+        tier->record_hit(key);
+        dbg_hist[(size_t) key].fetch_add(1, std::memory_order_relaxed);
+        if (miss_host[r] >= 0) {
+            missing.emplace_back(r, 0);
+        }
+    }
+    dbg_miss_pairs += missing.size();
+    tier->dbg_decode().pairs.fetch_add((uint64_t) k, std::memory_order_relaxed);
+    tier->dbg_decode().miss.fetch_add(missing.size(), std::memory_order_relaxed);
+
+    // TEMP debug (removed before the final acceptance): the decode miss ids;
+    // the env gate keeps the string build + the stderr write out of the
+    // decode hot path by default (as in the old path)
+    static const bool dbg_miss_log = std::getenv("MOE_DBG_MISS") != nullptr;
+    if (dbg_miss_log && !missing.empty()) {
+        std::string ids;
+        for (const auto & pr : missing) {
+            ids += std::to_string(sel_host[(size_t) pr.second * (size_t) k + (size_t) pr.first]);
+            ids += ',';
+        }
+        std::fprintf(stderr, "MOE_MISS il=%d T=%u n_missing=%zu ids=%s\n", il, T, missing.size(), ids.c_str());
+    }
+
+    dbg_t_hit_ns += dbg_ns(t_hit);
+
+    // 8. the miss group (unchanged): the cpu_group overlaps the GPU hits
+    if (!missing.empty()) {
+        auto t0 = std::chrono::steady_clock::now();
+        cpu_group(il, g, T, missing);
+        dbg_t_cpu_ns += dbg_ns(t0);
+    }
+
+    // 9. the combine: the same build as the old path in run_layer (the
+    // contrib H2D + the rank-order add chain + the final write to moe_out)
+    auto t_precomb = std::chrono::steady_clock::now();
+    ggml_tensor * contrib_t = nullptr;
+    if (!missing.empty()) {
+        contrib_t = ggml_new_tensor_2d(scctx, GGML_TYPE_F32, n_embd, T);
+        contrib_t->data = sbase + sc.off_contrib;
+        contrib_t->buffer = sbuf;
+        ggml_backend_tensor_set_async(be, contrib_t, contrib_host.data(), 0, (size_t) n_embd * T * sizeof(float));
+    }
+
+    ggml_tensor * final = nullptr;
+    if (contrib_t != nullptr && k == 1) {
+        ggml_tensor * v0  = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], 0);
+        v0->buffer = sbuf;
+        final = ggml_add(scctx, v0, contrib_t);
+        final->data = moe_out->data;
+        final->buffer = moe_out->buffer;
+    } else if (contrib_t != nullptr) {
+        ggml_tensor * acc = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], 0);
+        acc->buffer = sbuf;
+        for (int32_t i = 1; i < k; ++i) {
+            ggml_tensor * v   = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], (size_t) i * weighted->nb[1]);
+            v->buffer = sbuf;
+            ggml_tensor * sum = ggml_add(scctx, acc, v);
+            sum->data = sbase + sc.off_adds + (size_t) (i - 1) * n_embd * T * sizeof(float);
+            sum->buffer = sbuf;
+            acc = sum;
+        }
+        final = ggml_add(scctx, acc, contrib_t);
+        final->data = moe_out->data;
+        final->buffer = moe_out->buffer;
+    } else if (k == 1) {
+        ggml_tensor * v0  = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], 0);
+        v0->buffer = sbuf;
+        ggml_tensor * dst = ggml_new_tensor_2d(scctx, GGML_TYPE_F32, n_embd, T);
+        dst->data = moe_out->data;
+        dst->buffer = moe_out->buffer;
+        final = ggml_cpy(scctx, v0, dst);
+        final->data = moe_out->data;
+        final->buffer = moe_out->buffer;
+    } else {
+        ggml_tensor * acc = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], 0);
+        acc->buffer = sbuf;
+        for (int32_t i = 1; i < k; ++i) {
+            ggml_tensor * v   = ggml_view_2d(scctx, weighted, n_embd, T, weighted->nb[2], (size_t) i * weighted->nb[1]);
+            v->buffer = sbuf;
+            ggml_tensor * sum = ggml_add(scctx, acc, v);
+            if (i == k - 1) {
+                sum->data = moe_out->data; // the final add writes the output
+                sum->buffer = moe_out->buffer;
+            } else {
+                sum->data = sbase + sc.off_adds + (size_t) (i - 1) * n_embd * T * sizeof(float);
+                sum->buffer = sbuf;
+            }
+            acc = sum;
+        }
+        final = acc;
+    }
+
+    {
+        ggml_cgraph * graph = ggml_new_graph_custom(scctx, 32 + 4 * k, false);
+        ggml_build_forward_expand(graph, final);
+        dbg_t_precomb_ns += dbg_ns(t_precomb);
+        auto t0 = std::chrono::steady_clock::now();
+        // the async enqueue (as in the old path: the next layer's sync drains
+        // it, the gate claim covers the region until the hostfunc below fires)
+        ggml_backend_graph_compute_async(be, graph);
+        dbg_t_combine_ns += dbg_ns(t0);
+    }
+
+    // 10. the gate release (the host callback, after the enqueued GPU work)
+    auto t_rel = std::chrono::steady_clock::now();
+    gate_release_arg * gr = new gate_release_arg{this, il};
+    if (!tier_tp::host_func(tier_state, dev, comp_stream, &llama_moe_stream::gate_release_host, gr)) {
+        gate_release_host(gr); // the enqueue failed: release on the host
+    }
+    dbg_t_rel_ns += dbg_ns(t_rel);
+
+    dbg_layer_end(dbg_t_start);
+    return true;
+}
+#endif
 
 // the fill handler: the tiered dispatch. The main thread, on
 // the layer's compute stream: claims the layer (the compute mark), D2Hs the
@@ -1517,6 +2390,12 @@ void llama_moe_stream::run_layer(ggml_tensor * moe_out, ggml_tensor * selected_e
                            std::chrono::steady_clock::now() - t0).count();
     };
     const auto dbg_t_start = std::chrono::steady_clock::now();
+
+    // 0. the VRAM flush: when enough experts accumulate to promote, the main
+    // thread blocks and the manager promotes in batch (no gate deferral)
+    if (tier != nullptr && tier->flush_pending()) {
+        tier->wait_flush();
+    }
 
     // 1. the per-layer compute claim: wait for the worker's per-layer op to
     // finish and mark the layer COMPUTE (the manager defers the layer's ops
@@ -1604,6 +2483,24 @@ void llama_moe_stream::run_layer(ggml_tensor * moe_out, ggml_tensor * selected_e
     }
 
     const ggml_backend_t be = gpu_devices[dev].backend;
+
+#if defined(GGML_USE_CUDA) && defined(_WIN32)
+    // leva D: the GPU dispatch decode path (default on, MOE_GPU_DISPATCH=0
+    // disables it back to the old path).
+    // False = the setup failed, the old path takes the layer: the partial
+    // enqueue is inert (the old ids H2D overwrites the kernel ids_out write,
+    // the miss buffer stays unread, the event is re-recorded next layer)
+    if (gpu_dispatch && T == 1 && run_layer_gpu_dispatch(moe_out, selected_experts, weights, cur, il, comp_stream)) {
+        return;
+    }
+#endif
+    if (tier != nullptr) {
+        // leva D: drain the layer's delta queue (the gate off: discard, the
+        // queue stays bounded; the GPU dispatch on but this visit took the old
+        // path - a prefill batch or a setup failure: apply, the shadow stays
+        // in sync for the next decode visit)
+        apply_deltas(il);
+    }
 
     // 4. the D2H of the router output: the pinned dest makes the copy truly
     // async, the sync below drains the stream (the wait is the router kernels,
@@ -1997,6 +2894,17 @@ void llama_moe_stream::run_layer(ggml_tensor * moe_out, ggml_tensor * selected_e
         ggml_backend_graph_compute_async(be, graph);
         if (dbg_t) {
             dbg_t_hit_enq_ns += dbg_ns(t_enq);
+            // TEMP (expert-stream debug): the MMQ probe. A host callback right
+            // after the hit subgraph runs when the stream reaches it (after the
+            // MMQ) and timestamps its GPU completion; the combine below is
+            // unchanged (the callback only reads the clock)
+#if defined(GGML_USE_CUDA) && defined(_WIN32)
+            mmq_arg * ma = new mmq_arg{this, (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  t_enq.time_since_epoch()).count()};
+            if (!tier_tp::host_func(tier_state, dev, comp_stream, &llama_moe_stream::mmq_stamp_host, ma)) {
+                delete ma; // the enqueue failed: no sample for this layer
+            }
+#endif
         }
     }
 
@@ -2092,7 +3000,10 @@ void llama_moe_stream::run_layer(ggml_tensor * moe_out, ggml_tensor * selected_e
             dbg_t_precomb_ns += dbg_ns(t_precomb);
         }
         auto t0 = std::chrono::steady_clock::now();
-        ggml_backend_graph_compute(be, graph);
+        // the async enqueue: the sync form pays a full stream round-trip per
+        // layer (~320 us WDDM floor); the next layer's rdsel sync drains it,
+        // and the gate claim covers the region until the hostfunc below fires
+        ggml_backend_graph_compute_async(be, graph);
         if (dbg_t) {
             dbg_t_combine_ns += dbg_ns(t0);
         }
@@ -2111,8 +3022,52 @@ void llama_moe_stream::run_layer(ggml_tensor * moe_out, ggml_tensor * selected_e
     }
 
     if (dbg_t) {
-        dbg_t_layer_ns += dbg_ns(dbg_t_start);
-        dbg_layers++;
+        dbg_layer_end(dbg_t_start);
+    }
+}
+
+// the decode tail of run_layer (the layer ns + the periodic dumps), shared by
+// the old path and the leva D path. Single-threaded (run_layer runs on the
+// inference thread), plain counters
+void llama_moe_stream::dbg_layer_end(const std::chrono::steady_clock::time_point & dbg_t_start) {
+    const auto dbg_ns = [](std::chrono::steady_clock::time_point t0) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+    };
+    dbg_t_layer_ns += dbg_ns(dbg_t_start);
+    dbg_layers++;
+    // TEMP: the periodic timing probe (the gate cost over time): the first
+    // snapshot ~60 s after the first decode layer, then every ~60 s. The
+    // dump runs here (the inference thread, the single writer of the plain
+    // counters), not in the tier tick
+    if (dbg_next_timing_dump_.time_since_epoch().count() == 0) {
+        dbg_next_timing_dump_ = dbg_t_start + std::chrono::seconds(60);
+    } else if (dbg_t_start >= dbg_next_timing_dump_) {
+        dbg_dump_timing();
+        dbg_next_timing_dump_ = dbg_t_start + std::chrono::seconds(60);
+    }
+    // TEMP: the periodic 10 s report (the temporal report: the residency +
+    // the hit rates + the tps): the first sample ~10 s after the first
+    // decode layer, then every ~10 s. Same call-site rule as the timing
+    // probe (the inference thread, the single writer of the plain counters);
+    // gated on the tier (the no-VRAM mode has none). The first sample only
+    // arms the window baseline (the previous counters), the rates start at
+    // the second sample
+    if (tier != nullptr) {
+        if (dbg_next_report_dump_.time_since_epoch().count() == 0) {
+            dbg_next_report_dump_ = dbg_t_start + std::chrono::seconds(10);
+            dbg_report_t0_ = dbg_t_start;
+            dbg_report_prev_t = dbg_t_start;
+            dbg_report_prev_layers = dbg_layers;
+            dbg_report_prev_fetch_ns = dbg_t_fetch_ns;
+            dbg_report_prev_pairs = tier->dbg_decode().pairs.load(std::memory_order_relaxed);
+            dbg_report_prev_miss = tier->dbg_decode().miss.load(std::memory_order_relaxed);
+            dbg_report_prev_ssd = tier->dbg_decode().ssd.load(std::memory_order_relaxed);
+            dbg_report_have_prev_ = true;
+        } else if (dbg_t_start >= dbg_next_report_dump_) {
+            dbg_dump_report();
+            dbg_next_report_dump_ = dbg_t_start + std::chrono::seconds(10);
+        }
     }
 }
 
@@ -2154,6 +3109,193 @@ std::string llama_moe_stream::build_mem_census() {
         s += census_extra_();
     }
     return s;
+}
+
+// TEMP (expert-stream debug): the periodic timing probe (removed before the
+// final acceptance). Appends one snapshot line to moe-timing-dump.txt (the call
+// site is run_layer, the inference thread: the counters below are plain,
+// single-threaded, so the dump must run here, not in the tier tick). The values
+// are the CUMULATIVE nanoseconds, so the offline study diffs consecutive
+// snapshots for the per-window cost and divides by the layer delta for the
+// per-layer one. The gate fields are the compute wait for the worker: gate_act
+// is the COMPUTE-mark spin, gate_wait is the DMA drain, gate is their sum; total
+// is the whole run_layer. The first snapshot truncates the file, the rest append
+void llama_moe_stream::dbg_dump_timing() {
+    const int64_t wall = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch()).count();
+    const bool first = !dbg_timing_wrote_;
+    std::FILE * f = std::fopen("moe-timing-dump.txt", first ? "w" : "a");
+    if (f == nullptr) {
+        return; // the probe is optional: a failed open is not an error
+    }
+    if (first) {
+        std::fprintf(f, "# moe timing dump: cumulative ns per region; diff the TIMING lines\n");
+    }
+    std::fprintf(f,
+        "# TIMING t=%lld layers=%llu gate_act=%llu gate_wait=%llu gate=%llu "
+        "budget=%llu rdsel=%llu sync=%llu dispatch=%llu map=%llu evt=%llu hit=%llu "
+        "cpu=%llu fetch=%llu matmul=%llu precomb=%llu drain=%llu "
+        "combine=%llu mmq=%llu mmqn=%llu rel=%llu total=%llu ssd=%llu miss=%llu\n",
+        (long long) wall, (unsigned long long) dbg_layers,
+        (unsigned long long) dbg_t_gate_act_ns, (unsigned long long) dbg_t_gate_wait_ns,
+        (unsigned long long) dbg_t_gate_ns,
+        (unsigned long long) dbg_t_budget_ns, (unsigned long long) dbg_t_rdsel_ns,
+        (unsigned long long) dbg_t_sync_ns, (unsigned long long) dbg_t_dispatch_ns,
+        (unsigned long long) dbg_t_map_ns, (unsigned long long) dbg_t_evt_ns,
+        (unsigned long long) dbg_t_hit_ns,
+        (unsigned long long) dbg_t_cpu_ns, (unsigned long long) dbg_t_fetch_ns,
+        (unsigned long long) dbg_t_matmul_ns, (unsigned long long) dbg_t_precomb_ns,
+        (unsigned long long) dbg_t_drain_ns,
+        (unsigned long long) dbg_t_combine_ns,
+        (unsigned long long) dbg_t_mmq_ns.load(std::memory_order_relaxed),
+        (unsigned long long) dbg_t_mmq_cnt.load(std::memory_order_relaxed),
+        (unsigned long long) dbg_t_rel_ns, (unsigned long long) dbg_t_layer_ns,
+        (unsigned long long) dbg_ssd_loads, (unsigned long long) dbg_miss_pairs);
+    std::fclose(f);
+    dbg_timing_wrote_ = true;
+}
+
+// the monitor snapshot (the /moe-stats endpoint): the decode counters, the
+// residency and the move ops, read from any thread
+void llama_moe_stream::get_stats(llama_moe_stats & st) const {
+    st = llama_moe_stats{};
+
+    int32_t n_moe = 0;
+    for (const auto & lg : layer_geoms) {
+        if (lg.dev >= 0) {
+            n_moe++;
+        }
+    }
+    st.layer_count = n_moe;
+
+    // the plain timing counters: the inference thread writes them, a concurrent
+    // monitor read is informational only
+    st.layers     = dbg_layers;
+    st.t_layer_ns = dbg_t_layer_ns;
+    st.t_fetch_ns = dbg_t_fetch_ns;
+
+    if (tier == nullptr) {
+        return;
+    }
+
+    st.pairs = tier->dbg_decode().pairs.load(std::memory_order_relaxed);
+    st.miss  = tier->dbg_decode().miss.load(std::memory_order_relaxed);
+    st.ssd   = tier->dbg_decode().ssd.load(std::memory_order_relaxed);
+
+    const auto snap = tier->dbg_snap();
+    st.vram_used     = snap.vram_used;
+    st.vram_rows     = snap.vram_rows;
+    st.ram_committed = snap.ram_committed;
+    st.ram_avail     = snap.ram_avail;
+    st.dup_tier      = snap.dup_tier;
+
+    st.promote      = snap.promote;
+    st.demote       = snap.demote;
+    st.swap         = snap.swap;
+    st.compact      = snap.compact;
+    st.fill_enq     = snap.fill_enq;
+    st.fill_blocked = snap.fill_blocked;
+}
+
+// TEMP (expert-stream debug): the periodic 10 s report (removed before the
+// final acceptance). Appends one temporal-report line to moe-report-dump.txt:
+// the residency (the VRAM / RAM expert count + the resident share of the total),
+// the decode hit rates (the VRAM / RAM / SSD), the output tokens/s and the fetch
+// load time. The hit rates, the tps and the load time are per 10 s window (the
+// deltas of the cumulative counters); the residency is the instantaneous
+// point-in-time count (the worker may move a row while it is read, it is
+// approximate). The VRAM + RAM counts are disjoint (the dup invariant keeps one
+// location per expert). The call site is run_layer (the inference thread), like
+// dbg_dump_timing; the tier decode stats are atomic, the stream ones plain
+void llama_moe_stream::dbg_dump_report() {
+    if (tier == nullptr) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    // the cumulative counters
+    const uint64_t layers   = dbg_layers;
+    const uint64_t fetch_ns = dbg_t_fetch_ns;
+    const uint64_t pairs = tier->dbg_decode().pairs.load(std::memory_order_relaxed);
+    const uint64_t miss  = tier->dbg_decode().miss.load(std::memory_order_relaxed);
+    const uint64_t ssd   = tier->dbg_decode().ssd.load(std::memory_order_relaxed);
+    // the instantaneous residency (the unique cached experts: VRAM + RAM)
+    const auto snap = tier->dbg_snap();
+    const int64_t vram_res = snap.vram_used;
+    const int64_t ram_res  = snap.ram_bound;
+    const int64_t resident = vram_res + ram_res;
+    // the MoE layer count (the token divisor) + the total expert count
+    size_t n_moe = 0;
+    for (const auto & lg : layer_geoms) {
+        if (lg.dev >= 0) {
+            n_moe++;
+        }
+    }
+    const uint64_t n_expert = (uint64_t) model.hparams.n_expert;
+    const uint64_t total_experts = (uint64_t) n_moe * n_expert;
+    const double resident_pct = total_experts ? 100.0 * (double) resident / (double) total_experts : 0.0;
+    // the wall-clock stamp (the epoch seconds, the real-time axis) + the report
+    // axis (the seconds since the first decode layer)
+    const int64_t wall = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch()).count();
+    const double t_s = std::chrono::duration<double>(now - dbg_report_t0_).count();
+    // the window deltas (the first sample has no previous: the rates are 0)
+    double win_s = 0.0;
+    uint64_t d_pairs = 0, d_miss = 0, d_ssd = 0, d_layers = 0, d_fetch_ns = 0;
+    if (dbg_report_have_prev_) {
+        win_s = std::chrono::duration<double>(now - dbg_report_prev_t).count();
+        d_pairs    = pairs    - dbg_report_prev_pairs;
+        d_miss     = miss     - dbg_report_prev_miss;
+        d_ssd      = ssd      - dbg_report_prev_ssd;
+        d_layers   = layers   - dbg_report_prev_layers;
+        d_fetch_ns = fetch_ns - dbg_report_prev_fetch_ns;
+    }
+    const double vram_hit = d_pairs ? (double) (d_pairs - d_miss) / (double) d_pairs : 0.0;
+    const double ram_hit  = d_pairs ? (double) (d_miss - d_ssd)   / (double) d_pairs : 0.0;
+    const double ssd_hit  = d_pairs ? (double) d_ssd              / (double) d_pairs : 0.0;
+    // the output tokens/s: the decode layer-visits over the MoE layers is the
+    // token count; tps is the window rate, tps_cum the average since the start
+    const double tokens   = n_moe ? (double) d_layers / (double) n_moe : 0.0;
+    const double tps      = win_s > 0.0 ? tokens / win_s : 0.0;
+    const double tps_cum  = t_s > 0.0 && n_moe ? (double) layers / (double) n_moe / t_s : 0.0;
+    const double load_ms  = (double) d_fetch_ns / 1e6;
+    const bool first = !dbg_report_wrote_;
+    std::FILE * f = std::fopen("moe-report-dump.txt", first ? "w" : "a");
+    if (f == nullptr) {
+        return;
+    }
+    if (first) {
+        std::fprintf(f, "# moe report dump (10 s sampling)\n");
+        std::fprintf(f, "# n_moe=%d n_expert=%d total_experts=%llu\n",
+                     (int) n_moe, (int) n_expert, (unsigned long long) total_experts);
+        std::fprintf(f, "# wall_s | t_s | vram | ram | resident | resident_pct | "
+                        "vram_hit | ram_hit | ssd_hit | tps | tps_cum | load_ms | d_pairs\n");
+    }
+    std::fprintf(f, "%lld | %.1f | %lld | %lld | %lld | %.2f | %.4f | %.4f | %.4f | %.3f | %.3f | %.1f | %llu\n",
+                 (long long) wall, t_s,
+                 (long long) vram_res, (long long) ram_res, (long long) resident,
+                 resident_pct, vram_hit, ram_hit, ssd_hit, tps, tps_cum, load_ms,
+                 (unsigned long long) d_pairs);
+    std::fclose(f);
+    // the absolute path (the CWD-relative name is hard to locate afterwards);
+    // the first sample only, the path does not change over the run
+    if (first) {
+        char abs_path[4096];
+        if (_fullpath(abs_path, "moe-report-dump.txt", sizeof(abs_path)) != nullptr) {
+            std::fprintf(stderr, "DBG_REPORT_DUMP: wrote %s\n", abs_path);
+        } else {
+            std::fprintf(stderr, "DBG_REPORT_DUMP: wrote moe-report-dump.txt\n");
+        }
+        std::fflush(stderr);
+    }
+    // advance the window baseline
+    dbg_report_prev_t = now;
+    dbg_report_prev_layers = layers;
+    dbg_report_prev_fetch_ns = fetch_ns;
+    dbg_report_prev_pairs = pairs;
+    dbg_report_prev_miss = miss;
+    dbg_report_prev_ssd = ssd;
+    dbg_report_have_prev_ = true;
+    dbg_report_wrote_ = true;
 }
 
 // TEMP (expert-stream debug): the decode hit histogram and the tier move

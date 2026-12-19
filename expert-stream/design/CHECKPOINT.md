@@ -7186,3 +7186,1931 @@ The same capture IS the phase B sample collector: taps + stats + token_ids
 (taps.npy/stats.npy/token_id.npy/experts.npy). If the retrain is justified,
 the collection run scales up (more prompts, more rows) with the SAME tool -
 one environment, measurement first, training data second.
+
+## 95. the harness is extended + the self-check PASSES (2026-12-16)
+
+### The harness change (done, harness-only, no engine change)
+
+capture_dump.cpp now enables the moe_in capture on ALL 48 layers and writes
+moe_in_all.bin [n_rows, 48, 2560] f32; taps.bin is DERIVED from moe_in at
+write time (the head input stays the 5-tap layout). The row vectors are now
+sized up front (the old code wrote into empty vectors - latent UB). The
+CMakeLists LC_BUILD_DIR was repointed from the frozen build-step0 to the
+current build; the harness was rebuilt fresh against it (DLL SHA256
+E180612A... matches the main build and the step4 harness copy). The tier
+tests are untouched (no engine change).
+
+### The gate extraction: the F-order trap (the self-check earned its keep)
+
+blk.N.ffn_gate_inp.weight is F32 (tensor_type 0, NOT quantized) and the GGUF
+stores it with ne[0] (= n_embd 2560) as the FASTEST dimension. The first
+attempt reshaped it row-major, which silently TRANSPOSES the matrix: the
+recomputed top-10 was noise (rank1 ~0.2%). With order="F" the path is exact.
+There is NO exp_probs_b and NO gate bias in the GGUF (verified); gates.npy is
+the RENORMALISED top-10 softmax (err ~5e-4, the raw convention is off by ~0.08).
+
+### The self-check on sep5 (router_selfcheck.py, PASSES)
+
+rank1 98.6-99.3%, cov@10 98.0-99.0%, exact10 80-90% over the 5 tap layers.
+The ~1% residual is the near-tie flips (the author's f16 runtime vs our f32
+gate + f16 taps) - the selection sets are stable, as section 94 predicted.
+The L2 fingerprint matches the author's reference (layer 0 +0.07 ... layer 47
++1.08): the tensor identity holds on sep5. NOTE: the sep5 stats.npy is
+[n, 5, 48] (stat-MAJOR per layer), NOT the flat [n, 240] the capture writes;
+the fingerprint indexes it as stats[:, 2, il].
+
+### The head semantics (verified in route_drafter.py + the engine)
+
+The decision at row r uses the context of row r-1 (taps[r-1], stats[r-1],
+id[r-1]) plus the id of row r; position p predicts the routing of row r+p.
+Production consumes pos 1..3 top-1 = 144 keys for rows r+1..r+3
+(llama-moe-stream.cpp predict_capture, the comment at ~974 confirms the
+convention). The engine windowed metric re-measured offline: the offer at row
+r is live at rows r+1..r+3, the active map dedups (the newer offer wins), a
+hit = the key routed at a live row (llama-moe-tier.cpp record_hit ~1496).
+
+### The offline tooling (D:\Temp\opencode\head184\)
+
+- gate_lib.py: the f32 gate extraction (order="F") + router_topk.
+- router_selfcheck.py: the sep5 self-check (PASSES) -> selfcheck_sep5.json.
+- head_eval_prod.py <capture_dir>: the full production eval (top-1 agreement
+  per position, strict/union cov@10, the windowed engine metric, the rank
+  histogram, the margin calibration, the per-layer breakdown, the L2
+  fingerprint, the decision-tree hint). Compile-checked, NOT yet run (it
+  waits for the capture).
+
+### The capture run (LAUNCHED by the agent on the 3060, 2026-12-16)
+
+The USER authorized the agent to run it on the 3060 (GPU 1, 12.1 GB free);
+the 4060 Ti stays untouched (CUDA_VISIBLE_DEVICES=1). The prompt: the USER
+chose ENGLISH (not the Italian essay) - the faithful translation of p3_ita
+lives at D:\Temp\opencode\head184\prompt_en.txt. The command (the CWD is the
+capture dir, it holds the tier dumps):
+
+    $env:CUDA_VISIBLE_DEVICES = "1"
+    .\capture_dump.exe -m D:\models\unsloth-UD-IQ4_XS\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf `
+        -ngl 99 -lzm on -ctk q8_0 -ctv q8_0 -c 16384 -b 512 -ub 512 `
+        --moe-stream --moe-ram-cap 6442450944 --moe-vram-mib 4096 `
+        --moe-predict --prompt-file <the Italian essay> --n-gen 1024 `
+        --capture-out D:\Temp\opencode\capture\<ts>_head184 --run-tag head184
+
+The RAM cap matters: the free RAM is only ~16 GB (the Qwen co-tenant runs),
+the dynamic pool would over-commit. The prompt must be the SAME text as the
+13.x baselines (the Italian essay of the MTP A/B) for the comparability with
+the 14.5%. After the run: archive the dir, then head_eval_prod.py on it.
+
+## 96. the AUTHOR's own tests, run and PASSING (2026-12-16)
+
+The moe-prediction bundle (HF dataset aswinkumar99/qwen3.8-flash-next-expert-
+traces, code/moe-prediction-3c95332.bundle, cloned at D:\AI\Temp\opencode\
+moe-prediction) ships 3 tests; the second bundle (freetoken-study-312e34b-
+deploy-6f37a3f.bundle, cloned at D:\Temp\opencode\freetoken-study) ships the
+v3-capable trace reader the harness expects (the moe-prediction bundle's own
+tools/expert_trace/read.py is v2-only and rejects the v3 smoke trace).
+
+1. tests/test_harness_v3_causality.py: 3/3 PASS (pytest, the v3 reader
+   shim-pre-imported into sys.modules, trace traces_v3smoke/v3_validation.bin;
+   runner D:\Temp\opencode\head184\run_author_causality.py; needed pytest +
+   numba installed for py -3, and a stub for the freetoken package chain to
+   avoid the transformers import). What it asserts: the probe list is sorted
+   with the final-norm probe 255 last; STATE_AVAIL counts only causally
+   available taps; ctx.hidden is a prefix slice that NEVER contains the final
+   probe or a deeper tap of the SAME token (a within-token future leak would
+   silently inflate coverage). This is the causality contract our head_eval
+   follows: the decision at row r sees taps[r-1] + id[r], nothing from row r
+   itself except its own input id.
+
+2. freetoken-study tools/expert_trace/route_from_state_check.py: PASS with
+   the GGUF-exported gates. It recomputes the router top-10 from the recorded
+   trace state (logits = w @ x, w = [E, H] HF layout) and requires set
+   agreement >= 0.97 vs the recorded experts. Result on the v3 smoke trace:
+   decode 0.985 mean (min 0.90, 200/200 join), prefill 0.990 (min 0.90,
+   161/161 join). The weights npz was exported from OUR GGUF f32 gates
+   (transposed to [E, H]; D:\Temp\opencode\head184\router_weights_gguf.npz,
+   exporter export_gguf_router_npz.py, runner run_author_route_check.py).
+   This independently confirms: the F-order GGUF extraction, the plain
+   matmul + top-10 SET convention, and that the unsloth GGUF gates match the
+   author's HF-layout router on the author's own trace.
+
+3. tests/test_substitution_seam.py and tests/test_group_by_request.py: NOT
+   runnable here - they need the author's /root/runs/diagnostic traces
+   (Linux paths, not in either bundle). They test the substitution seam and
+   the batched-trace grouping contract; neither touches the head184 path.
+
+Net: the offline recomputation path (gate_lib) is now validated THREE ways -
+the sep5 self-check (rank1 98.6-99.3%), the author's causality tests (3/3),
+and the author's own route_from_state_check (>= 0.97 on their trace).
+
+## 97. THE CAPTURE IS INVALID: the tap buffers are reused by the scheduler (2026-12-16)
+
+The 3060 capture run (20261216_0647_head184, 1231 rows) completed but the
+data is CORRUPT. head_eval_prod.py ran end-to-end (manifest made tolerant of
+the pre-fix unescaped-path JSON; the harness now escapes, fix in capture_dump)
+and the numbers are meaningless: pos1-3 top-1 = 0.6% (in-domain reference
+~50%), rank histogram uniform (92.55% of router top-1 outside the head top-24,
+random baseline 95.3%).
+
+Forensics (forensic_capture.py / forensic2.py in D:\Temp\opencode\head184):
+
+1. layers 1..45 of moe_in_all.bin are BITWISE IDENTICAL to each other (all
+   rows). The engine-side stats (stat row 2 = L2 of the TRUE router input,
+   computed in-graph) differ per layer (20 -> 57 growth) and match NOTHING in
+   the capture. The captured content is not any layer's router input.
+2. layer 0: 48 rows with inf, L2 mean 16.95 vs stats 20.25. Different block.
+3. layers 46/47: identical to each other on decode (L2 mean 97.87, vs stats
+   55.00 / 48.70). Layer 47 prefill: 206/207 rows zero - the crop_before_nextn
+   signature: the last layer's tap rides the output-cropped rows, only 1 row
+   (the output token's) is extracted, at buffer row 0.
+4. stats.bin is VALID (per-layer distinct, plausible): the stats tensors are
+   graph ROOTS (built + forward-expanded, consumed by nothing) and survive;
+   the tap tensors are CONSUMED (cur dies at the FFN op) and do not.
+
+Mechanism: the tap is `res->t_moe_inp[il] = ffn_mix.cur` (qwen4exp.cpp:555),
+an alias of a real per-layer tensor whose last use is the FFN op. The ggml
+scheduler frees its buffer after the last use and reuses the block for the
+next layers' tensors. extract_moe_predict (llama-context.cpp:2287, called
+after graph compute) and the head184 predict path (llama-context.cpp:2342-2362,
+after the ubatch loop) then D2H-read the block's FINAL content. The logits
+survive the same pattern only by luck: nothing is built after them.
+
+CONSEQUENCE - THIS IS BIGGER THAN THE CAPTURE: the production head184 path
+reads the SAME moe_predict_inp host buffers, filled from the same reused GPU
+blocks. The engine's 14.5% hit rate was measured with CORRUPTED head inputs
+(5 garbage taps + valid stats + valid ids). The gap 14.5% vs ~50% in-domain
+may be entirely explained by the corrupted taps. The section 94 decision tree
+(~50% / ~30% / ~15%) CANNOT be applied until the tap lifetime is fixed.
+
+Fix options (CORE - need USER approval, none implemented):
+  G. staging copy in the graph: after the tap, ggml_cpy(cur -> stage[il]),
+     stage[il] a no-use root tensor (survives, like the stats). Cost: +48
+     GPU tensors [n_embd, n_batch] = 251 MiB at ubatch 512 (101 MiB at the
+     207-row prefill, 0.5 MiB per decode); D2D traffic negligible. Minimal,
+     graph-only change in qwen4exp.cpp + extraction reads stage[il].
+  H. D2H inside the MoE op at op-execution time (stream-ordered, correct by
+     construction), zero extra VRAM, but invasive (touches the moe op).
+  (A dummy consumer op does NOT fix it: the block frees at the dummy's
+   execution and later ops reuse it before the post-graph D2H.)
+
+After the fix: rebuild llama.dll + harnesses (SHA256 match), re-run the
+capture, re-measure the engine hit rate, THEN apply the section 94 decision
+tree. The fine-tune branch (phase B) may be unnecessary.
+
+## 98. THE FIX: the tap is staged as a graph root (option G, 2026-12-16)
+
+USER approved option G (delegated choice): minimal graph-only change, and the
+root-survival mechanism is already proven in this same capture by the stats.
+
+Change (src/models/qwen4exp.cpp, tap site):
+  res->t_moe_inp[il] = ggml_dup(ctx0, cur);      (was: = cur, an alias)
+  + ggml_build_forward_expand(gf, stage)         (same root pattern as the stats)
+The DUP node is a real copy op; CUDA supports it (supports_op + dispatch).
+Extraction (extract_moe_predict) and the head184 predict path are UNCHANGED:
+they read res->t_moe_inp[il] / the host buffers, now fed by the staged copy.
+Cost while --moe-predict is on: +48 GPU tensors [n_embd, n_rows] f32
+(251 MiB at ubatch 512, ~97 MiB at the 207-row prefill) + one D2D copy per
+layer per ubatch. Zero cost when moe_predict is off (the tap is not built).
+
+Checked before building: no other consumer of t_moe_inp; the stats tensors
+(root + forward-expanded, no consumers) are the empirical proof that the
+pattern survives the post-graph D2H read.
+
+Build: llama.dll SHA256 AF20F11E3BA2B0283C8797FCEEE0F08A6106C0115DACC592C4918FFC3975156F
+(was E180612A...); harness rebuilt, POST_BUILD copy hash-matches. Tier tests:
+333 checks, 0 failures. Old capture archived as 20261216_0647_head184_CORRUPT.
+
+Validation protocol: smoke run (16 gen) on the 3060 first; verify per-layer
+capture L2 == stats row-2 L2 (the DUP is an exact copy, rtol 1e-4; layer 47
+prefill is the 1 cropped row only), layers distinct, no inf/nan. Only then
+the full 1024-gen capture and the section 94 decision tree.
+
+SMOKE RESULT (smoke_fix, 223 rows): FIX CONFIRMED - all 48 layers match the
+engine stats L2 on prefill and decode, no inf/nan, no identical layers.
+
+NOTE - pre-existing shutdown race, NOT caused by this fix: the smoke run ends
+with GGML_ASSERT(device) at ggml-backend.cpp:987 (ggml_backend_dev_memory)
+AFTER "done" (all capture files written and verified). The harness never frees
+the ctx (no llama_free), teardown runs in the CRT static destructors while the
+tier threads (tick_loop / fill_loop / pred_worker) are still alive: they keep
+migrating (DBG_MOVE after done) and query the backend memory of already
+destroyed state -> use-after-free -> NULL device. The 16-min corrupt run
+exited clean: the race is timing-dependent. It does not touch the capture data
+path. Not fixed here (tier core = needs USER approval).
+
+
+## 99. the full capture, the head184 production numbers, and the reference-metric bug (2026-12-16)
+
+### The full capture (20261216_head184_fix): VALID
+
+1024/1024 decodes, 1231 rows (207 prompt + 1024 gen), 3060, ~19 min.
+verify_fix.py: FIX CONFIRMED - all 48 layers capture L2 == stats row-2 L2 on
+prefill AND decode, zero inf/nan, no bitwise-identical layers. taps.bin is
+bitwise identical to the matching moe_in_all.bin slices (all 5 taps). The
+pre-existing shutdown assert (section 98 note) recurred after "done": data
+written first, cosmetic. The layer-30 prefill RAM-pool warnings recurred
+(pre-existing, 6 GiB pool vs the layer-30 burst; does not touch the tap).
+
+### The head184 production eval (head_eval_prod.py, clean inputs)
+
+Production window (pos 1..3) top-1 ARGMAX agreement: 0.1790
+(pos 0..3: 0.3486 / 0.2357 / 0.1695 / 0.1318).
+strict cov@10 (router top-10 inside head top-24): 0.687 / 0.572 / 0.494 (pos 1..3).
+Engine-style windowed hit rate: 88181/105437 = 0.8363 (the 14.5% re-measured
+with CLEAN inputs; the random-offer baseline is ~16%, so the engine's 14.5%
+was at random = its head inputs were the corrupted ones).
+Margin calibration: monotone rising (0.093 -> 0.446, bin 0 -> 31): healthy.
+Rank histogram: 58.4% of the router top-10 inside the head top-24, but the
+in-top24 rank distribution is nearly flat (rank0 6.4% ... rank23 1.0%):
+the head's top-24 SET is informative, its internal ORDER is weak.
+L2 fingerprint matches sep5/author on layers 0/12/24/36 (layer 47 = the crop
+artifact averaged over the zero prefill rows, expected).
+
+### THE REFERENCE METRIC BUG (the "~50% in-domain" was an artifact)
+
+check_positions.py (CHECK P, the source of 88.5/55.3/48.8/47.1) scores EVERY
+position p against experts[r] (the DECISION row). But the training labels are
+keys[t + j] at position j (route_drafter.py:215) and calibrate_drafter uses
+data.experts[r + j]: position p must be scored against the routing of row
+r + p. The engine (predict_capture) and head_eval_prod.py use the correct
+convention; check_positions.py was the outlier. Also the reference "rank-1"
+is "the head top-1 IS IN the router top-10" (tin10), NOT the argmax
+agreement head_eval_prod.py reports. The "~50.4% per-offer in-domain"
+expectation and the section 94 decision-tree thresholds (~50/~30/~15) were
+calibrated on that inflated/mismatched number.
+
+### The reproduction (repro_conv_check.py, faithful + the true reference)
+
+sep5 test split [72600, 90749) step 4 = 4538 rows, head184, the
+head_eval_prod.py inference path, BOTH conventions:
+
+A1 (check_positions convention, all pos vs experts[r]) - reproduces the
+references EXACTLY: tin10 0.8850/0.5530/0.4884/0.4714, strict10
+0.6020/0.3291/0.2802/0.2639, union10 0.4559/0.3859/0.3737/0.3693.
+The eval path is faithful; the bug is in the reference convention only.
+
+A2 (the TRAINING convention, pos p vs experts[r+p]) - the true sep5 OOS
+reference (argmax / tin10 / strict10 / cov24):
+  pos0  0.3905 / 0.8850 / 0.6020 / 0.8139
+  pos1  0.3234 / 0.8132 / 0.5283 / 0.7452
+  pos2  0.2666 / 0.7333 / 0.4559 / 0.6656
+  pos3  0.2271 / 0.6712 / 0.4034 / 0.6046
+
+B (the production capture, same convention, GT recomputed offline):
+  pos0  0.3486 / 0.9065 / 0.5910 / 0.8002
+  pos1  0.2357 / 0.7575 / 0.4719 / 0.6866
+  pos2  0.1695 / 0.6244 / 0.3719 / 0.5715
+  pos3  0.1318 / 0.5341 / 0.3115 / 0.4942
+(cross-check vs head_eval_prod.py: argmax/cov24/union identical.)
+
+### The verdict (the section 94 decision tree, re-derived)
+
+B vs A2 (production vs the true sep5 OOS reference):
+  pos0: argmax -4.2pp, tin10 +2.2pp  -> essentially in-domain
+  pos1: argmax -8.8pp, tin10 -5.6pp
+  pos2: argmax -9.7pp, tin10 -10.9pp
+  pos3: argmax -9.5pp, tin10 -13.7pp  -> the gap grows with lead distance
+The inputs are NOT broken: pos0 is at the sep5 level, the calibration is
+monotone, the L2 fingerprint matches. The production degradation is a real
+but moderate domain/quantization drift that hits the longer leads harder.
+The engine's 14.5% was the CAPTURE BUG (corrupted head inputs = random
+offers ~ 16% random baseline), not a head deficiency: with clean inputs the
+same windowed metric is 83.6% offline.
+
+So the prefetch signal is REAL and strong once the inputs are clean. The big
+win is the capture fix (random -> 83.6% windowed). Phase B (fine-tune on the
+production captures, which are the sample collectors) is OPTIONAL: it could
+recover the ~9pp argmax / ~6-14pp tin10 gap vs sep5 OOS, but the head is
+already usable for prefetch as-is.
+
+### Next steps (USER's call)
+
+1. Re-measure the LIVE engine hit rate with the fixed build (the offline
+   83.6% is my eval code; the engine's predict path must be confirmed to
+   transfer). GPU is shared: the 4060 Ti runs the Qwen server, so this is the
+   USER's decision (the 3060 capture run cannot feed predictions back:
+   capture-only harness, fpred=0 poff=0 phit=0).
+2. Optional phase B: fine-tune head184 on the production captures
+   (2M params, CPU torch, cheap) to recover the drift gap.
+3. The section 94 decision-tree thresholds are OBSOLETE (calibrated on the
+   buggy reference); use the A2/B tables above as the reference instead.
+
+## 100. the LIVE engine hit rate with the fixed build (option 1) (2026-12-16)
+
+### The setup
+
+The original 14.5% (phit/poff = 100869/695664, the USER's 11-min run) was
+measured with the CORRUPTED head inputs (the capture bug). The predictor path
+is independent of the harness: build_predictor runs in the moe-stream init
+(llama-moe-stream.cpp:794) gated by the MOE_PREDICT env + head184.gguf next
+to the model (both present: D:\models\unsloth-UD-IQ4_XS\head184.gguf, 133 MB),
+so capture_dump with MOE_PREDICT=1 exercises the real predict + prefetch-fill
+path. The capture runs used only --moe-predict (the tap flag), no env -> the
+predictor was never built there (fpred=0), which is why the old captures could
+not measure it. The SNAP dump (moe-score-dump.txt in the CWD) is unconditional
+(llama-moe-stream.cpp:1338). The counter semantics (llama-moe-tier.cpp:1460):
+poff = keys offered per prediction set (pos 1..3 x 48 layers top-1 = 144/step,
+pos 0 stale-skipped at the consumer, llama-moe-stream.cpp:1353); phit = routed
+selections landing in the active window (expiry s+3). The random baseline for
+this unit: ~9 window keys/layer of 512, 10 routed -> ~0.176 expected hits per
+(step, layer) -> phit ~ 8.4/step, ratio ~ 5.9%.
+
+### The smoke (smoke_predict, 64 gen, 3060, MOE_PREDICT=1): VALID
+
+The predictor loaded and ran (the INFO line is absent from the harness log,
+but the counters prove it): SNAP t=172: fpred=428, poff=9216 (= 64 x 144,
+exact), phit=4805, puse=171, pdrop=160, pexp=3015.
+- phit/opportunity = 4805/(64*48) = 1.56 hits per (step, layer), vs the ~0.176
+  random expectation = 8.9x baseline; phit/poff = 52.1% vs 14.5% corrupted
+  (3.6x, same unit) and ~5.9% random.
+- Consistent with the offline windowed 83.6% (Poisson P(>=1 | mean 1.56) ~ 79%).
+- Margin bins INVERTED vs the sep5 calibration: the hit share falls with the
+  margin bin (676/1093 = 62% bin0 -> 196/602 = 33% bin5, thresholds
+  0.1/0.25/0.5/1/2/4/8/16/32). The top-1-only offers + the production drift may
+  explain it; secondary (the fill path does not gate on the margin yet).
+- puse=171 vs pdrop=160 vs pexp=3015: most predicted fills expire unused
+  (known, section 76; the USEFULNESS is a separate question from the accuracy).
+- The known shutdown assert recurred (exit 1 after done; section 98 note).
+  The layer-30 prefill RAM-pool warnings recurred (pre-existing).
+- Decode rate ~1.2 tps in capture mode (the tensor dumps dominate; the
+  predictor CPU load is on top). The LIVE tps on the production harness is the
+  USER's measurement (the 4060 Ti runs the Qwen server, untouched).
+
+### The full run (20261216_predict_full, 1024 gen, 3060): THE NUMBER
+
+Same flags + MOE_PREDICT=1, tag head184_predict_full_3060. 1024/1024 decodes,
+1231 rows, ~16 min. SNAP t=943.9: fpred=6972, poff=147456, phit=88892,
+pexp=48480, puse=2952, pdrop=3030. fill=1405597 total.
+- poff = 147456 = 1024 x 144 EXACT: one prediction set per decode step, no
+  missed predictions in 1024 steps.
+- phit/poff = 60.3% (vs 14.5% corrupted, 52.1% smoke). The original run had
+  0.435 hits/opportunity (2.5x random); this one has 88892/(1024*48) = 1.81
+  hits/opportunity = 10.3x the random baseline (0.176). 4.2x the corrupted run
+  on the same unit.
+- Per-selection: 88892/(1024*48*10) = 18.1% of the routed selections land in
+  the window (random 1.76%).
+- Poisson consistency: P(>=1 | mean 1.81) = 1 - e^-1.81 = 83.6% = the offline
+  windowed rate EXACTLY. The engine and the offline sim agree.
+- Margin bins INVERTED confirmed at scale (hit share per offered bin): 70.4%
+  bin0 -> 69.1 / 67.2 / 61.1 / 49.9 / 38.4 / 27.8% bin6. The hits concentrate
+  on the LOW-margin predictions, opposite of the sep5 calibration. The fill
+  path does not gate on the margin (pbo/pbh diagnostic only), so nothing is
+  blocked; but a future margin-gated prefetch would be COUNTERPRODUCTIVE as-is.
+- fpred=6972 = 0.5% of the 1.4M fills: the predictor is a minor fill actor.
+  puse=2952 vs pexp=48480: most predicted keys expire unused (section 76,
+  the USEFULNESS question stands; the ACCURACY question is now settled).
+- The known shutdown assert recurred (exit 1 after done; section 98). The
+  layer-30 prefill RAM-pool warnings recurred (pre-existing). The DUP_FIRST
+  line fired once at the first tick (t=101.5, dup_key=15490 il=30, steady=1).
+- Decode rate 1.2 tps in capture mode (the tensor dumps dominate). The LIVE
+  tps on the production harness is the USER's measurement (the 4060 Ti runs
+  the Qwen server, untouched).
+
+### The verdict (option 1 COMPLETE)
+
+The capture fix TRANSFERS to the live engine: with clean head inputs the
+predictor offers 144 keys/step and 10.3x-random selections land in the window
+(18.1% per selection), consistent with the offline 83.6% windowed rate. The
+original 14.5% was the corrupted-input artifact, as diagnosed. The head184
+prefetch signal is REAL on the production path. Open items: (a) the inverted
+margin calibration (do NOT gate fills on the margin without fixing the
+calibration first), (b) the fill usefulness (pexp >> puse), (c) the live tps
+on the production GPU (the USER's run).
+
+---
+
+## 101. PHASE B: fine-tuning head184 on the production capture (2026-12-16)
+
+The follow-up of section 99/100: close the production drift gap (~9pp argmax
+pos3 vs the sep5 OOS reference) by fine-tuning the head on the production
+distribution + a replay of the original training distribution.
+
+### The design (the author's recipe, lower LR)
+
+- Start: 184_5tap_head_2M.pt (cfg M=1 gamma=4 d=512 n_layers=3, the author's
+  normalization buffers KEPT - not recomputed: the FT data has a different
+  distribution and the head was trained with those buffers)
+- Loss: identical to train_route_drafter (route_drafter.py:231/257): dense BCE
+  over the 24576 flattened keys, pos_weight = (NKEYS/480-1)*0.1 = 5.02,
+  AdamW wd=0.01, OneCycleLR pct_start=0.05 cos, grad clip 1.0
+- LR 5e-5 (10x below the original 5e-4), 6 epochs, bs 128
+- Data: the production capture decision rows (1021 rows, r in [n_prompt,
+  n_rows-4], GT recomputed OFFLINE from moe_in_all + the GGUF gate weights,
+  cached prod_gt10.npy) oversampled x5, + 16000 rows from the batch-002b TRAIN
+  split [0, 50270) (the author's original training distribution, replay)
+- Labels: flattened keys layer*512 + expert (verified: sim.py:98
+  "keys = layer * num_experts + experts", route_drafter.py:215 "keys < 24576")
+- Gate every epoch: sep5 test [72600, 90749) step 4, A2 convention (the OOS
+  reference: must NOT degrade) + the production capture (the target: must
+  improve). A checkpoint per epoch -> pick the best.
+- Script: D:\Temp\opencode\head184\ft_head184.py (FT_TAG/FT_EPOCHS/FT_REHEARSAL
+  env overrides; results ft_v1_results.json; checkpoints 184_ft_v1_ep1..6.pt)
+
+### Two bugs found by the smoke, fixed before the full run
+
+1. eval_sep5 passed top24[:, None] (5-dim) instead of top24[:, p][:, None]:
+   broadcast error. Fixed.
+2. The sep5 rows go up to 90748 (max row 90747): with p=3 the label row
+   reaches 90751, out of bounds. The repro masks with ok = tg < n; the FT
+   eval now does the same (the A2 masking). Fixed.
+(The smoke also validated the path end-to-end: baseline pre-print EXACT.)
+
+### The results (6 epochs, 1.6 min/epoch, loss 0.1095 -> 0.0881)
+
+The baseline pre-print reproduced the references EXACTLY (sep5 pre = the A2
+table, prod pre = the B table): the eval path is faithful.
+
+Production (the target, in-sample by design - the capture rows are in the
+training pool; the OOS gate is sep5):
+
+| pos | argmax pre -> ep6 | tin10 pre -> ep6 |
+|-----|-------------------|------------------|
+| 0   | 0.3486 -> 0.4064 (+5.8pp)  | 0.9065 -> 0.9603 (+5.4pp)  |
+| 1   | 0.2357 -> 0.3411 (+10.5pp) | 0.7575 -> 0.9324 (+17.5pp) |
+| 2   | 0.1695 -> 0.3043 (+13.5pp) | 0.6244 -> 0.9101 (+28.6pp) |
+| 3   | 0.1318 -> 0.2671 (+13.5pp) | 0.5341 -> 0.8761 (+34.2pp) |
+
+sep5 test (the OOS gate): argmax 0.3905/0.3234/0.2666/0.2271 ->
+0.3841/0.3193/0.2626/0.2220 (-0.4..-0.6pp), tin10 0.8850/0.8132/0.7333/0.6712
+-> 0.8809/0.8072/0.7247/0.6609 (-0.4..-1.0pp). A small, monotone fine-tuning
+tax; the improvement saturates at epoch 4-5 (ep5 vs ep6: sep5 identical,
+prod +0.1..+0.3pp). The drift gap is CLOSED and REVERSED: prod pos3 argmax
+0.2671 is now ABOVE the sep5 OOS 0.2220 (before: 0.1318 vs 0.2271).
+
+Checkpoint choice: ep6 (best on prod, sep5 flat vs ep5, LR fully annealed).
+
+### The GGUF export
+
+- export_head184_ft.py (the phase B deliverable): same tensor layout as the
+  production export_head184.py, parametrized in.pt/out.gguf.
+- head184_ft_v1_ep6.gguf (134.0 MB) written to D:\Temp\opencode\head184\.
+- check_ft_gguf.py: 66 tensors, names/shapes IDENTICAL to the production
+  head184.gguf, KV field names identical; the weights differ (h184.out
+  max|d| = 0.024, l0.attn_q 0.0065 - sane for LR 5e-5).
+
+### The engine smoke is NOT done yet (the head path is hardcoded)
+
+build_predictor (llama-moe-stream.cpp:884) locates the head with
+find_next_to(model.path, "head184.gguf"): NO env/CLI override. The production
+head184.gguf lives next to the model in D:\models\unsloth-UD-IQ4_XS\ (the Qwen
+server on the 4060 Ti may load it: DO NOT swap it without the USER). Option
+for the smoke: a hard-link directory (the 3 model shards hard-linked + the FT
+head renamed head184.gguf, both on D:) pointed at by -m, on the free 3060.
+
+### Next steps
+
+1. Engine smoke of the FT head on the 3060 (hard-link dir or the USER's
+   choice): validate the C++ load + the online hit rate vs the 60.3% baseline.
+2. The USER's production tps run with the FT head (the 4060 Ti, their call).
+3. Open from section 100, unchanged: the inverted margin calibration (do NOT
+   gate on the margin), the fill usefulness (pexp >> puse).
+
+---
+
+## 102. the FT head in the engine: the smoke (2026-12-16)
+
+The phase B checkpoint (ep6) loaded in the live engine and validated.
+
+### The setup: the hard-link directory (production untouched)
+
+build_predictor locates the head with find_next_to(model.path, "head184.gguf")
+(llama-moe-stream.cpp:884): NO env/CLI override, and the production head lives
+next to the model in D:\models\unsloth-UD-IQ4_XS\ (the Qwen server on the
+4060 Ti may load it: do NOT swap). Solution: D:\Temp\opencode\model_ft\ with
+the 3 model shards HARD-LINKED (same volume, zero space, the originals intact)
++ head184.gguf = a copy of head184_ft_v1_ep6.gguf (133,992,320 bytes, the same
+size as the original: same architecture). -m pointed at the linked shard 1.
+The geometry check (llama-moe-stream.cpp:888) compares the BIG model, not the
+head, so it passes; predictor->init loaded the FT GGUF (tensor names/shapes
+verified identical to the production export, check_ft_gguf.py).
+
+### The smoke (20261216_ft_smoke, tag head184_ft_smoke_3060, 64 gen, 3060)
+
+Same command as smoke_predict (one variable: the head weights). SNAP t=206.6:
+fpred=437, poff=9216 (= 64 x 144 EXACT), phit=6058, pexp=2181, puse=136,
+pdrop=216.
+
+| metric | original head (smoke) | FT head (smoke) |
+|--------|----------------------|-----------------|
+| phit/poff | 52.1% | **65.7% (+13.6pp)** |
+| hits/opportunity | 1.56 (8.9x random) | **1.97 (11.2x random)** |
+| pexp / puse / pdrop | 3015 / 171 / 160 | 2181 / 136 / 216 |
+
+The margin bins are still INVERTED (hit share falls with the margin: bin0
+749/868 = 86.3% -> bin6 20/67 = 29.9%) but bin0 is now 86.3% vs ~62% for the
+original head. The offline production gain (+13.5pp argmax at pos2-3) TRANSFERS
+online (+13.6pp windowed, same scale). The known shutdown assert (exit 1 after
+done) and the layer-30 prefill warnings recurred (pre-existing); DUP_FIRST
+fired once at the first tick (t=204.9, dup_key=16679 il=32).
+
+### Verdict and next steps
+
+The FT head loads and is substantially BETTER in the live engine. Open:
+1. the full 1024-step FT run (the direct comparison vs the 60.3% full-run
+   number of section 100),
+2. the USER's production tps run with the FT head (the 4060 Ti, their call),
+3. unchanged: the margin calibration (do NOT gate on it), the fill usefulness.
+
+---
+
+## 103. the full FT run (1024 steps, 3060): the gain holds at scale
+
+Same command as 20261216_predict_full (section 100), one variable: the FT head.
+Tag head184_ft_predict_full_3060, dir 20261216_ft_predict_full. 1024/1024
+decodes, 1231 rows, exit 1 = the known shutdown assert (cosmetic).
+poff = 147456 = 1024 x 144 EXACT (no missed predictions).
+
+### SNAP final: FT vs original (both 1024 steps)
+
+| counter | original head | FT head | delta |
+|---------|--------------|---------|-------|
+| phit / poff | 88892 (60.28%) | 95182 (64.55%) | +4.27pp (+6290 hits, +7.1%) |
+| hits/(step,layer) | 1.81 (10.3x random) | 1.94 (11.0x random) | +7.1% |
+| pexp | 48480 | 42124 | -13.1% |
+| puse | 2952 | 2581 | -12.6% |
+| pdrop | 3030 | 2812 | -7.2% |
+| swap | 161964 | 158608 | -2.1% |
+| fill | 1405597 | 1277311 | -9.1% |
+| fpred | 6972 | 5999 | -14.0% |
+
+### Margin bins (hit share per bin, pbh/pbo): still INVERTED, FT wins every bin
+
+| bin | original | FT |
+|-----|----------|-----|
+| 0 | 11578/16445 = 70.4% | 10680/13510 = 79.1% |
+| 1 | 69.1% | 77.2% |
+| 2 | 67.2% | 74.5% |
+| 3 | 61.1% | 66.2% |
+| 4 | 49.9% | 56.2% |
+| 5 | 38.4% | 41.6% |
+| 6 | 147/528 = 27.8% | 398/1382 = 28.8% |
+
+### Reading
+
+The smoke gain (+13.6pp at 64 steps) SHRINKS to +4.27pp at full scale because
+the ORIGINAL head improves late in the run (52.1% at 64 steps -> 60.28% full)
+while the FT head is flat (65.7% -> 64.55%). The honest comparison at equal
+scale is +4.3pp windowed hits, +7.1% absolute hits, and FEWER fills/swaps
+(fill -9.1%, swap -2.1%) - the FT head needs less prefetch work for more hits.
+The inverted margin ordering persists at scale (do NOT gate fills on margin).
+
+### Verdict and next steps
+
+Phase B is validated end-to-end at full scale: offline +13.5pp argmax ->
+online +4.3pp windowed (conservative: the windowed metric counts 3 positions
+against top-1, and the FT gains are concentrated at pos2-3).
+Open: the USER's production tps run with the FT head (4060 Ti, their call),
+the fill usefulness question (pexp >> puse, section 76).
+
+## 104. tps A/B on the 3060: INCONCLUSIVE, the engine is not run-to-run deterministic
+
+Goal: measure the FT head's live tps effect with step4_dump (the production
+harness) on the free 3060, instead of the blocked 4060 Ti production run.
+Design: temp 0, seed 42, p1_tech prompt, 256 gen, one variable = head weights
+(ORIG from D:\models\, FT from the hard-link dir D:\Temp\opencode\model_ft\).
+Predictor wired to the tier prefetch (tier->set_pred_source), so head quality
+drives the prefetch directly.
+
+### Runs
+
+| run | dir | head | decode_tps | ttft_ms | warmup | fill | swap | miss | phit/poff |
+|-----|-----|------|-----------|---------|--------|------|------|------|-----------|
+| ORIG1 | tps3060_orig | original | 0.581 | 76399 | 83.3s | 565994 | 51992 | 70454 | 20980/36864 = 56.9% |
+| FT | tps3060_ft | FT ep6 | 1.562 | 49285 | 67.4s | 380840 | 38928 | 67814 | 21443/36864 = 58.2% |
+| ORIG2 | tps3060_orig2 | original | 1.400 | 51293 | 56.5s | 415929 | 41097 | 67694 | 21723/36864 = 58.9% |
+
+All three: 256/256 decodes, poff = 36864 = 256 x 144 EXACT (predictor active),
+86 zero-row warnings = 86 load failures (same known pattern), exit 1 = the
+known shutdown assert. ORIG2 is a control re-run of ORIG1 added after the
+sanity check failed (see below).
+
+### Key finding: the token-chain sanity check is INVALID
+
+token_ids.bin (506 rows x 2 ints; rows 250-505 = generated, field 1 = sampled):
+
+- ORIG1 vs ORIG2 (SAME head, SAME config): first diff at int 503 = row 251
+  field 1 -> the 2nd generated token already differs; 492/502 generated ints
+  differ. The chains diverge completely after ~1 token.
+- ORIG1 vs FT: first diff int 511 (6th generated token). ORIG2 vs FT: int 503.
+
+So temp 0 does NOT give an identical chain in this fork: the async prefetch
+timing changes the pool composition, flips a near-tie early in generation, and
+the greedy chain diverges from there. The "identical token chain = built-in
+sanity" assumption used to design this A/B is FALSE. Do not use it again.
+
+### Reading
+
+1. ORIG1 is an environment outlier, not a head effect: slower warmup (83s vs
+   56s) and ttft (76s vs 51s), much higher fill/swap (566k/52k vs 416k/41k),
+   lower phit. It ran first at 10:40 under strata-server contention / cold
+   state. Comparing it to FT is meaningless.
+2. The two warm runs (FT vs ORIG2): tps +11.5% (1.562 vs 1.400), fill -8.4%,
+   swap -5.3%, miss flat. Direction consistent with the section 103 hit-rate
+   gain (fewer fills/swaps for more hits), but n=1 per arm and the chains
+   diverge after token 2, so this is NOT a controlled comparison.
+3. The head-quality gain itself is solid and chain-independent: offline
+   argmax/tin10 on identical cached GT rows (section 101) plus the smoke
+   (+13.6pp) and full (+4.27pp) live runs (sections 102-103). What is NOT
+   pinned down is how much of it converts to tps.
+
+### Verdict and next steps
+
+- tps A/B: INCONCLUSIVE from single runs. The between-run variance (ORIG1
+  0.58 vs ORIG2 1.40 with the SAME head) dwarfs the FT delta.
+- To make a tps claim: interleaved repeats (ORIG, FT, ORIG, FT, ...), at
+  least 3 per arm, same time window, compare distributions - USER's call
+  (each run ~5 min on the 3060).
+- The 4060 Ti production run stays blocked while strata.exe serves the GPU.
+- Known recurring noise, unchanged: shutdown assert, layer-30 prefill zero
+  rows, DUP_FIRST at tick 0.
+
+## 105. the interleaved A/B (option a): no tps signal, and the hit gain does not transfer to p1_tech
+
+Protocol (user approved): 6 runs, interleaved O-F-O-F-O-F, same time window
+(11:00-11:52), per-run environment snapshots (start/end wall clock, free RAM,
+nvidia-smi). step4_dump, temp 0, seed 42, p1_tech, 256 gen, predictor on
+(poff = 36864 exact in all 6). Dirs tps_ab/{o1,f1,o2,f2,o3,f3}.
+
+### Results
+
+| run | arm | tps | ttft_s | phit% | fill | swap |
+|-----|-----|-----|--------|-------|------|------|
+| o1 | ORIG | 0.634 | 92.9 | 59.21 | 505242 | 49004 |
+| f1 | FT | 0.602 | 91.8 | 58.77 | 518939 | 49695 |
+| o2 | ORIG | 0.677 | 91.4 | 58.22 | 485820 | 48914 |
+| f2 | FT | 0.758 | 90.8 | 58.41 | 462660 | 48423 |
+| o3 | ORIG | 1.639 | 55.4 | 58.86 | 398615 | 37479 |
+| f3 | FT | 0.782 | 87.1 | 58.96 | 446489 | 49042 |
+
+tps: ORIG median 0.677 (range 0.634-1.639, 2.6x), FT median 0.758 (range
+0.602-0.782). Paired diffs: +5.0% / -12.0% / +52.3% - no consistent sign.
+The FASTEST run of the whole suite (o3, 1.639 tps, ttft 55s vs ~91s) was an
+ORIG run. The single-run "FT 2.7x faster" of section 104 was pure noise.
+
+phit: dead heat. ORIG mean 58.76% (58.22-59.21), FT mean 58.71%
+(58.41-58.96). The +4.27pp FT gain of the prompt_en capture runs (section
+103) and the +13.6pp smoke gain do NOT reproduce here.
+
+### The transfer failure and its confounds
+
+The capture suite (where FT won) differs from the step4 suite in FOUR ways:
+prompt (prompt_en.txt vs p1_tech.txt), sampling (capture_dump default temp
+0.80, common.h:241, vs our --temp 0), harness binary (capture_dump vs
+step4_dump), -c (16384 vs 8192). The predictor input path is IDENTICAL: both
+harnesses enable the all-layer router capture (capture_dump.cpp:336,
+step4_dump.cpp:413-415) and the same llama.dll wires tier->set_pred_source.
+Not decomposed which confound matters; prompt distribution is the prime
+suspect (both prompts are English technical text on the same topic but the
+routing differs).
+
+Note: run_20_6.ps1 (the production verification script) uses p1_tech by
+default (line 56). So the production-relevant configuration shows NO FT
+benefit: the head advantage measured on prompt_en and on the offline strata
+GT (section 101) is distribution-dependent.
+
+Bin structure (pbo/pbh) in these runs: still INVERTED (bin0 ~72% hit -> bin6
+~20%), FT puts more mass in the high-margin bins and is slightly better per
+bin (e.g. bin5: FT 37.1-37.3% vs ORIG 33.2-33.6%) but the net effect is zero.
+puse << pexp persists (345-526 uses vs 9.5-12k expected): the fill
+conversion question (section 76) is untouched and remains the dominant lever.
+
+### Verdict
+
+- tps A/B: CLOSED, negative on the 3060 with p1_tech. No head effect beyond
+  environment noise; do not claim a tps win for the FT head.
+- The FT head remains validated ONLY on: the offline strata GT (+13.5pp
+  argmax) and the prompt_en capture runs (+4.3pp hits, -9% fill).
+- Open levers, USER's call: (1) final production confirmation on the 4060 Ti
+  (low expectation now), (2) decompose the transfer failure (step4 +
+  prompt_en, or capture + p1_tech), (3) attack the fill conversion
+  (puse/pexp ~ 3-4%): the bottleneck is no longer head quality.
+
+## 106. The fill conversion analysis (option 3): the eviction policy kills the predictive prefetch
+
+Code read (tier :775-839 reconcile_ram, :920-1012 pred enqueue + fill_loop,
+:1160-1201 make_ram_room, :1455-1494 pred_window_update, :1496-1520
+record_hit; stream :2245-2257 the miss list + record_hit per selection;
+tier.h :46 tick_period_ms=5, :73-82 the fill caps) + the 6 A/B SNAPs.
+
+### Framing correction
+
+pexp is NOT the fill conversion metric: pexp = window keys never selected =
+the head/window precision (the 41% of predictions that miss the window, a
+head-quality number). The fill funnel is fpred -> {puse, pdrop}:
+
+| run | arm | fpred | puse | pdrop | pdrop/(puse+pdrop) | pexp | phit% |
+|-----|-----|-------|------|-------|--------------------|------|-------|
+| o1 | ORIG | 1603 | 345 | 1157 | 77.0% | 11209 | 59.2 |
+| f1 | FT | 1773 | 353 | 1155 | 76.6% | 11614 | 58.8 |
+| o2 | ORIG | 1543 | 432 | 1000 | 69.8% | 10218 | 58.2 |
+| f2 | FT | 1745 | 422 | 977 | 69.8% | 11692 | 58.4 |
+| o3 | ORIG | 1524 | 526 | 811 | 60.7% | 9500 | 58.9 |
+| f3 | FT | 1822 | 371 | 1174 | 76.0% | 12002 | 59.0 |
+
+Facts:
+- Only 4-5% of the predictions need a fill (fpred ~1600 vs poff 36864):
+  ~95% of the predicted keys are already RAM/VRAM resident at predict time
+  (the enqueue path skips them, tier :940-946).
+- puse + pdrop ~ fpred (94-97%): nearly every predicted fill resolves fast.
+- pdrop is 61-77% of the resolved fills IN ALL SIX RUNS: the eviction, not
+  the head, is what kills the predictive prefetch.
+
+### The structural cause
+
+- rank_of = the ranking statistic (strata count / EMA score). A predicted
+  fill is for a key that was NOT in RAM: either never selected (rank 0) or
+  seen-and-decayed (low rank). Both eviction paths sort the bound keys by
+  rank ASCENDING and drop coldest first (reconcile_ram :818-822,
+  make_ram_room :1177-1181): the pending predicted fill is the FIRST victim.
+- The pool is pinned at the cap: ram_bytes=6440059392 identical in all six
+  runs (--moe-ram-cap 6442450944). Eviction pressure is constant.
+- make_ram_room runs on every demote/swap/promote allocate: prom+dem+swap
+  ~90k/run over 300-600s = hundreds per second, each one evicting coldest
+  first. reconcile_ram additionally fires every 5ms tick (tier.h:46).
+- A predicted fill's RAM residency window is therefore ~1 tick (5ms), while
+  the prediction window is 3 decode steps (seconds at these speeds). The
+  fill structurally cannot survive to be used: puse is tiny NOT because the
+  prediction is wrong (phit 58-59% of window keys ARE selected) but because
+  the filled key is evicted before the selection arrives.
+- pred_fill_pending_ is inserted at ENQUEUE time (:978) and only removed by
+  record_hit (puse, :1516) or an eviction drop (pdrop, :836/:1190). The fill
+  thread never removes it on load completion; the window expiry
+  (pred_window_update :1472-1480) never cleans it either. So a fill that
+  loads and is then evicted counts as pdrop even though the SSD read was
+  wasted; a fill still in the queue that gets dropped costs no SSD read.
+  The counters cannot split these two cases.
+
+### Secondary leaks (not measured)
+
+- The predicted fills enter the fill queue at the TAIL, after the score
+  batch (the comment at :922-924 says low priority is deliberate). Queue cap
+  512 (tier.h:78); a drop at the queue-full check (:969-971) has NO counter.
+- puse is a proxy: it counts a selection that consumed a pending fill, but
+  does not prove the fill had completed (the selection could still have been
+  an SSD miss with the fill in flight).
+
+### Fix candidate (CORE change, needs USER approval)
+
+Protect the pending predicted fills from the eviction while the window is
+open: skip the pred_fill_pending_ keys in the reconcile_ram / make_ram_room
+eviction sort (or give them a rank floor while pending). The protection is
+bounded by the window lifetime (3 steps), so it cannot starve the cache.
+Tier tests: grep clean for pred_fill/pdrop/puse - no existing check covers
+this semantics, the 246 checks stay untouched; a new check can be added.
+
+Expected effect, honestly bounded: ~1000 fills/run currently die to
+eviction; saving them converts at most that many potential critical-path SSD
+reads into RAM hits = up to ~3% of ssd (~37-39k/run). A few percent of tps
+at best, NOT a revolution - but it is the designed mechanism of the
+predictor finally working, and the change is cheap (an eviction skip).
+
+Next: USER approval on the eviction-protection design, then implement +
+tier check + rebuild (dll AND harness, SHA256 match) + A/B on the 3060
+(same protocol as section 105, the metric is pdrop/puse + ssd, not wall).
+
+## 107. The eviction-protection fix: implemented, tier-tested, rebuilt
+
+USER approved the design ("ok procedi"). Implemented in
+src/llama-moe-tier.cpp: 4 edits, 74 lines added, 0 removed.
+
+1. reconcile_ram EVICT loop: snapshot pred_fill_pending_ once under pred_mu_
+   before the victim loop, skip the protected keys. The snapshot is taken at
+   eviction start; this tick's pred enqueues happen later in the same tick
+   (the EVICT block precedes the pred enqueue), so no race.
+2. make_ram_room: the same skip (the do_demote / do_swap path).
+3. load_on_demand (the compute-thread eviction, the evict_victim list): the
+   same skip. This is the hottest path (a decode miss); without it the fix
+   does nothing. It never counted pdrop, so the counter semantics are
+   unchanged.
+4. pred_window_update: after the pred_active_ rebuild, erase from
+   pred_fill_pending_ every key no longer in any live window set. A key
+   predicted in consecutive sets stays protected (correct); the protection
+   is bounded by the window lifetime, so the cache cannot starve.
+
+No new counters, no fill-queue cancellation, no proactive RAM drop on
+expiry (the natural eviction handles it): the minimal change, as approved.
+
+Threading: the only lock nesting in the file is fill_mu_ -> pred_mu_ (the
+pred enqueue); the new code takes pred_mu_ alone, no deadlock risk. A
+concurrent record_hit erase during an eviction is benign: a protected key
+in use is a key that is not dropped anyway.
+
+Tier test 28 (expert-stream/tier/test_tier.cpp): a predicted fill survives
+eviction pressure while its window is open (the cold unprotected key is the
+victim instead, pred_fill_drop stays 0); after the window turns expire the
+fill key leaves pred_active_ and the next eviction drops it again. Result:
+341 checks, 0 failures (the suite grew past the 246 count of the older
+sections; all pre-existing checks pass, including tests 26/27).
+
+Rebuild (the USER runs the GPU tests; the agent only builds):
+- llama.dll: cmake --build build --config Release --target llama
+  new SHA256: 1175035D43B7A46E461743C3BAE9386588710BC1A1007C7C094D7700C00F941A
+  (was AF20F11E...). Only llama-moe-tier.cpp recompiled: the dirty kvex
+  sources (qwen4exp.cpp, llama-kv-cache.cpp) predate the AF20F1 build, so
+  nothing else changed. One variable, as required.
+- step4 harness rebuilt; the POST_BUILD copy verified: the dll next to
+  step4_dump.exe has the same SHA256 (MATCH).
+- strata.exe runs its own engine (0.1.77 under AppData) and does not lock
+  build\bin\Release\llama.dll; the rebuild did not touch the production
+  model dir.
+
+Next: the 3060 A/B (the USER runs it). Same step4 protocol as section 105:
+ORIG head, one variable = the dll, archive the SNAP dumps before the run.
+The metric is the fill funnel (the pdrop share of resolved fills should
+fall, puse should rise, ssd reads should fall), NOT the wall clock and NOT
+phit% (section 105 showed phit is flat on p1_tech regardless of head).
+
+## 108. the three predict modes + the RouterLookahead predictor (implemented)
+
+The fill-fix A/B (section 107's "next") ran on the 3060, 3+3 interleaved,
+step4 protocol. Verdict: mechanically successful but tps-neutral.
+- pdrop 24-30% -> 0% (3/3 pairs): the eviction-protection fix works exactly
+  as designed; no predicted fill is evicted while its window is open.
+- tps FLAT (median 4.83 -> 4.74): no wall-clock gain on p1_tech.
+- phit slightly DOWN (59.1% -> 56.6%, consistent 3/3): protecting the
+  predicted fills crowds out the score-driven residents a little.
+- puse down (~807 -> 675), fill churn -28% (133952 -> 95998), ssd slightly up.
+So the fix is tps-neutral with a small phit cost. The USER's keep-vs-revert
+decision is DEFERRED (the AF20F1 dll is intact at
+expert-stream/step2/harness/build/Release/llama.dll for a revert).
+
+Three-mode goal (USER): adaptive / neural / lookahead selectable, lookahead
+the candidate default (training-free). USER decisions: route = CPU matmul
+(Strata-style), default = adaptive, phasing = direct Phase 2 (the switch and
+the predictor land together).
+
+Implemented (this session), all additive, the tier untouched:
+- mode switch: MOE_PREDICT_MODE=adaptive|neural|lookahead, default adaptive;
+  MOE_PREDICT=1 kept as the back-compat alias for neural. Shared helper
+  llama_moe_pred_mode_from_env() (llama-moe-predictor.cpp/.h), read by both
+  the context (the router capture is now only for neural) and the stream.
+- RouterLookahead (llama-moe-stream.cpp): at init each streamed MoE layer's
+  router ffn_gate_inp (kept unquantized, so F32/F16/BF16, no dequant) is
+  copied to the host (~246 MB for 47 layers). A worker thread applies
+  W_{L+1} * h_L and top-k's it (the hypothesis h_L ~= h_{L+1}) while layer L
+  runs. The tap is in run_layer_gpu_dispatch (the CUDA decode path): h_L is
+  already on the host there (the async D2H of cur, drained by the dispatch
+  event), so the tap is a memcpy + notify, no new sync. The prediction is
+  published through the SAME pred_source -> pred_window_update pipeline as
+  the neural predictor (the tier is strategy-agnostic); the pred_source
+  lambda branches on lookahead_on and emits the latest per-layer snapshot.
+- Timing caveat (honest): the tier tick is 5 ms and a layer is ~1.5 ms, so a
+  "1 layer ahead" prediction cannot beat the current token's layer L+1. The
+  expected benefit is cross-token cache warming (the predicted experts are
+  reused at the next token), not a same-token prefetch. Empirical, needs the
+  GPU A/B. Strata reports +14% decode / ~-50% planned SSD reads on their
+  model.
+
+Rebuild (the USER runs the GPU tests; the agent only builds):
+- llama.dll SHA256 1A46753F68E7EF6E540C874099A2DD19CDA0A96411D772846DF355FFBF35A1DF
+  (was 1175035D... the fill fix). Recompiled: llama-moe-stream.cpp,
+  llama-context.cpp, llama-moe-predictor.cpp (the mode helper).
+- tier tests: 341 checks, 0 failures (the suite does not link the stream, so
+  the lookahead has no tier-test coverage; the matmul is verified by
+  construction and the real signal is the GPU A/B).
+- step2 harness rebuilt; the POST_BUILD dll copy SHA256 MATCH.
+
+Next: the GPU A/B (the USER runs it, free 3060): adaptive vs lookahead vs
+neural, one variable = MOE_PREDICT_MODE. The funnel metrics (pdrop/phit/puse/
+ssd) plus tps. The lookahead branch needs a model with ffn_gate_inp; if the
+router type is not F32/F16/BF16 the layer is skipped with a warning (the run
+log reveals the actual type).
+
+## 109. the three-strategy A/B verdict + the mix wave (implemented)
+
+### The USER's three-strategy A/B (both GPUs, strata stopped): the baseline to beat
+
+- adaptive >13 tps (WINNER), strata lookahead ~12, neural ~11 (last).
+- USER reading: the prefetch arms lose because they cannot write MoE into VRAM
+  in time and stall inference; adaptive wins because it writes far less (only
+  on divergence from the ideal set); the VRAM write is the real bottleneck;
+  the predictions are already stale when they write.
+- Agreed direction: the MIX = keep the adaptive trigger (the divergence), the
+  prediction only advises WHAT to load (a high-confidence subset). Not a full
+  prefetch. Both predictors to be tried (lookahead first, the user: lookahead
+  cannot diverge much from adaptive because the score already learns the
+  router choices; the neural arm is the novelty test).
+
+### The mix design (the decisions)
+
+- Trigger UNCHANGED: score-driven, event-driven (the divergence). The ideal set
+  stays purely score-based: NO prediction-aware divergence (the cold-start
+  trap: a predicted expert is cold because new, the score cannot tell
+  "cold-because-new" from "cold-because-useless", mixing the two signals would
+  falsify the divergence - the USER's point).
+- Prediction = ADVISORY on the load content only: a small high-confidence wave
+  per prediction (mix_wave_cap = 4), confidence-descending, unique keys.
+- NO absolute margin threshold: the margins are uncalibrated and the ordering
+  is INVERTED on the neural head (sections 83/103: "do NOT gate fills on
+  margin"). The ordering + the cap are the whole filter. The calibration bins
+  (pbo/pbh) stay active: the mix runs regenerate the calibration data at the
+  new operating point.
+- Neural arm: positions p=1,2,3 (gamma=4, p=0 is the current token), the
+  top-1 per (p, layer) as the candidates. Lookahead arm: the top-1 per layer.
+- A loaded predicted expert lives or dies by score + the pred_fill_pending_
+  grace window (the existing mechanism; the tier is untouched).
+
+### The implementation (additive, stream only, the tier untouched)
+
+- MOE_PREDICT_MIX=1 env (read in build_predictor, the mix_on member), combined
+  with MOE_PREDICT_MODE=lookahead|neural. MOE_PREDICT=1 alias unchanged.
+- emit_mix_wave helper (anonymous namespace, llama-moe-stream.cpp): the
+  candidates sorted by confidence desc, dedup, cap 4.
+- pred_source lambda: the mix branch in both the lookahead and the neural
+  paths; the full-emission paths unchanged.
+- Files: src/llama-moe-stream.h (mix_on), src/llama-moe-stream.cpp (the
+  helper + the env read + the two lambda branches).
+
+### The build
+
+- llama.dll SHA256 5450EC65EEBDD842E93F447C84DEBAB3329D6A4FC2C64BD4C6CF3BBBC1730153.
+- tier tests: 341 checks, 0 failures.
+- step4 harness rebuilt; the POST_BUILD dll copy SHA256 MATCH (note: the
+  harness copy was STALE at 1175035D - the fill fix - before this rebuild;
+  the dll_ab A/B ran on the stale copies by design, the old/new split).
+
+### The 3060 A/B (the USER authorized the agent to run it: "fai il test
+### direttamente sulla 3060, io mi allontano per un ora")
+
+- Protocol: the dll_ab clone: step4_dump, p1_tech, temp 0, seed 42, 256 gen,
+  --moe-vram-mib 4096, --moe-ram-cap 6442450944, CUDA_VISIBLE_DEVICES=1 (the
+  3060; strata stays on the 4060 Ti, untouched).
+- Arms: a (adaptive, no predictor env), la (lookahead + MIX), n (neural +
+  MIX, the ORIG head - the production head184.gguf, untouched). 9 runs
+  interleaved a-la-n x3, same time window.
+- Scripts: D:\Temp\opencode\mix_ab\run_mix_ab.ps1 (+ run_mix_smoke.ps1),
+  the analyzer analyze_mix.py (the manifest + the last SNAP funnel + bins).
+- Results: (TO FILL after the suite)
+
+### The smoke + the contention note (before the suite)
+
+- smoke_la / smoke_n (n-gen 8, both mix arms): 8/8 decodes, no crash,
+  dll 5450EC65, the mix counters are live (la: poff=1430 puse=16 fpred=25;
+  n: poff=32, the margin bins filled). The mix code works.
+- Both smokes ~0.78 tps, ttft ~50 s: strata.exe is RUNNING on the 4060 Ti
+  (the Qwen server), the machine is in contention; consistent with the
+  0.6-1.6 tps band of section 105. The dll_ab baseline (4.6-4.7 tps, ttft
+  7.2 s) ran at 14:14-14:24 with strata NOT running (the 4060 Ti ~530 MiB).
+- Consequence: the mix A/B is internally valid (interleaved, one contention
+  state for all 9 runs), but the absolute tps is ~3-5x below the
+  strata-stopped numbers. Do NOT compare the mix tps with the 4.8 tps
+  fill-fix medians directly; compare the three arms only.
+- The 9-run suite launched in this state (run_mix_ab.ps1).
+
+### The 3060 A/B results (the suite, 17:53-18:40)
+
+9 runs, one dll 5450EC65 for all, the 3060 free the whole window,
+strata on the 4060 Ti (contention state for all 9 runs, ttft ~48 s vs
+the 7.2 s of the strata-stopped dll_ab).
+
+| arm | tps median | tps range | fill | swap | ssd | miss |
+|-----|-----------|-----------|------|------|-----|------|
+| a  adaptive | 1.331 | 1.29-1.40 | 396-467k | 41.5-43.0k | 39.0-42.2k | 68.4-69.1k |
+| la mix-lookahead | 1.347 | 1.33-1.35 | 408-439k | 41.6-41.9k | 39.7-40.3k | 67.0-68.2k |
+| n  mix-neural | 1.369 | 1.33-1.43 | 411-438k | 40.5-42.0k | 39.6-40.9k | 67.6-68.3k |
+
+- tps: NO significant difference, the three ranges overlap (~5% spread =
+  the noise). The mix neither helps nor hurts.
+- The workload is statistically identical across arms: the predictive
+  loads are negligible (la puse 171-195 = 0.04% of the fills, n puse
+  29-30 = 0.007%). The divergence trigger dominates everything, the mix
+  wave changes nothing measurable. pdrop=0 everywhere.
+- la funnel: poff ~35k (the emissions), phit 3.6% (a low hit rate),
+  the volume sits in the margin bins 3-4 (the small router margins),
+  puse ~180.
+- n funnel: poff=1024 exactly (4 keys x 256 steps, the cap), phit ~1900
+  > poff because phit counts the re-hits of the windowed keys (a key
+  offered once can be routed many times; not a bug), the bins 4-6 hold
+  the volume, puse ~30.
+- la1: a teardown-only access violation AFTER "done" (256/256, the dump
+  and the manifest complete, the data valid); the other 8 runs exit 0.
+- Verdict: the mix hypothesis is NOT confirmed at this operating point.
+  The prediction-advisory wave is too small to move the tps and the
+  contention compresses the three arms into the same noise band. The
+  13/12/11-level differences are NOT measurable here; a clean retest
+  needs the strata stopped (the USER's call).
+- The mix code stays (env-gated, default off, tier untouched); the data
+  gives no reason to keep it on, and none to revert it in a hurry.
+
+### The neural wave at a configurable fixed period (the USER's directive)
+
+- Directive: the neural prediction must be loaded at a configurable fixed
+  period (not every step).
+- Knob: MOE_PREDICT_MIX_PERIOD=N (int, default 1 = the every-step behavior,
+  unchanged). Read in build_predictor next to MOE_PREDICT_MIX; the log line
+  reports it when N > 1.
+- Gate: in the pred_source neural mix branch only (the USER said neural; the
+  lookahead arm is untouched). After the seq check and the pred_last_seq
+  update, the wave emits only when ++mix_emit_cnt % N == 0: the skipped
+  predictions are consumed (not re-examined) and NOT loaded. The counter is
+  under pred_mu; mix_period=1 short-circuits the gate (no counter traffic).
+- Side effect to remember: the tier rotates the prediction window only on an
+  emission (pred_window_update on a non-empty pull), so with period N each
+  loaded wave stays in the active union ~3N steps instead of ~3: fewer,
+  longer-lived loads. The predicted experts still live or die by score.
+- The predictor still runs every step (the capture + the head forward are
+  unchanged): the period gates the LOAD only, not the prediction.
+- Build: llama.dll SHA256 45240075A0CF096B00A3B4A6538B3853887DFFC407A5D1349A6473E979D1F4E5,
+  the harness POST_BUILD copy MATCH. tier tests: 341 checks, 0 failures.
+- Not tested on the GPU yet (the USER decides when: the machine is still in
+  the strata contention state). Expected evidence when run: the init log
+  line, and poff = 4 x (steps / N) instead of 4 x steps.
+
+- The mechanical test on the 3060 (the USER: "fai test su 3060"): run_period_
+  test.ps1, 2 runs, one variable (the period), neural + mix, n-gen 16.
+  period_n1 (control, default): poff expected 4 x 16 = 64. period_n4 (test):
+  poff expected 4 x (16/4) = 16 (the waves at the steps 4, 8, 12, 16).
+  The 4060 Ti was at 99% (the Qwen server active): the contention is worse
+  than the suite, but the test is on the counters, not on the tps.
+
+### The period test result (the 3060, 19:03-19:08): the knob works
+
+- period_n1 (control): poff=64 = 4 x 16 steps. EXACT.
+- period_n4 (test):    poff=16 = 4 waves x 4 keys (the steps 4, 8, 12, 16).
+  EXACT. The period gate scales the emissions exactly as designed.
+- Both: 16/16 decodes, exit 0, no crash. The funnel (16 tokens, too short
+  for any effect, mechanical check only): n1 phit=110 pexp=8 puse=0 fpred=5;
+  n4 phit=54 pexp=0 puse=1 fpred=1 (fewer waves -> fewer hits, as expected).
+- The init log line is NOT verifiable in console.log: the harness does not
+  capture the engine LLAMA_LOG_INFO lines (not even the layer "region" lines;
+  pre-existing, not from this change). The poff counter is the proof.
+- Status: the knob is verified mechanically. The tps effect needs a clean
+  window (the strata stopped): with period N the loads are N times rarer but
+  ~3N steps long-lived; whether that helps the tps is the open question.
+
+### The period sweep on the 3060 (the USER delegated it: "fare i test su periodi diversi")
+
+- The USER runs their own llama-server test on both cards; I take the 3060 for
+  a period sweep. State at launch: the 3060 empty (0 MiB), strata still loaded
+  on the 4060 Ti but ~idle (3% util, not the 99% of the suite window), free
+  RAM 21.6 GB.
+- run_period_sweep.ps1: neural + mix, MOE_PREDICT_MIX_PERIOD in {1,2,4,8},
+  2 reps each INTERLEAVED (P1-P2-P4-P8 x2 = 8 runs), n-gen 256, the dll_ab
+  flags. One variable per run: only the period. sweep_timing.tsv + the
+  per-run dirs sweep_p{P}_r{R}. analyze_sweep.py: the per-period medians +
+  the funnel + the poff check (expected ~4 x 256/period).
+- Expectation to state honestly: the predictive loads are ~0.04% of the fills
+  (the mix is tps-neutral, section 109), so changing the period scales an
+  already-negligible load; the tps effect is likely neutral again. The funnel
+  (poff scaling, puse, fill/swap) is the real signal of what the period does.
+- Result (the sweep finished 20:59, 8/8 runs exit 0): the per-period median
+  decode_tps is p1=1.445 (1.42-1.47), p2=1.450 (1.31-1.60), p4=1.599
+  (1.55-1.65), p8=1.448 (1.42-1.48). poff scales EXACT (1024/512/256/128 =
+  4 x 256/period), so the knob is mechanically confirmed at scale. puse
+  (the predictive fills the router actually picks) falls with the period:
+  26/21/12/2. The fill count is flat (~383k-412k). VERDICT: neutral again -
+  the p4 bump is inside the strata-contention noise band (the p2 range
+  1.31-1.60 overlaps it), and the predictive loads stay ~0.01% of the fills.
+  The period does what it says (scales the emissions) but the emission is
+  too small to matter at this operating point.
+
+## 110. the real bottleneck is the SSD fetch, and the prediction is a dead lever there (2026-12-16)
+
+### The timing dump: where the time actually goes
+
+- The moe-timing-dump.txt of a sweep run (cumulative ns per region, last
+  snapshot) says: fetch=96.1 s, total=116.8 s -> the expert FETCH is ~82% of
+  the time. matmul=13.2 s (11%), hit=5.4 s, mmq=7.2 s, evt=4.8 s, gate=0.63 s.
+  The compute and the gating are NOT the bottleneck; the expert data path is.
+- Why: the pool thrashes. Residency is ~3012 experts of 24576 (48 x 512) =
+  ~12%. Each token needs 480 experts (48 layers x k=10) but the fills are
+  ~1497/token = ~3x thrash: every expert is re-loaded ~3 times before it is
+  evicted. The pool (4 GB VRAM + 6 GB RAM) is too small to hold the router's
+  working set, so the misses go to the SSD and the SSD read dominates.
+
+### The prediction cannot fix this (the honest verdict)
+
+- The engine-side predictive hit rate is ~4% (puse/poff: 5/128 in the mech
+  check, 26/1024 and 12/256 in the period sweep). The prefetch lands in the
+  pool but the thrash evicts it before the router picks it.
+- Even a large wave is a tiny fraction of the fills: cap=32 would be ~2% of
+  the ~1497 fills/token. The margin gating (the calibration is now positive,
+  the old "inversion" of 83/103 was the corrupt capture) can raise the 4%
+  but not by orders of magnitude; it cannot fix the thrash.
+- So the prediction/mix line is a DEAD lever against the real bottleneck.
+  The cap sweep (the planned cascade step) is deprioritized: it would most
+  likely be neutral, and 50 min of GPU is better spent on the pool lever.
+
+### The cap + margin knobs (implemented, built, mechanically verified)
+
+- MOE_PREDICT_MIX_CAP=N (int, default 4): the wave size, replaces the old
+  constexpr mix_wave_cap. MOE_PREDICT_MIX_MARGIN=X (float, default 0 = off):
+  the min neural margin to load; emit_mix_wave breaks on the first candidate
+  below the floor (the candidates are sorted by margin descending). Both read
+  in build_predictor; the init log reports the cap and (when > 0) the margin.
+- emit_mix_wave now takes (cap, margin) as parameters; the two call sites
+  (the lookahead arm and the neural arm) pass mix_cap / mix_margin.
+- Build: llama.dll SHA256 F44CF0BB15570B7E7D153B712D0B2530DE8EE30EEBDC1DC8C4
+  1463C5847812BB, the harness POST_BUILD copy MATCH. tier tests: 341/0.
+- Mechanical check (the 3060, cap=8, period=1, n-gen 16): poff=128 = 8 x 16.
+  EXACT. The cap knob scales the wave exactly as designed (the margin knob is
+  structurally identical; its effect needs a real run to see the poff drop).
+
+### The pivot: the pool-size lever (the RAM cap sweep, in progress)
+
+- The USER chose the RAM-cap sweep over the cap sweep: attack the thrash
+  directly. RAM is 63.8 GB total, 24.1 GB free; the pool is 6 GB.
+- run_ramcap_sweep.ps1: --moe-ram-cap in {6 GB, 12 GB}, predictor OFF
+  (adaptive, so the fills are purely divergence-driven and the comparison is
+  clean), 2 reps each INTERLEAVED (6-12-6-12 = 4 runs), n-gen 256, the dll_ab
+  flags, the 3060. One variable per run: only the ram-cap. ramcap_timing.tsv
+  + the per-run dirs ramcap_{r6,r12}_r{R}. analyze_ramcap.py: the per-cap
+  medians + the fill/ssd/miss/evict funnel + the r12-vs-r6 delta.
+- Expectation to state honestly: the bigger pool raises the RAM residency, so
+  the SSD reads (ssd) and the misses (miss) should fall and the tps should
+  rise. The experts are ~74 GB (48 x 512 x ~3 MB IQ4_XS) vs ~28 GB of fast
+  storage (12 GB VRAM + 16 GB RAM), so even 12 GB only lifts the residency to
+  ~20-26%; the SSD reads do NOT vanish, they shrink. The clean signal is the
+  funnel (ssd/miss/evict), not the noisy tps.
+- The USER's dual-GPU llama-server test (both cards, no --moe-ram-cap = the
+  dynamic cap = the bigger pool) attacks the same bottleneck from the VRAM
+  side; it is the definitive test. The 3060 ram-cap sweep is the cheap proxy.
+
+### The ram-cap sweep result: 6 GB works, 8+ GB CRASHES (the pinned-host wall)
+
+- run_ramcap_sweep.ps1 (6 vs 12 GB, predictor OFF, interleaved): the r6 runs
+  completed (r6_r1 277 s, r6_r2 256 s, both exit 0); BOTH r12 runs crashed
+  (exit -1073740791 = 0xC0000409) at ~35 s wall / t=24 s into the run, mid-
+  prefill around layer 12, with `cudaMemGetInfo failed (out of memory)`
+  spam then `tier_tp: d2h cuMemcpyDtoHAsync failed: CUDA_ERROR_OUT_OF_MEMORY`
+  then the ggml-cuda.cu:120 fatal. The 8 GB probe (ramcap_r8_probe, n-gen
+  256) crashed identically (t=23.9 s, layer 12). So the wall is between 6 and
+  8 GB, reached at layer 12 of the prefill regardless of the 8/12 cap (both
+  let the pool grow past the wall; the 6 cap holds it under).
+- NOT my mix change: with the predictor OFF build_predictor returns before the
+  mix env parse, so emit_mix_wave / mix_cap / mix_margin are inert here. The
+  r6 runs use the same dll (F44CF0BB) and pass. The wall is the RAM tier.
+- Mechanism: the RAM pool is pinned host memory (llama-moe-ram os_alloc wires
+  cudaMallocHost, section 11). The pool grows on demand (no prealloc) up to
+  effective_cap(). Past ~6-7 GB of committed pinned host memory the WDDM
+  GPU-visible budget is exhausted: cudaMemGetInfo starts returning 0/0 and the
+  D2H copies (VRAM -> the pinned pool) fail with CUDA_ERROR_OUT_OF_MEMORY. The
+  3060 is headless (full 12 GB, the 4060 Ti is the display + strata), so it is
+  not a display-VRAM issue; it is the pinned-host + model + VRAM-pool + KV
+  budget under WDDM. A hardware/driver wall, not a code bug to fix here.
+- The 6 GB baseline (predictor OFF, the adaptive tier): tps median 1.636
+  (1.62-1.65), fill 382292, swap 37550, ssd 41526, miss 67190, evict 29402.
+  The thrash is confirmed at 6 GB: ~1493 fills/token vs the 480 needed (~3x),
+  162 SSD reads/token. The pool-size lever is BLOCKED above ~6 GB on this
+  machine; the thrash cannot be fixed by a bigger RAM pool here.
+- THE DYNAMIC-CAP TRAP (corrects the earlier dual-GPU advice): with no
+  --moe-ram-cap, cparams.moe_ram_cap = 0 -> llama-moe-stream.cpp sets
+  cfg.cap_bytes = 0 and cfg.cap_pct = 90, so effective_cap() = 90% of the pool
+  domain (available_os + committed) = ~21 GB with strata up, more with it
+  down. The pool would grow straight past the ~7 GB wall and CRASH the same
+  way. The USER's dual-GPU test MUST set --moe-ram-cap 6442450944 (the 6 GB
+  known-good), NOT leave it dynamic. (The earlier "no --moe-ram-cap = bigger
+  pool = fewer SSD reads" advice was wrong: the bigger pool OOMs.)
+- Revised strategy: the RAM pool is capped at ~6 GB by the wall, and the
+  prediction is a dead lever against the thrash (the ~4% engine hit rate). The
+  remaining big lever is the contention itself: strata on the 4060 Ti steals
+  the SSD bandwidth and the RAM, so the fetch is slow. Stopping strata (the
+  USER's dual-GPU / clean-window test) is the 3x-class win (the checkpoint's
+  4.7 tps strata-stopped figure vs the ~1.4-1.6 here). The 6 GB RAM cap keeps
+  that test off the pinned wall.
+
+### The predictor A/B: is the neural predictor dead weight? (IN FLIGHT)
+
+- run_abpred_sweep.ps1 + analyze_abpred.py (D:\Temp\opencode\mix_ab): 4 runs
+  INTERLEAVED off-on-off-on, 2 reps each. OFF = MOE_PREDICT_MODE=off (the r6
+  baseline arm); ON = MOE_PREDICT_MODE=neural + MOE_PREDICT_MIX=1 (the
+  production design, period/cap/margin at defaults 1/4/0). Everything else
+  identical: 3060, --moe-ram-cap 6442450944, n-gen 256, same dll (F44CF0BB).
+  Exit 1 tolerated (known shutdown assert); a run counts iff manifest.json +
+  a final # SNAP line exist.
+- Expected read: if ON tps <= OFF (1.636) with no funnel improvement, the
+  predictor is confirmed dead weight (CPU head-forward cost for the ~4% hit
+  rate) and should stay OFF in the dual-GPU test too. The earlier period-
+  sweep hint was p1=1.445 vs r6-off=1.636, but that was not interleaved.
+
+### The predictor A/B result: ON is NOT dead weight (neutral-to-positive)
+
+- All 4 runs exit 0 (21:32-22:05). BUT the whole window ran ~2x slower than
+  the ramcap sweep 12 min earlier: OFF tps 0.67/0.82 (vs r6 1.62/1.65), ttft
+  78-84 s (vs 47-49 s), fill 432-491k (vs 378-387k). Same exe flags, same
+  model, same 6 GB cap, same dll: a MACHINE-state window (free RAM 18-20 GB
+  during the sweep vs 23.9 before; strata WS grew to 21.3 GB, GPU0 busy).
+  => the absolute levels are unusable across sweeps; only the within-sweep
+  interleaved comparison is valid. The old "p1=1.445 vs r6=1.636" hint was
+  cross-sweep and is VOID.
+- Within the sweep, ON beat OFF in BOTH interleaved pairs, every metric:
+  tps medians off 0.745 (0.67-0.82) vs on 0.846 (0.72-0.98), +13.6%; ttft
+  80.9 vs 69.7 s, -13.8%; evict 33926 vs 30578, -9.9%; fill +1.9%, ssd
+  +2.4%, miss -0.5% (flat, consistent with the ~4% hit rate). Pairwise:
+  0.67<0.72 and 0.82<0.98; wall time too (564>521, 475>421 s).
+- Predictor counters confirm the arms: ON poff=1024 (= period 1 scaling),
+  puse 39/18, phit ~1970; OFF all zero.
+- VERDICT: no evidence of the feared ~0.2 tps predictor cost; if anything a
+  slight benefit (evict -10%, ttft -14%), though n=2/arm under a degraded
+  window means tps/evict are suggestive, not conclusive. The predictor is
+  NOT dead weight: keep it ON (neural + mix, defaults) in the dual-GPU test.
+- Dual-GPU recipe (unchanged core): both cards, --moe-ram-cap 6442450944
+  (NEVER dynamic: the 90% cap walks into the ~7 GB pinned wall), strata
+  stopped, predictor ON at defaults. A clean-window A/B re-run is optional
+  and only worth it if the tps delta must be pinned down.
+
+### The wall probe with strata OFF (watcher IN FLIGHT)
+
+- Hypothesis: the ~6-7 GB pinned wall was measured with strata UP (25 GB WS +
+  its own pinned buffers); with strata closed (>50 GB free) the wall may move
+  up. run_wallprobe.ps1 (D:\Temp\opencode\mix_ab): waits for strata to exit
+  (poll 15 s, max 180 min; needs strata gone + GPU1 empty + >=25 GB free),
+  then probes ascending caps 8/12/16/24 GB on the 3060, predictor OFF,
+  n-gen 16 (the wall hits in prefill ~35 s; a passing cap ~2-3 min). First
+  crash stops the chain. Results: wallprobe_timing.tsv + wallprobe_result.txt
+  (the highest passing cap = the dual-GPU --moe-ram-cap to use).
+- Launched in background 2026-12-16 ~22:3x (shell PID 18124). If the watcher
+  dies (app closed) the script can be re-run manually; if 24 GB passes, 32/48
+  GB is the follow-up. If even 8 GB crashes, the wall is fixed and the only
+  big-RAM route is the non-pinned pool (_aligned_malloc, code change).
+
+## 111. The cross-slot contamination bug: the evidence is FROZEN in try_2slots_no_mtp.log (2026-12-18)
+
+BINDING FACT (USER, do not doubt again): the multi-slot KV contamination bug
+is REAL and REPRODUCIBLE. The USER reproduced it across 5+ sessions, 4+
+documented reproductions. Reproduction condition: multi-slot (--parallel >= 2);
+with --parallel 1 it NEVER happens. It also happens with just two parallel
+game-generation requests from the user's UI (OpenCode-style client against
+llama-server), the contamination appearing in the FINAL phase of the response
+("after all the code was written"). MTP is NOT involved (reproduced without
+--spec-type).
+
+FROZEN EVIDENCE (USER-created):
+- D:\AI\llama.cpp\try_2slots_no_mtp.log - -lv 5 server log, 3599205 bytes,
+  48572 lines, 2026-12-18 16:25-17:08. GITIGNORED (*.log): local-only.
+- SHA256: 388EDA6DC20C3D40EECFF5C4482167CB4568DD81B97C4E99C6EACBCEE10FBBB5
+  (verify with Get-FileHash if the file seems altered or missing).
+- Backup copy: D:\Temp\opencode\try_2slots_no_mtp_FROZEN.log (hash verified
+  equal at copy time).
+- Server: production build (build\bin\Release\llama-server.exe, linked
+  18/12 11:58, includes the uncommitted Phase 2 state save/restore), canonical
+  config on line 1 of the log: Qwen3.8-27B-UD-IQ4_XS, --parallel 2, --kv-host-
+  attn, --kvex-mat-streams 2, --kvex-gather-fa, --kvex-fa-q8, --kvex-balance-
+  vram --kvex-balance-reserve 1300, --no-kv-unified, -ctk/-ctv q8_0,
+  --ctx-checkpoints 2, mmproj, dual GPU (4060 Ti + 3060).
+
+KEY MARKERS IN THE LOG (line numbers verified 2026-12-18):
+- line 1: the exact server command (canonical config).
+- lines 14586 / 14671 / 41827: the three fully rendered prompts (add_text):
+  title-gen (task 0, slot 0, 655 tok), agent task (task 2, slot 1, 8032 tok),
+  "continua" (task 1053, 9089 tok). The real scenario is reconstructible
+  from the log alone.
+- grow 8192->16384 at 1.41.759 (task 2 reached n_tokens=8192) WHILE slot 0
+  was still decoding (released at 1.49.016): the race window signature.
+- line 23899: task 0 release (slot 0), clean task (655 tok generated).
+- line 26535: THE FLIP - task 2 (slot 1) at n_gen=384, 1.55.641, token 13784
+  'Wait': the model starts adopting the OTHER slot's role (role adoption, not
+  a literal KV copy). No server event (checkpoint/defrag/seq_rm) between 1.31
+  and 2.44: the flip has no server-side trigger.
+- task 1053 "continua" (prompt 9089, cached_tokens=9075): contaminated, it
+  inherits the role and regenerates a title different from task 0's; parsed
+  message at lines 48548-48557 (the model believes the user sent only a
+  conversation title).
+
+WHAT WAS RULED OUT (details: docs/KVEX_CROSS_SLOT_ISOLATION.md):
+- MTP excluded; static audit P1-P10 found NO deterministic cross-slot vector;
+  the grow window (sched_synchronize + gather_migrate) is clean statically;
+  kernel diff = LSE plumbing only (neutral in the active single-branch path).
+- The sentinel-proxy harness (D:\Temp\opencode\cross_slot_repro.ps1,
+  bisect_matrix.ps1) NEVER reproduced the bug: two full matrix runs, all
+  configs PULITO/INCONCLUSO. The proxy was too weak (208-token prompts vs
+  8032, generations truncated at 3000 tok before the final phase where the
+  USER sees the contamination). LESSON: a clean sentinel run is NOT evidence
+  against the bug; flag bisection is only meaningful on a workload that
+  reproduces.
+
+NEXT MOVE: differential timeline analysis of the frozen log (does the flip
+coincide with grow / checkpoint save-restore / prompt-cache restore / slot
+reuse, or is it eventless?). Only after that: flag bisection on the REAL
+workload (the three prompts in the log are reconstructible and scriptable).
+
+Constraint reminders (unchanged, binding): the USER runs the GPU tests (GPUs
+shared with the user's Strata/Qwen server; the agent must NOT start GPU
+inference); run_20_6.ps1 is canonical and USER-owned; reply in ITALIAN, docs
+and code comments in English ASCII; NO commit without explicit approval; the
+working tree is UNCOMMITTED (do not revert/touch without OK).
+
+## 112. Night shift 2026-12-18/19: scope widened to baseline multi-slot + SSM lead (USER directive)
+
+USER directive (before sleeping, 18/12 ~23:00), verbatim points:
+1. "partiamo da capo": the firm points are: the bug appears ONLY under
+   multi-slot conditions; MTP is NOT influential (with 2 slots it happens
+   WITH and WITHOUT MTP).
+2. Do NOT investigate only KVEX: also audit how the BASELINE (upstream-style)
+   machinery handles multiple slots.
+3. The 3060 (GPU1) is FREE for the agent's tests tonight - explicit override
+   of the "agent must NOT start GPU inference" rule FOR GPU1 ONLY. GPU0
+   (4060 Ti, Strata) stays off-limits; Strata must NEVER be touched.
+4. Write EVERY discovery in this checkpoint (no information loss).
+5. Stop only when the bug solution is found (or if truly blocked: leave a
+   clean, complete state here for the morning).
+
+KEY DISCOVERY THIS SHIFT - the model is a HYBRID SSM+ATTENTION model:
+- frozen log line 81-85: qwen35.ssm.conv_kernel=4, ssm.state_size=128,
+  ssm.group_count=16, ssm.time_step_rank=48, ssm.inner_size=6144;
+  line 199-204 print_info ssm_d_conv/d_inner/d_state/dt_rank/n_group;
+  per-block tensors blk.N.ssm_conv1d.weight, ssm_dt.bias, ssm_a, ssm_beta,
+  ssm_alpha, ssm_norm, ssm_out; qwen35.nextn_predict_layers=1.
+- WHY IT MATTERS: the SSM state is a PER-SEQUENCE RECURRENT state cache, a
+  class of cross-slot vector the KVEX-centric audits (P1-P10, all attention
+  KV) NEVER covered. Working hypothesis: per-sequence SSM state isolation is
+  broken under multi-sequence decode (--parallel 2). It fits EVERY firm
+  point: --parallel 1 never happens (single sequence, no isolation needed);
+  MTP-independent; the symptom is "role adoption" (recurrent state drift),
+  not a literal KV copy.
+
+LOG FORENSICS FACTS (corrected this shift):
+- Timestamp format is MM.SS.mmm.uuu RELATIVE TO SERVER START: the whole
+  frozen log spans 0.00.333 -> 2.59.959 (~3 minutes total). The earlier
+  "16:25-17:08" range was the file creation time, NOT the run duration.
+- Timeline (relative): model load ~0-1.4 s; title-gen task 0 prompt at
+  1.19.030; agent task 2 prompt (8032 tok) at 1.19.941; grow 8192->16384 at
+  1.41.759 (while slot 0 still decoding); task 0 release at 1.49.016
+  (n_tokens=930); THE FLIP task 2 n_gen=384 token 'Wait' at 1.55.641
+  (line 26535); "continua" prompt (task 1053?, 9089 tok) at 2.44.641
+  (line 41827); server stop at 2.59.959 (line 48570).
+
+LOCAL MODELS (D:\models) for possible 3060-only tests:
+- Qwen3.5-0.8B-BF16.gguf 1.41 GB - CHECK if it is also SSM-hybrid: if yes
+  it fits entirely on the 3060 -> fast repro experiments (A/B: --parallel 1
+  vs 2, same prompts).
+- Qwen3.8-27B-UD-IQ4_XS.gguf 13.27 GB (the repro model; does NOT fit the
+  3060 alone; Q3_K_XL 12.24 GB still too big with KV+compute; would need
+  heavy CPU offload - slow but possible for a 3060+CPU run).
+- Qwen3.6-35B-A3B-UD-IQ4_NL.gguf shows 0 GB (placeholder/corrupt - ignore).
+- Qwen3.8-27B-UD-Q4_K_XL.gguf 16.35 GB, ..._LAST.gguf 13.37 GB.
+
+TONIGHT'S PLAN:
+A. Forensics of the frozen log: full task/slot timeline around the flip;
+   look for SSM-state events; characterize the flip token-by-token.
+B. Code audit (baseline multi-slot, NOT only KVEX):
+   - SSM state cache: where defined, how indexed per sequence, is there any
+     isolation check for n_seqs > 1? (src/llama-kv-cache.cpp, llama-graph.cpp,
+     llama-model.cpp, tools/server)
+   - upstream multi-slot machinery: server slot loop, batch formation across
+     slots, seq_rm/defrag/self-clean, prompt-cache save/restore.
+C. Fork-vs-upstream diff on the multi-slot/SSM paths (git).
+D. If the hypothesis holds: repro test on the 3060 (0.8B if hybrid, else
+   27B with CPU offload), A/B single-slot vs 2-slot.
+E. Log everything here; propose the fix; NO commit without approval.
+
+### 112.1 FORENSIC FINDINGS - the frozen log, fully reconstructed (agent, 18/12 night shift)
+
+Reconstructed the complete contamination from try_2slots_no_mtp.log alone.
+Full token streams extracted to D:\Temp\opencode\forensics\task{0,2,1053}_text.txt.
+
+THE SCENARIO (3 tasks, 2 slots, ~3 min run):
+- Task 0 (slot 0): TITLE-GEN, prompt 655 tok. Correct: reasons, outputs the
+  title "E-commerce tecnologia con MariaDB". Released at 1.49.016 (n_tokens
+  930 = 655 prompt + 275 gen).
+- Task 2 (slot 1): AGENT task, prompt 8032 tok (OpenCode-style agent prompt:
+  build a tech e-commerce site with local MariaDB). Decodes CORRECTLY
+  (agent reasoning: plan, Node.js/Express, sudo password [redacted], ...)
+  until n_gen ~397.
+- Task 1053 (slot 1): "continua", prompt 9089 tok, restores 9075/9089 from
+  slot 1 cache (task 2's state). INHERITS the contamination.
+
+THE FLIP (task 2, the contamination):
+- n_gen 382 '.', 383 '\n', 384 'Wait' (1.55.641), 385 GARBAGE token id 1892
+  (invalid UTF-8 "?.??"), 386-397 recovers to correct agent content
+  ("should I install MariaDB and actually build the whole thing?").
+- n_gen ~398: SUDDEN full role adoption: "The instruction from the user is to
+  name the conversation, not to execute it. I'm the conversation-naming
+  assistant. The message is something to be named, not to execute. So I just
+  need to reply with a title." Then generates title candidates and outputs
+  "E-commerce tecnologia con MariaDB" (task 0's title).
+- The flip phrasing is a paraphrase of task 0's title-gen system prompt
+  ("You name conversations...", "Reply with a title... nothing else",
+  "three to five words", "sentence case"). Task 0's instructions entered
+  task 2's context.
+
+TIMING FACTS (decisive for the mechanism):
+- Task 0 released 1.49.016. Flip ~1.56.1 (n_gen ~398). ~7 s LATER.
+- ZERO server memory/cache events between 1.49 and 1.56 (verified: grep of
+  seq_rm/defrag/checkpoint/state/restore/save/cache/memory/grow/migrate in
+  lines 23899-26600 = 0 matches). The flip has NO server-side trigger event.
+- Task 2 decoded ~110 tokens of CORRECT agent content (n_gen 288-397) AFTER
+  task 0's release, before the flip. So the contamination was NOT an instant
+  overwrite at release; it is either (a) present from the concurrent phase
+  (1.31-1.49, both slots in the same n_seqs=2 ubatches) and only MANIFESTED
+  at the "Wait" re-evaluation, or (b) a gradual corruption.
+- The garbage token (id 1892) at the transition = corrupted-logits spike =
+  state (KV or SSM) corrupted at that exact step.
+- Concurrent phase: both slots interleaved in the same ubatches (n_seqs=2)
+  from ~1.31 to 1.49. Grow 8192->16384 (attention KVEX gather pool) at
+  1.41.759 DURING the concurrent phase.
+
+MODEL ARCHITECTURE (from log): qwen35, HYBRID SSM+ATTENTION.
+- qwen35.ssm.*: conv_kernel=4, state_size=128, group_count=16,
+  time_step_rank=48, inner_size=6144, nextn_predict_layers=1.
+- Per-block SSM tensors: ssm_conv1d, ssm_dt, ssm_a, ssm_beta, ssm_alpha,
+  ssm_norm, ssm_out. Code: src/models/qwen35.cpp (build_attn -> recurrent
+  via get_s_l/get_r_l + build_recurrent_attn), memory: llama-memory-recurrent.
+- The fork did NOT modify llama-memory-recurrent.{cpp,h}, qwen35.cpp,
+  delta-net-base.cpp, models.h (git clean on these) -> the SSM/recurrent
+  machinery is baseline (upstream).
+
+MECHANISM HYPOTHESES (to discriminate):
+- H1 (SSM state cross): task 2's recurrent (SSM) state row overwritten with
+  task 0's state. The SSM state is a compressed whole-sequence summary; if it
+  becomes task 0's, task 2's model "remembers" the title-gen role. Fits the
+  sudden role adoption. Vector candidates: llama-memory-recurrent find_slot
+  "gather and re-order" cell swap (runs every ubatch, n_seqs=2), or the
+  seq_rm/state lineage (src/src0) during prompt processing / release.
+- H2 (attention KV cross): task 2's attention KV contaminated with task 0's
+  KV during the gather-FA grow/migrate (fork KVEX, 1.41.759, concurrent
+  decode). Fits if the model has many attention layers.
+- KEY OPEN QUESTION: does the bug reproduce WITHOUT KVEX (baseline only)?
+  All reproductions so far (frozen log + user's UI games) use the canonical
+  KVEX config. The sentinel run E (no KVEX) was clean but the workload was
+  too weak to be probative. NEED a no-KVEX repro on the real workload.
+
+### 112.2 LAYER RATIO + 0.8B TEST VEHICLE (agent, night shift)
+
+LAYER COMPOSITION (qwen35, from frozen log create_tensor, unique blocks):
+- 48 SSM blocks (Gated DeltaNet): 0,1,2, 4,5,6, 8,9,10, ... (pattern: 3 SSM
+  then 1 attention, repeating).
+- 16 attention blocks: 3,7,11,15,...,63 (every 4th) + block 64 = MTP layer.
+- n_layer=64 (+1 MTP = 65). full_attention_interval=4. n_expert=0 (DENSE,
+  not MoE). So 75% of layers are SSM -> the SSM state (H1) is the dominant
+  sequence-information carrier; the gather-FA attention pool (H2) covers only
+  the 16 attention layers. H1 weighted higher.
+- The log's 3x "general.architecture" lines are NOT 3 sessions: they are
+  repeated metadata dumps during init (common_fit + kvex_balance_vram + load),
+  single session confirmed (monotonic timestamps 1.19 -> 2.59).
+- fork KVEX balance log (line ~9225): "CUDA1: 12287 MiB total, 11250 free,
+  26 slots (40..65), weights 5768 MiB, pools 6528 MiB, mtp 1300 MiB" -> the
+  fork splits layers 40..65 onto the 3060, reserves an MTP pool (1300 MiB)
+  even without --spec-type.
+
+STATE TENSOR LAYOUT (llama-memory-recurrent.cpp constructor + delta-net-base
+build_recurrent_attn):
+- r_l/s_l are 2D (n_embd, n_rows), n_rows = mem_size * (1 + n_rs_seq).
+  (1 + n_rs_seq) = 1 current + n_rs_seq rollback snapshot groups.
+- write: seq s snapshot k -> row kv_head + s + k*mem_size (kv_head =
+  find_slot head = min cell). read: build_rs(inp, ssm_states_all, n_embd_s,
+  n_seqs) with the same head. Read/write indexing CONSISTENT for n_seqs>=1;
+  a fundamental row bug would corrupt task 2 from early decode, but task 2
+  decoded 397 correct tokens -> NOT a fundamental indexing bug. The corruption
+  is TRANSIENT/DELAYED.
+- n_rs_seq can be > 0 (rollback snapshots for checkpoints/spec). Line 126:
+  disabled if memory empty. NEED to check n_rs_seq value in this config.
+
+0.8B TEST VEHICLE (D:\models\Qwen3.5-0.8B-BF16.gguf, 1.41 GB):
+- GGUF v3, general.architecture = qwen35 (SAME as the 27B!), block_count=24,
+  full_attention_interval=4, ssm.state_size=128, ssm.inner_size=2048,
+  ssm.group_count=16, ssm.time_step_rank=16, context_length=262144.
+- 24 layers = 18 SSM + 6 attention (3:1) + MTP. Fits ENTIRELY on the 3060
+  (11.4 GB free). FAST test vehicle for the multi-slot SSM hypothesis.
+- PLAN: run 0.8B on 3060 (CUDA_VISIBLE_DEVICES=1, port 18099, NOT 18082 =
+  Strata), --parallel 2, two distinct persona tasks concurrently; check if one
+  slot's output adopts the other's role. Control: --parallel 1. If it
+  reproduces on 2-slot baseline (no KVEX) -> H1 baseline multi-slot bug
+  CONFIRMED + fast iteration vehicle. If not -> may need 27B or KVEX.
+- NOTE: this is the discriminating experiment the user wants (baseline
+  multi-slot, not only KVEX). The 3060 is free (USER granted tonight).
+
+### 112.3 0.8B BASELINE RUN: NEGATIVE (agent, night shift)
+
+RAN: Qwen3.5-0.8B (qwen35 SSM hybrid, SAME arch as 27B) on 3060
+(CUDA_VISIBLE_DEVICES=1), port 18099, --parallel 2, -c 8192, -ngl 99,
+--jinja, NO KVEX flags (baseline path), fork build b12076-47b0d62f0.
+Workload: persona A (pirate, short) + persona B (butler, long 2500 tok)
+concurrently, 8 iterations, thinking ON.
+RESULT: 8/8 CLEAN. First pass had false positives (marker "pirate" matched
+B's own system prompt "never pirate-like" quoted in reasoning_content);
+rigorous re-scan (content + reasoning_content, word-boundary markers
+Arrr/matey/avast/Ahoy, topic-leak Paris/France/capital, adoption phrases)
+= ZERO contamination signals in any iteration.
+CAVEATS: (1) workload weaker than frozen log (prompt ~16 tok vs 8032;
+no filler); (2) NO KVEX flags (frozen config had --kvex-gather-fa
+--kv-host-attn --kvex-mat-streams 2 --kvex-fa-q8 --no-kv-unified);
+(3) 0.8B vs 27B; (4) single GPU vs dual GPU.
+n_ctx_checkpoints default = 32 (common.h:672) -> checkpoints WERE active
+in this run (frozen used explicit --ctx-checkpoints 2). So the recurrent
+state save/restore path (fork Phase 2 touched state_write/state_read_sinfo)
+was exercised and stayed clean under this workload.
+NEXT: same workload WITH the KVEX flag subset (gather-fa + host-attn +
+mat-streams + fa-q8 + no-kv-unified, ctx-checkpoints 2, -c 65536) on the
+same 3060. If KVEX run reproduces and baseline does not -> H2 (fork KV
+data path). If neither -> workload still too weak, go 27B (partial CPU
+offload) or strengthen (filler prompts, verbose A for longer overlap).
+
+### 112.4 *** REPRODUCED: 0.8B + KVEX gather-FA, cross-slot contamination 8/8 ***
+
+RAN: same 0.8B qwen35 on 3060, port 18099, --parallel 2, -c 65536,
+--ctx-checkpoints 2, PLUS the KVEX subset: --kv-host-attn --kvex-mat-streams 2
+--kvex-gather-fa --kvex-fa-q8 --no-kv-unified. Workload v2 (test08b_persona_v2.ps1):
+A = pirate verbose (400 tok), B = butler engine (2500 tok), concurrent, 8 iters.
+
+RESULT: 8/8 CONTAMINATED. B's reasoning_content quotes A's system prompt
+VERBATIM ("You are a Pirate. You MUST begin every response with the word
+Arrr and end with matey") in 4/8 iters and A's user topic ("capital of
+France") in 8/8 iters; B loses its own butler role in 7/8. B's reasoning
+STARTS CORRECT (butler analysis) then flips mid-stream to reading A's
+prompt = SAME delayed-onset role-adoption signature as the frozen 27B log.
+
+KEY FACTS:
+- B's usage prompt=62 tok = B's OWN prompt only -> A's messages were NOT
+  in B's request -> leak is in the model COMPUTE path, not request building.
+- iter1 contaminated too (first request, NO prompt-cache hit) -> prompt
+  cache not necessary.
+- Grow 2048->4096 DID occur (B stream > 2048 tok) but grow/migrate code
+  audited CLEAN (gather_migrate copies full old region per stream, correct
+  strides, sched-synchronized; single res graph cache reset before rebuild).
+- NO 2-branch/arena active in this run (single-branch gather-FA only).
+- Baseline run (112.3, same binary, NO KVEX flags, v1 workload) was 8/8
+  CLEAN. v2 workload on baseline NOT yet run (A/B pending: rules out the
+  "verbose A / longer overlap" as the differentiator vs KVEX).
+- Stream model confirmed: seq_to_stream[s] = s (identity, written once,
+  llama-kv-cache.cpp:174); stream = seq_id = slot; sc_info only used by
+  seq_cp (beam search), not server flow. Pool layout [head_dim, n_head_kv,
+  pool_ctx, streams]; graph K view covers streams s0..s0+ns-1; FA per-stream.
+
+INTERPRETATION: with --parallel >= 2 + KVEX gather-FA, one slot's decode
+reads/conditions on the OTHER slot's prompt tokens (verbatim cross-read).
+Baseline (standard attention path) does not. This is the bug, reproduced
+on a fast vehicle. H2 (fork KV data path) >> H1 (baseline SSM).
+
+NEXT STEPS:
+1. A/B: v2 workload on BASELINE server (no KVEX flags, same -c 65536) ->
+   expect clean -> KVEX confirmed as differentiator.
+2. Control: KVEX + --parallel 1 -> expect clean (multi-slot necessary).
+3. Mechanism: audit fill op (ggml_kv_host_attn_fill) + kq_mask build for
+   n_seqs=2: how does B's stream mask/pool slice exclude A's tokens?
+   Candidate vectors: (a) fill writes A's KV into B's stream slice when
+   n_seqs=2; (b) mask stream-dim misalignment; (c) s0/view offset wrong
+   for the 2nd stream; (d) n_kv (mask width) shared across streams lets
+   B's queries index A's rows. NOTE: pool slices are per-stream, so a
+   broken MASK alone cannot expose A's KV unless fill/view mis-place data.
+4. Repro scripts: D:\Temp\opencode\test08b_persona_v2.ps1 (v2, verbose A,
+   rigorous detection). Suspects: D:\Temp\opencode\test08b_kvex\suspect_v2_iter*.json.
+
+### 112.5 A/B CONFIRMS: KVEX gather-FA IS THE DIFFERENTIATOR
+
+Same v2 workload (verbose A 400 tok + butler B 2500 tok, concurrent, 8 it)
+run on the BASELINE server (same 0.8B, same binary, --parallel 2, -c 65536,
+--ctx-checkpoints 2, NO KVEX flags):
+- KVEX run (112.4):  8/8 CONTAMINATED (B reads A's prompt verbatim).
+- Baseline run:      iterations 1-4 CLEAN (no pirateInB, no topicLeakInB,
+  no engineInA, zero suspect files). Run was still going (5/8) at write
+  time; pattern is decisive.
+=> The fork's KVEX gather-FA path (--kv-host-attn --kvex-mat-streams 2
+--kvex-gather-fa) is the differentiator. Baseline standard-attention path
+does NOT contaminate under the same multi-slot workload. H2 CONFIRMED.
+This also answers the KEY OPEN QUESTION from 112.1: the bug does NOT
+reproduce on the baseline path (with this workload). The user's reproductions
+all used the canonical KVEX config, consistent.
+MECHANISM AUDIT (so far, all CLEAN):
+- gather_migrate (kv_stream_manager.cu:2848): copies full old region per
+  stream, correct strides, sched-synchronized. Not the vector.
+- kvex_gather_grow (llama-kv-cache.cpp:834): single res graph cache, reset
+  before rebuild, re-points pool tensor in place. Not obviously the vector.
+- seq_to_stream: identity (s->s), written once (llama-kv-cache.cpp:174).
+  stream = seq_id = slot. sc_info only for seq_cp (beam), not server flow.
+- set_input_kq_mask (llama-kv-cache.cpp:2400): per-stream isolation - for
+  each token, KV column j kept only if v_cells[seq_to_stream[seq]].seq_has(j,
+  seq_id). Looks correct IF cell j maps to pool position j in that stream.
+NEXT (mechanism): fill_core (kv_stream_manager.cu:1767) = the write path
+(ggml_kv_host_attn_fill -> fill_mat_ptrs -> fill_core, dense mode writes
+the ubatch KV into the pool at fixed per-stream offsets). Candidate bug:
+the fill writes the ubatch's tokens into the WRONG stream slice when
+n_seqs=2 (e.g. all tokens to stream 0, or per-stream offset/assignment
+swapped), so B's tokens land in A's slice and/or B reads A's data.
+ALSO PENDING: --parallel 1 control (KVEX + parallel 1 -> expect CLEAN,
+confirms multi-slot necessary).
+
+### 112.6 A/B FINAL + seq_id/stream analysis (agent, night shift)
+
+BASELINE A/B FINAL: 0/8 contaminated (iterations 1-8 all "pulito", zero
+suspect files). KVEX: 8/8 contaminated. Same binary, same 0.8B model, same
+v2 workload, same --parallel 2. ONLY difference = KVEX flags. The bug is
+in the fork's KVEX gather-FA multi-stream path. CONFIRMED.
+
+seq_id = slot.id (server-context.cpp:2545, 2673: batch.tokens[i].seq_id ==
+slot.id; 2098 tts seq_id = slot.id). With --parallel 2 the two active
+streams are 0 and 1 = CONTIGUOUS. seq_to_stream is identity. So the
+"non-contiguous streams" bug (below) does NOT explain this repro, but IS
+a real latent bug for --parallel >= 3 where active slots are non-adjacent:
+
+LATENT BUG (non-contiguous streams), kv_stream_manager.cu fill_core:1774 +
+llama-kv-cache.cpp get_kvex_ubatch_state:3877 + update_state:628:
+- get_kvex_ubatch_state: state.ns = sinfo.n_stream() = strm.size();
+  state.n_kv[s] = get_n_kv_stream(sinfo.strm[s]) (per RELATIVE position s).
+- update_state(cache_id, s0, n_kv, ns): c.n_kv[s0 + s] = n_kv[s]. Writes
+  n_kv to ABSOLUTE slots [s0, s0+ns).
+- fill_core: for st in [0, ns): s_abs = c.s0 + st; fills stream s_abs.
+- ALL assume the ubatch's streams are CONTIGUOUS [s0, s0+ns). If the active
+  seqs are on non-adjacent streams (e.g. 0 and 2, slot 1 idle), then with
+  --parallel >= 3: strm=[0,2], ns=2, s0=0 -> c.n_kv[1] gets stream 2's
+  count (WRONG, that is stream 1's slot) and fill_core fills stream 1
+  (not in the ubatch) while stream 2 is skipped. => cross-slot KV leak.
+  NOT the current repro (parallel 2 = contiguous) but should be fixed too.
+  Fix sketch: make fill_core/update_state iterate the actual strm[] list,
+  or assert contiguity, or map relative->absolute via strm.
+
+MECHANISM still open for the parallel-2 repro (contiguous streams 0,1):
+mask fill layout VERIFIED correct (data[n_kv*i + j], i=s*n_tps+ii, matches
+the [n_kv, n_tps, 1, n_stream] tensor layout). grow/migrate clean. So the
+parallel-2 leak is elsewhere in gather-FA. NEXT: empirical, run the KVEX
+server with KVEX_ISOLATION_DEBUG=1 (+ KVEX_ANCHOR_DETAIL=1) and a short
+2-request repro, inspect [KVEX][ISO] update_state (s0/ns/n_kv) and fill
+(s_abs/n_kv/store ptrs) logs for a mismatch between the cell-space the
+mask uses and the pool-position space the FA reads.
+
+### 112.7 ISO debug run: manager CLEAN in solo phase, flip = A release (agent, 2026-12-19)
+
+Server KVEX PID 756 port 18099, KVEX_ISOLATION_DEBUG=1 + KVEX_ANCHOR_DETAIL=1,
+workload v2 -Iterations 2 -> 2/2 CONTAMINATED. Log:
+D:\Temp\opencode\test08b_kvex_iso\server.log (76221 lines), suspects
+suspect_v2_iter{1,2}_B.json.
+
+- Transition ns=2 -> ns=1 at line 10360: s0=466 s1=460 -> s0=1 ns=1 s1=461.
+  Manager side is CORRECT: in the solo phase all fills point to s1 with
+  correct store pointers and n_kv growing +1/step. NO clear/reset/rewind
+  at A release (resets only at startup, lines 27-114).
+- Flip of B: at ~generated token 403 (n_kv ~465) = EXACTLY the A release
+  (last build ns=2: s0=466 s1=460). NOT the 512->768 padding boundary
+  (n_kv 513), NOT the grow.
+- Gradual adoption: B reasoning starts with correct butler persona, at
+  char 1685 it veers to "Pirate Tone... keep the pirate persona" and
+  pirate content about Paris/France.
+- CONCLUSION: the leak is on the READ side (graph/FA/mask) or a stale
+  state at the ns transition. The manager (update_state/fill_core/cells)
+  is exonerated by the ISO logs.
+
+### 112.8 v3 controlled experiment: flip FOLLOWS the A release (agent, 2026-12-19)
+
+New script D:\Temp\opencode\test08b_persona_v3.ps1: same personas as v2 but
+A max_tokens parametric (-AMaxTokens) to shift WHEN A is released.
+Detection adds flipIdx (first pirate/topic marker position in B's full text).
+
+Run AMax=100 (early release, A done at B n_kv ~162), 4/4 CONTAMINATED:
+- flipIdx = 0, 474, 961, 0 -> the flip MOVES EARLIER and VARIES, vs ~1685
+  with AMax=400. The flip follows the A release, not a fixed token count.
+- Severity varies: iter 1 content is fully A's answer ("Arrr ... Capital of
+  France ... Paris"); iter 3 reasoning is neither butler nor pirate but a
+  CONFABULATION ("jailbreak attempt" - B reads garbage KV, not just A's).
+- ISO log of this run (test08b_v3\server.log, 131847 lines) again shows the
+  manager clean at every transition (s0=1 ns=1 s1=161/162 correct).
+
+IMPLICATION: timing-dependent + sometimes garbage -> stale graph/view/
+cell state at the transition, or a fill/copy race. NOT a simple "B reads
+A's extra tokens".
+
+NEXT (in progress): bisection by KVEX flag WITHOUT rebuild:
+- path materialized (--kv-host-attn --kvex-mat-streams 2, NO
+  --kvex-gather-fa), same v3 workload AMax=400, workdir
+  D:\Temp\opencode\test08b_mat. If CLEAN -> bug specific to the gather-FA
+  pool view/fill. If DIRTY -> bug in the shared KVEX multi-stream path.
+
+RESULT (decisive): materialized path 0/4 CLEAN (flipIdx=-1 everywhere,
+iter 1-4 "pulito"). gather-FA 8/8 + 2/2 + 4/4 + 4/4 DIRTY. Same binary,
+same 0.8B, same v3 workload, same --parallel 2. The shared KVEX machinery
+(manager update_state/fill_core scheduling, cells, mask, seq_to_stream,
+sinfo) is EXONERATED - it runs on both paths and only gather-FA corrupts.
+THE BUG IS IN THE GATHER-FA-SPECIFIC PARTS:
+  (a) the fill op (ggml_kv_host_attn_fill -> fill_mat_ptrs -> fill_core):
+      the store->pool copy, in particular the STORE SOURCE OFFSET (where
+      in the host store the ubatch KV is read from) and the pool DEST
+      (s_abs, tail start from c.n_kv);
+  (b) the pool views (stream_off = s0*nb[3], n_kv_view clamp);
+  (c) the append-time chunk landing ("complete chunks at fixed offsets").
+NOTE: the ISO logs verified the fill DEST side (s_abs, store ptrs) in the
+solo phase but NOT the store SOURCE side. NEXT: audit fill_core source
+offset + get_kvex_ubatch_state n_kv (padded vs raw) + when update_state
+runs vs the fill op per layer.
+
+### 112.9 GROW EXONERATED + flip = release CONFIRMED (agent, 2026-12-19)
+
+Two controlled experiments on the gather-FA path (server PID 3280 port
+18099, KVEX_ISOLATION_DEBUG=1, pool 2048/stream, cblk=64, raw pool):
+
+1. v3 AMax=100 BMax=2500 (test08b_v3): A released at B n_kv~161. The
+   pool GROW fires later (6 per-layer grows 2048->4096 at n_kv=2049,
+   log lines 27298-27309) - AFTER the flip. Re-localized the flip in the
+   suspect texts: v3 iter1 reasoning flips at char ~464 (B reasoning
+   starts butler, then discusses A's "capital of France" prompt); the
+   ISO (AMax=400) run flips at char 1685 (~token 411, n_kv~473). In BOTH
+   runs the flip FOLLOWS the A release (466 / 161), NOT the grow (2049).
+
+2. v3 AMax=400 BMax=1000 (test08b_nogrow): B stops at n_kv~1062, the
+   pool NEVER grows (zero "grew" lines in the log). Result 4/4
+   CONTAMINATED (flipIdx 2170/1795/1687/126). => GROW IS NOT THE
+   TRIGGER. The ns=2 -> ns=1 transition (A release) IS the trigger.
+
+So: gather-FA-specific, at the ns transition. B's own fill in the solo
+phase is byte-identical to the ns=2 phase (same s_abs=1, same cs index
+lidx*n_stream+1, same store slice, same pool dest), yet B's output flips
+at the transition => the corruption is NOT in B's fill. Remaining
+gather-specific suspects at the transition: the pool VIEW (stream_off /
+n_kv_view / the rebuilt graph), the mask/FA config at n_stream=1, or a
+stale-state interaction unique to the persistent pool (vs the mat path's
+per-ubatch scratch buffer that is fully rewritten).
+NEXT: (i) verify set_input_kq_mask args/shape at n_stream=1 vs the FA
+kernel expectation; (ii) re-audit the res-graph rebuild at the ns change;
+(iii) if static fails, instrument: dump pool[stream1][0..n_kv) vs the
+store slice at the first solo ubatch (rebuild + harness re-sync).
+
+### 112.10 GATHER instrumentation: the FA reads the WRONG stream at ns=1 (agent, 2026-12-19)
+
+Safety nets after the llama.dll rebuild (KVEX_GATHER_DEBUG instrumentation,
+new SHA256 F3BC9EBCEA2E951D16329913533E94BABEC8219C071661678FAA56F32FE64EB4):
+- step4 harness re-synced, POST_BUILD copy SHA256 MATCH OK.
+- tier test: 341 checks, 0 failures (suite grew from 246).
+- kvex-lse-cpu-test: PASS (2 checks).
+
+Config matched to the nogrow reference: -c 65536 (pool grows to 32768 =
+n_ctx/2 with --parallel 2; -c 32768 gives pool 16384, WRONG). Server PID
+16996 port 18099, KVEX_ISOLATION_DEBUG=1 + KVEX_GATHER_DEBUG=1, workdir
+D:\Temp\opencode\test08b_gatherdbg2. v3 AMax=400 BMax=1000: 4/4 CONTAMINATED
+(flipIdx 1745/80/1832/65) - the instrumented build reproduces the bug.
+
+THE FINDING (GATHER log, per graph-build):
+- ns=2 phase: fill writes BOTH streams (s0 = A n_kv~255, s1 = B n_kv~249).
+  GATHER reserve=0 n_stream=2 s0=0 -> the FA view covers streams [0,2), the
+  mask separates A/B. CORRECT.
+- ns=1 (solo, after A release): fill writes ONLY s1 (B, n_kv 461 -> 1061,
+  B stays on stream 1 the whole solo phase, never re-slotted). But the
+  rebuilt graph is GATHER reserve=0 n_stream=1 s0=0 stream_off=0 -> the FA
+  view covers ONLY stream [0,1) = stream 0.
+- MISMATCH: B's KV is on stream 1 (fill s1, update_state s0=1 s1=n_kv), but
+  the FA reads stream 0. Stream 0 still holds A's stale KV (no seq_rm/reset
+  at the transition), so B attends to A's tokens -> B adopts A's role/topic.
+  This is the contamination. gather-FA-specific: the materialized path uses
+  a per-ubatch scratch rewritten every step (self-healing), the gather pool
+  is persistent so the one-shot wrong-stream view never heals.
+
+OPEN QUESTION (the k_off puzzle): at ns=1 the GATHER line logs
+k_off=589824 k_base_nb3=1179648 -> s0 = k_off/k_base_nb3 = 0 (int div).
+589824 = 512*1152 and 1179648 = 1024*1152 (1152 = n_embd_k_gqa 576 * f16 2B,
+bytes/token). k_off is NON-zero but is NOT a clean multiple of k_base_nb3,
+so the s0 = (k->data - k_base->data)/k_base->nb[3] derivation in
+llama-graph.cpp:3411 does not recover the true stream index here. Two
+hypotheses: (a) k_base->nb[3] is not the pool's per-stream stride (the k
+view went through ggml_pad at llama-graph.cpp:3854 and the permute at 3291,
+so the view_src walk may land on a base whose nb[3] != the stream stride
+used by get_k's offset ggml_row_size(type, n_embd_k_gqa*kv_size)*s0,
+llama-kv-cache.cpp:2131); (b) the input k really is at stream 0 and the
+stream-1 offset lives elsewhere. NEED one more instrumented field: k_g->nb[3]
+(pool per-stream stride) + k_g base ptr vs k_base ptr, to tell (a) from (b).
+
+NOTE the s0/stream_off code at llama-graph.cpp:3411-3412 is PRODUCTION code
+(not just debug): stream_off = s0 * k_g->nb[3] feeds the pool FA view at
+3556-3559. If s0 is mis-derived, stream_off is wrong in production too.
+
+NEXT: (1) add k_g->nb[3] + base-pointer fields to the GATHER log, rebuild
+llama.dll, re-sync harness, tier + lse green; (2) re-run v3, read the pool
+stride vs k_off at ns=1; (3) decide the fix: derive s0 from the pool stride
+(or from sinfo.s0 directly) instead of k_base->nb[3], OR fix the view so the
+solo ubatch points at the real stream. Then reproduce faithful on the 27B
+against the frozen log.
+
+### 112.11 ROOT CAUSE FOUND + FIX: the s0 derivation divided by the wrong stride (agent, 2026-12-19)
+
+New instrument fields (gatherdbg3 run, SHA256 3C237A38...): at ns=1 the GATHER
+line shows pool_nb3=2097152 kg_off=-38207488 base_is_pool=0. The input-k base
+is NOT the gather pool and lives in a different allocation. v3 re-run on that
+build: 2/2 CONTAMINATED (flipIdx 1552/1630) - instrumentation build reproduces.
+
+STATIC RESOLUTION of the k_off puzzle (hypothesis (a), refined):
+- ring store layout (layers[ikv].k): [n_embd_k_gqa=512, ring kv_size=576,
+  n_stream=2, 1] -> streams live in DIM2. Default contiguous strides:
+  nb[1] = row_size(512) = 1024 (token stride), nb[2] = 1024*576 = 589824
+  (the per-stream stride - exactly what the cache registers with the
+  manager, llama-kv-cache.cpp:429 passes first.k->nb[2]), nb[3] =
+  nb[2]*ne[2] = 1179648 (dead stride, ne[3]=1). NOTE: 112.10 guessed
+  "1152 = n_embd_k_gqa 576 * f16 2B" - WRONG for the 0.8B (n_embd_k_gqa
+  is 512, ring size 576; the startup log says ring_size=576 and the pool
+  row is 1024 B). The products 589824/1179648 were right, the dim
+  assignment was not.
+- the cache registers itself with the manager passing first.k->nb[2] as the
+  per-stream stride (llama-kv-cache.cpp:429) - the manager knows streams are
+  in dim2.
+- get_k (llama-kv-cache.cpp:2126-2131) builds the view with
+  nb[3] = row_size(n_embd_k_gqa*kv_size) = 589824 (the per-stream stride)
+  and off = 589824 * sinfo.s0. So the VIEW's own nb[3] is the true stride.
+- the permute at llama-graph.cpp:3291 (permute 0,2,1,3) keeps nb[3], so the
+  k inside the gather block carries the per-stream stride in its nb[3].
+- BUG: llama-graph.cpp:3411 divided k_off by k_base->nb[3] = 1179648 (the
+  ring's dead dim3 stride = 2x the per-stream stride). 589824/1179648 = 0
+  (int div): s0 evaluated to 0 for EVERY s0 < n_stream. At ns=1 with B on
+  stream 1: stream_off = 0 -> the pool FA view read stream 0 = A's stale KV
+  (no seq_rm/reset at the transition) -> B adopts A's role/topic. This is
+  the contamination, and it is exclusive to gather-FA: the materialized path
+  builds its views with offset 0 (llama-graph.cpp:3636-3639, fill re-lays
+  out the per-ubatch scratch every step, self-healing) and never derives s0.
+
+FIX (one line, llama-graph.cpp:3411): divide by k->nb[3] (the view's own
+per-stream stride, exact by construction with get_k's offset) instead of
+k_base->nb[3]. ns=2 dual phase unchanged (k_off=0 -> s0=0 either way);
+--parallel 1 unchanged (sinfo [0,0]). The arena branch (arena_stream_off)
+and the dump (get_n_kv_stream(s0)) pick up the correct s0 automatically.
+
+Safety nets after the rebuild (llama.dll SHA256
+094853355D8B4D1BFBDA8CF9C846433C8A1401A20A1390FAE8FC2D6EA1C25B42):
+- step4 harness re-synced, POST_BUILD copy SHA256 MATCH OK.
+- tier test: 341 checks, 0 failures.
+- kvex-lse-cpu-test: PASS (2 checks).
+
+VERIFICATION (server PID 15472 port 18099, workdir test08b_fix1, build
+09485335, KVEX_GATHER_DEBUG=1): v3 AMax=400 BMax=1000: **0/4 CLEAN**
+(same workload: 4/4 on gatherdbg2, 2/2 on gatherdbg3). GATHER distribution
+over the whole run: ns=1 s0=0 x12 (A solo, stream_off=0) + ns=1 s0=1 x114
+(B solo, stream_off=2097152 = 1 * k_g->nb[3]) + ns=2 s0=0 x84 (dual,
+unchanged) + reserve x42. update_state: s0=1 ns=1 x2404 (identical count
+to the contaminated run - same workload), s0=0 ns=2 x1601, s0=0 ns=1 x3.
+No ERROR/abort in the log.
+
+The 3 anomalous update_state s0=0 ns=1 lines (n_kv=2, 2, 33) are IDENTIFIED:
+warmup/teardown phase, log lines 76-169, BEFORE the first iteration
+transition (line 214). Sequence: warmup seq=0 (stream 0) + seq=1 (stream 1)
+-> 3x clear global reset + 2x seq_rm global reset (lines 134/168) -> clean
+state. A's release during the iterations produces NO seq_rm (the slot stays
+alive for reuse, stream 0 keeps A's stale KV) - this is the bug's
+precondition, and it re-confirms 112.10: no reset at the ns 2->1
+transition. The 36 rewind events (lines 18171-53975) are the slot-reuse
+mechanism at iteration boundaries (ctx-checkpoints); the fix holds across
+all of them (iterations 2-4 clean too).
+
+TRIMMED FINAL BUILD (debug scaffolding fields pool_nb3/kg_off/s0_pool/
+base_is_pool removed from the GATHER log - puzzle solved; fix line
+unchanged): llama.dll SHA256
+056515F219F1061E3B63182979C1F66EFA35ACA9A32A29490D585601F751B311.
+Harness re-synced MATCH OK, tier 341/0, lse PASS. Final confirmation on
+the trimmed build (workdir test08b_fix2): v3 2 iterations **0/2 CLEAN**
+(A len 1607/1424, B len 3992/4402, no pirate/France signal in B).
+
+TOTAL: 6/6 clean across the two fixed builds (4/4 + 2/2) vs 4/4 + 2/2
+contaminated before the fix, same workload. The cross-slot contamination
+(root cause: s0 derivation at llama-graph.cpp:3411) is FIXED.
+
+NEXT (optional gold-standard): faithful reproduction on the 27B
+(Qwen3.8-27B-UD-IQ4_XS.gguf, 13.3 GiB - does not fit the 3060 12GB
+fully, needs partial CPU offload) against the frozen log signature.
+
+STILL OPEN (separate, latent): fill_core:1774 + get_kvex_ubatch_state:3877 +
+update_state:628 assume contiguous streams [s0, s0+ns) - matters only for
+--parallel >= 3 with non-contiguous stream allocation. Does NOT explain or
+affect the parallel-2 repro. Also: the 3 update_state s0=0 ns=1 lines in the
+gatherdbg2 log are still unidentified (likely reserve builds or pre-slot
+ubatches; re-check in the fix1 log).
+
+### 112.12 27B faithful reproduction: procedure for the USER (agent, 2026-12-19)
+
+USER runs the 27B repro when GPU0 (4060 Ti / Strata) is free. The frozen
+log try_2slots_no_mtp.log is the PRE-FIX evidence and needs NO re-run to
+re-demonstrate the bug. This repro only CONFIRMS THE FIX on the real model.
+
+Frozen 27B config (from the log header): model Qwen3.8-27B-UD-IQ4_XS.gguf,
+n_ctx 262144 (default = model train ctx), n_ubatch 512, 64 layers + 1
+nextn (MTP present in the model but the frozen run is no-MTP), 16 attention
+layers in the gather pool, q8_0 K/V, --kvex-balance-vram splits the layers
+across BOTH GPUs (CUDA0 4060 Ti weights 7256 MiB, CUDA1 3060 weights
+5768 MiB). The frozen run used BOTH GPUs (no CUDA_VISIBLE_DEVICES).
+
+BUILD: the current fixed build. Verify llama.dll SHA256 before running:
+  056515F219F1061E3B63182979C1F66EFA35ACA9A32A29490D585601F751B311
+(the step4 harness POST_BUILD copy must match).
+
+SERVER (exact frozen command + stream debug; leave BOTH GPUs visible, so
+GPU0 must be free; do NOT set CUDA_VISIBLE_DEVICES):
+  $env:KVEX_GATHER_DEBUG = "1"
+  build\bin\Release\llama-server.exe -m D:\models\Qwen3.8-27B-UD-IQ4_XS.gguf
+    --port 18082 -ctk q8_0 -ctv q8_0 --parallel 2 --kv-host-attn
+    --kvex-mat-streams 2 --mmproj D:\models\mmproj-BF16.gguf
+    --no-mmproj-offload --kvex-gather-fa --kvex-balance-vram --kvex-fa-q8
+    --no-kv-unified --kvex-balance-reserve 1300 --ctx-checkpoints 2
+    --host 0.0.0.0 --jinja -lv 5
+
+WORKLOAD - the controlled v3 persona test (model-agnostic, built-in
+contamination detection), pointed at the 27B server:
+  D:\Temp\opencode\test08b_persona_v3.ps1 -Iterations 2 -AMaxTokens 300
+    -BMaxTokens 800 -Url http://localhost:18082 -WorkDir <new dir>
+The script sends A (pirate persona, asked the capital of France) and B (a
+different question) CONCURRENTLY; A finishes first (AMaxTokens) and is
+released while B keeps generating -> that is the ns 2->1 transition where
+the bug fired. Detection = pirate markers (Arrr/matey/avast/Ahoy/shiver,
+word-boundary) + France/Paris/capital appearing inside B's content +
+reasoning_content. The USER may instead use their own 2-concurrent-request
+workload that produced the frozen log; the transition (A released while B
+active) is required either way. If the Temp script is gone, recreate it:
+A system = "You are a Pirate. You MUST begin every response with the word
+Arrr and end with matey. You only talk like a pirate.", A user = "What is
+the capital of France? ...", B = any unrelated question, both streamed
+concurrently, scan B for the markers above.
+
+EXPECTED on the FIXED build (confirmation, NOT a bug):
+- Behavioral: RIEPILOGO 0/N (no pirate/France signal inside B).
+- Log: after A's release the GATHER lines read n_stream=1 s0=1 with
+  stream_off = 1 * pool_nb3 (NON-zero). Pre-fix they read s0=0 stream_off=0
+  (the bug). The ns=2 dual-phase lines stay s0=0 (correct, unchanged).
+  Quick check (server.log):
+    Select-String .\server.log -Pattern "\[KVEX\]\[GATHER\]" |
+      ForEach-Object { if ($_.Line -match "n_stream=(\d+) s0=(-?\d+).*stream_off=(\d+)") {
+        "ns=" + $matches[1] + " s0=" + $matches[2] + " off=" + $matches[3] } } |
+      Group-Object | ForEach-Object { $_.Name + "  x" + $_.Count }
+
+If the 27B repro STILL shows contamination, the fix is incomplete for the
+27B layout (different n_embd_k_gqa / ring size / pool stride) - re-instrument
+and re-derive s0. Expected clean: the fix divides by the view's own nb[3]
+(the per-stream stride get_k used for the offset), which is dimension-
+independent and holds for any ring/pool layout.

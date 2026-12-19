@@ -818,6 +818,14 @@ llama_moe_stream::~llama_moe_stream() {
         pred_cv.notify_all();
         pred_thread.join();
     }
+    if (la_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(la_mu);
+            la_running.store(false);
+        }
+        la_cv.notify_all();
+        la_thread.join();
+    }
     if (fill_handle >= 0) {
         llama_moe_fill::unregister_fill(fill_handle);
         fill_handle = -1;
@@ -871,16 +879,136 @@ llama_moe_stream::~llama_moe_stream() {
     }
 }
 
+// the mix wave (MOE_PREDICT_MIX): the predictive fill loads a small
+// high-confidence wave instead of the full snapshot. The score-driven trigger
+// (the divergence) is unchanged; the wave only advises WHAT is loaded: the
+// top candidates by margin, unique keys, margin order, capped at cap. The
+// optional margin floor (mix_margin > 0) drops the low-confidence candidates:
+// the fixed-capture calibration shows a positive margin-vs-agreement curve
+// (the old "inversion" of checkpoints 83/103 was a corrupt-capture artifact).
+namespace {
+void emit_mix_wave(std::vector<uint32_t> & out, std::vector<float> & conf,
+                   const std::vector<std::pair<uint32_t, float>> & cand,
+                   int32_t cap, float margin) {
+    std::vector<std::pair<uint32_t, float>> sorted(cand);
+    std::sort(sorted.begin(), sorted.end(),
+              [](const std::pair<uint32_t, float> & a, const std::pair<uint32_t, float> & b) {
+                  return a.second > b.second;
+              });
+    for (const std::pair<uint32_t, float> & kc : sorted) {
+        if ((int32_t) out.size() >= cap) {
+            break;
+        }
+        if (kc.second < margin) {
+            break; // sorted descending, so the rest are below the floor too
+        }
+        bool dup = false;
+        for (uint32_t k : out) {
+            if (k == kc.first) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out.push_back(kc.first);
+            conf.push_back(kc.second);
+        }
+    }
+}
+}
+
 // head 184 predictive prefetch (step 2): load the drafter when its GGUF sits
 // next to the model AND MOE_PREDICT=1 (the measured precision is ~4% and the
 // predicted fills pollute the RAM pool, section 76; the path stays for a
 // future retrained head). The context enables the router capture with the
 // same condition, so the two stay in sync. v1: the CPU backend, 4 threads.
 void llama_moe_stream::build_predictor() {
-    const char * pred_env = std::getenv("MOE_PREDICT");
-    if (pred_env == nullptr || (std::string(pred_env) != "1" && std::string(pred_env) != "on")) {
+    const llama_moe_pred_mode mode = llama_moe_pred_mode_from_env();
+    if (mode == llama_moe_pred_mode::off) {
+        return; // adaptive: no predictor, the score-driven tier only
+    }
+    if (const char * mx = std::getenv("MOE_PREDICT_MIX")) {
+        mix_on = (std::string(mx) == "1" || std::string(mx) == "on");
+    }
+    if (const char * mp = std::getenv("MOE_PREDICT_MIX_PERIOD")) {
+        const int32_t p = (int32_t) std::strtol(mp, nullptr, 10);
+        mix_period = (p > 1) ? p : 1;
+    }
+    if (const char * mc = std::getenv("MOE_PREDICT_MIX_CAP")) {
+        const int32_t c = (int32_t) std::strtol(mc, nullptr, 10);
+        mix_cap = (c > 0) ? c : 4;
+    }
+    if (const char * mm = std::getenv("MOE_PREDICT_MIX_MARGIN")) {
+        const float f = (float) std::strtod(mm, nullptr);
+        mix_margin = (f > 0.0f) ? f : 0.0f;
+    }
+    if (mix_on) {
+        LLAMA_LOG_INFO("%s: MOE_PREDICT_MIX: the prediction advises the fill content "
+                       "(the top %d by margin per prediction, the score trigger is unchanged)\n",
+                       __func__, mix_cap);
+        if (mix_period > 1) {
+            LLAMA_LOG_INFO("%s: MOE_PREDICT_MIX_PERIOD=%d: the neural wave loads every %d predictions\n",
+                           __func__, mix_period, mix_period);
+        }
+        if (mix_margin > 0.0f) {
+            LLAMA_LOG_INFO("%s: MOE_PREDICT_MIX_MARGIN=%.3f: only candidates with margin >= %.3f load\n",
+                           __func__, mix_margin, mix_margin);
+        }
+    }
+    if (mode == llama_moe_pred_mode::lookahead) {
+        // the router lookahead: copy each streamed MoE layer's router
+        // (ffn_gate_inp, kept unquantized so F32/F16/BF16) to the host once,
+        // then run the worker. Training free, works on any model with the
+        // standard router tensor
+        const int32_t n_layer  = (int32_t) model.hparams.n_layer();
+        const int32_t n_expert = (int32_t) model.hparams.n_expert;
+        const int64_t n_embd   = model.hparams.n_embd;
+        la_router.assign((size_t) n_layer, std::vector<float>());
+        la_top1.assign((size_t) n_layer, -1);
+        la_conf.assign((size_t) n_layer, 0.0f);
+        int32_t n_copied = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (layer_geoms[(size_t) il].dev < 0) {
+                continue; // not a streamed MoE layer
+            }
+            ggml_tensor * t = model.layers[(size_t) il].ffn_gate_inp;
+            if (t == nullptr || t->buffer == nullptr || t->ne[0] != n_embd || t->ne[1] != n_expert) {
+                continue;
+            }
+            const size_t n = (size_t) n_embd * (size_t) n_expert;
+            std::vector<float> host(n);
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(t, host.data(), 0, n * sizeof(float));
+            } else if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> tmp(n);
+                ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_fp16_t));
+                ggml_fp16_to_fp32_row(tmp.data(), host.data(), (int64_t) n);
+            } else if (t->type == GGML_TYPE_BF16) {
+                std::vector<ggml_bf16_t> tmp(n);
+                ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_bf16_t));
+                ggml_bf16_to_fp32_row(tmp.data(), host.data(), (int64_t) n);
+            } else {
+                LLAMA_LOG_WARN("%s: layer %d router type %s unsupported by the lookahead "
+                               "(need F32/F16/BF16): layer skipped\n",
+                               __func__, il, ggml_type_name(t->type));
+                continue;
+            }
+            la_router[(size_t) il] = std::move(host);
+            ++n_copied;
+        }
+        if (n_copied == 0) {
+            LLAMA_LOG_WARN("%s: MOE_PREDICT_MODE=lookahead: no router weights found, "
+                           "running adaptive\n", __func__);
+            return;
+        }
+        lookahead_on.store(true);
+        la_running.store(true);
+        la_thread = std::thread([this]() { lookahead_worker(); });
+        LLAMA_LOG_INFO("%s: router lookahead on (%d layers, %d experts, %d embd)\n",
+                       __func__, n_copied, n_expert, (int) n_embd);
         return;
     }
+    // neural mode (MOE_PREDICT_MODE=neural, or the MOE_PREDICT=1 alias)
     const std::string head_path = llama_moe_predictor::find_next_to(model.path, "head184.gguf");
     if (head_path.empty()) {
         return;
@@ -969,6 +1097,88 @@ void llama_moe_stream::pred_worker() {
         }
         dbg_predict_done += 1;
     }
+}
+
+// the router lookahead worker: it takes the latest layer-L hidden snapshot,
+// applies the next layer's router matrix (W_{L+1} * h_L) and top-k's it, and
+// publishes the predicted expert of layer L+1. The hypothesis h_L ~= h_{L+1}
+// makes this a training-free approximation of the real layer L+1 routing. The
+// matmul runs off the decode hot path; a job posted while the worker is busy is
+// overwritten (latest wins), which only costs prediction freshness, not state.
+void llama_moe_stream::lookahead_worker() {
+    const int32_t n_expert = (int32_t) model.hparams.n_expert;
+    const int32_t n_embd   = (int32_t) model.hparams.n_embd;
+    std::vector<float> h;
+    while (true) {
+        int32_t layer = -1;
+        {
+            std::unique_lock<std::mutex> lk(la_mu);
+            la_cv.wait(lk, [this]() { return !la_running.load() || la_job_valid; });
+            if (!la_running.load()) {
+                break;
+            }
+            layer          = la_job_layer;
+            h              = std::move(la_job_h); // take the snapshot
+            la_job_valid   = false;
+        }
+        const int32_t target = layer + 1;
+        if (target < 0 || target >= (int32_t) la_router.size()) {
+            continue;
+        }
+        const std::vector<float> & W = la_router[(size_t) target];
+        if (W.empty() || (int32_t) W.size() != n_embd * n_expert || (int32_t) h.size() != n_embd) {
+            continue;
+        }
+        // W is [n_embd, n_expert] with the expert axis outer: expert e is the
+        // contiguous column W[e * n_embd .. (e + 1) * n_embd). logits[e] = W_e . h
+        float best = -INFINITY;
+        float second = -INFINITY;
+        int32_t best_i = -1;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const float * wcol = W.data() + (size_t) e * n_embd;
+            float s = 0.0f;
+            for (int32_t d = 0; d < n_embd; ++d) {
+                s += wcol[d] * h[(size_t) d];
+            }
+            if (s > best) {
+                second = best;
+                best   = s;
+                best_i = e;
+            } else if (s > second) {
+                second = s;
+            }
+        }
+        if (best_i < 0) {
+            continue;
+        }
+        const float margin = best - second; // the confidence proxy, as the neural margin
+        {
+            std::lock_guard<std::mutex> lk(la_mu);
+            la_top1[(size_t) target] = best_i;
+            la_conf[(size_t) target] = margin;
+            la_seq += 1;
+        }
+    }
+}
+
+// the main-thread tap: snapshot the layer-L hidden state (cur_host, already on
+// the host in the GPU dispatch path) and hand it to the worker. Only a memcpy
+// and a notify on the hot path; the matmul stays on the worker.
+void llama_moe_stream::lookahead_tap(int32_t il, const float * h) {
+    if (!lookahead_on.load()) {
+        return;
+    }
+    if (il + 1 >= (int32_t) la_router.size() || la_router[(size_t) il + 1].empty()) {
+        return; // no next MoE layer to predict
+    }
+    const int32_t n_embd = (int32_t) model.hparams.n_embd;
+    {
+        std::lock_guard<std::mutex> lk(la_mu);
+        la_job_h.assign(h, h + n_embd);
+        la_job_layer = il;
+        la_job_valid = true;
+    }
+    la_cv.notify_one();
 }
 
 // the main thread side: assemble the row into the pending slot and post the
@@ -1344,12 +1554,60 @@ void llama_moe_stream::build_tier() {
         // section 5 priority). The expert key = il * n_expert + e (the tier key
         // space). Self-gating: with the predictor off the seq never advances
         tier->set_pred_source([this](std::vector<uint32_t> & out, std::vector<float> & conf) {
+            // the router lookahead: emit the latest per-layer prediction snapshot
+            // (the worker keeps la_top1 current; the tier dedups the repeats)
+            if (lookahead_on.load()) {
+                std::lock_guard<std::mutex> lk(la_mu);
+                if (la_seq == la_last_seq) {
+                    return; // no new prediction
+                }
+                la_last_seq = la_seq;
+                const int32_t n_expert = (int32_t) model.hparams.n_expert;
+                if (mix_on) {
+                    std::vector<std::pair<uint32_t, float>> cand;
+                    for (int32_t il = 0; il < (int32_t) la_top1.size(); ++il) {
+                        const int32_t e = la_top1[(size_t) il];
+                        if (e >= 0 && e < n_expert) {
+                            cand.emplace_back((uint32_t) ((size_t) il * n_expert + e),
+                                              la_conf[(size_t) il]);
+                        }
+                    }
+                    emit_mix_wave(out, conf, cand, mix_cap, mix_margin);
+                    return;
+                }
+                for (int32_t il = 0; il < (int32_t) la_top1.size(); ++il) {
+                    const int32_t e = la_top1[(size_t) il];
+                    if (e >= 0 && e < n_expert) {
+                        out.push_back((uint32_t) ((size_t) il * n_expert + e));
+                        conf.push_back(la_conf[(size_t) il]);
+                    }
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lk(pred_mu);
             if (pred_result.empty() || pred_result_seq == pred_last_seq) {
                 return; // no new prediction
             }
             pred_last_seq = pred_result_seq;
             const int32_t n_expert = (int32_t) model.hparams.n_expert;
+            if (mix_on) {
+                if (mix_period > 1 && ++mix_emit_cnt % (uint64_t) mix_period != 0) {
+                    return; // the fixed period: the prediction is consumed, not loaded
+                }
+                std::vector<std::pair<uint32_t, float>> cand;
+                for (int32_t p = 1; p < llama_moe_predictor::gamma; ++p) {
+                    for (int32_t il = 0; il < llama_moe_predictor::n_layer; ++il) {
+                        const int32_t e = pred_result[((size_t) p * llama_moe_predictor::n_layer + il) *
+                                                      llama_moe_predictor::topk];
+                        if (e >= 0 && e < n_expert) {
+                            cand.emplace_back((uint32_t) ((size_t) il * n_expert + e),
+                                              pred_margin[(size_t) p * llama_moe_predictor::n_layer + il]);
+                        }
+                    }
+                }
+                emit_mix_wave(out, conf, cand, mix_cap, mix_margin);
+                return;
+            }
             for (int32_t p = 1; p < llama_moe_predictor::gamma; ++p) {
                 for (int32_t il = 0; il < llama_moe_predictor::n_layer; ++il) {
                     const int32_t e = pred_result[((size_t) p * llama_moe_predictor::n_layer + il) *
@@ -2204,6 +2462,12 @@ bool llama_moe_stream::run_layer_gpu_dispatch(ggml_tensor * moe_out, ggml_tensor
         GGML_ABORT("leva D: the dispatch event wait failed (the miss list would be unreadable)");
     }
     dbg_t_evt_ns += dbg_ns(t_evt);
+
+    // the router lookahead tap: h_L is on the host now (the async D2H of cur
+    // above, drained by this event); hand it to the worker to predict layer L+1
+    if (lookahead_on.load()) {
+        lookahead_tap(il, cur_host.data());
+    }
 
     // 7. the miss list + the hit records (the same counters as the old path).
     // The list is validated before use: a garbage sel or miss (the router

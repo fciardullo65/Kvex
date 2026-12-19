@@ -11,13 +11,22 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+
+#ifdef KVEX_HOST_ATTN
+// cross-slot isolation investigation (docs/KVEX_CROSS_SLOT_ISOLATION.md):
+// KVEX_ISOLATION_DEBUG=1 logs the cache operations that invalidate the KVEX
+// compressed state. default off: no cost on the normal path
+static const bool kvex_isolation_debug = [] { const char * e = std::getenv("KVEX_ISOLATION_DEBUG"); return e && e[0] == '1'; }();
+#endif
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -811,6 +820,17 @@ uint32_t llama_kv_cache::kvex_mat_grow(ggml_backend_dev_t dev, uint32_t n_needed
     return new_size;
 }
 
+// grow-event counters (immutability investigation, docs/KVEX_VRAM_IMMUTABILITY.md
+// section 7): cumulative over the process. attempts counts the grow events that
+// reach the allocation stage; malloc_us covers every alloc retry; migrate_us
+// covers D2D migrate + set_gather_pool (H2D + memmove) of a successful grow.
+// the d2d/h2d byte totals live in the manager (kvex_kv_host_attn_grow_bytes)
+static uint64_t g_grow_attempts   = 0;
+static uint64_t g_grow_successes  = 0;
+static uint64_t g_grow_failures   = 0;
+static uint64_t g_grow_malloc_us  = 0;
+static uint64_t g_grow_migrate_us = 0;
+
 uint32_t llama_kv_cache::kvex_gather_grow(int32_t handle, uint32_t n_needed, ggml_backend_sched_t sched) {
     // the manager holds the pool ggml tensor: match it against the kvex_gather
     // entries to find the owner of the buffers
@@ -887,12 +907,48 @@ uint32_t llama_kv_cache::kvex_gather_grow(int32_t handle, uint32_t n_needed, ggm
         return std::min(cur_k, cur_v); // no room for even one chunk: spill to the RAM arena
     }
 
-    ggml_backend_buffer_ptr buf_k_new(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * new_k * bpt_k));
-    ggml_backend_buffer_ptr buf_v_new(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * new_v * bpt_v));
+    // retry with shrink: the clamp's free-VRAM reading is optimistic on a WDDM display GPU, so the
+    // target alloc can fail while a smaller one fits. halve the headroom above the current capacity
+    // and retry (bounded), so the pool keeps what the device can hold instead of freezing and
+    // spilling everything to the RAM arena. only the final outcome is logged.
+    constexpr int grow_attempts = 4;
+    const uint32_t floor_k = g->pool_ctx_k;
+    const uint32_t floor_v = g->pool_ctx_v;
+    uint32_t try_k = new_k;
+    uint32_t try_v = new_v;
+    ggml_backend_buffer_ptr buf_k_new;
+    ggml_backend_buffer_ptr buf_v_new;
+    ++g_grow_attempts;
+    for (int attempt = 0; attempt < grow_attempts; ++attempt) {
+        const auto t_alloc = std::chrono::steady_clock::now();
+        buf_k_new.reset(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * try_k * bpt_k));
+        buf_v_new.reset(ggml_backend_buft_alloc_buffer(buft, (size_t) n_stream * try_v * bpt_v));
+        g_grow_malloc_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_alloc).count();
+        if (buf_k_new && buf_v_new) {
+            break;
+        }
+        const uint32_t head_k = try_k > floor_k ? try_k - floor_k : 0;
+        const uint32_t head_v = try_v > floor_v ? try_v - floor_v : 0;
+        const uint32_t shrink_k = (head_k / 2 / g->cblk_k) * g->cblk_k;
+        const uint32_t shrink_v = (head_v / 2 / g->cblk_v) * g->cblk_v;
+        if (shrink_k == 0 && shrink_v == 0) {
+            break; // no smaller chunk-aligned target above the current capacity
+        }
+        try_k = floor_k + shrink_k;
+        try_v = floor_v + shrink_v;
+    }
     if (!buf_k_new || !buf_v_new) {
+        ++g_grow_failures;
         LLAMA_LOG_ERROR("%s: failed to grow the gather pool to %u tokens - out of memory\n", __func__, new_k);
+        fprintf(stderr, "[KVEX] grow stats: attempts=%llu successes=%llu failures=%llu malloc=%llu us migrate=%llu us (cumulative)\n",
+                (unsigned long long) g_grow_attempts, (unsigned long long) g_grow_successes,
+                (unsigned long long) g_grow_failures, (unsigned long long) g_grow_malloc_us,
+                (unsigned long long) g_grow_migrate_us);
         return 0;
     }
+    new_k = try_k;
+    new_v = try_v;
 
     // the in-flight compute of the previous ubatch may still read the old pool
     // (graph_compute is async): synchronize before migrating
@@ -902,9 +958,17 @@ uint32_t llama_kv_cache::kvex_gather_grow(int32_t handle, uint32_t n_needed, ggm
 
     void * new_k_base = ggml_backend_buffer_get_base(buf_k_new.get());
     void * new_v_base = ggml_backend_buffer_get_base(buf_v_new.get());
+    const auto t_migrate = std::chrono::steady_clock::now();
     if (!kvex_kv_host_attn_gather_migrate(g->k->data, g->v->data, g->pool_ctx_k, g->pool_ctx_v,
                                           new_k_base, new_v_base, new_k, new_v, n_stream, bpt_k, bpt_v)) {
+        ++g_grow_failures;
+        g_grow_migrate_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_migrate).count();
         LLAMA_LOG_ERROR("%s: gather pool migration failed - staying on the old pool\n", __func__);
+        fprintf(stderr, "[KVEX] grow stats: attempts=%llu successes=%llu failures=%llu malloc=%llu us migrate=%llu us (cumulative)\n",
+                (unsigned long long) g_grow_attempts, (unsigned long long) g_grow_successes,
+                (unsigned long long) g_grow_failures, (unsigned long long) g_grow_malloc_us,
+                (unsigned long long) g_grow_migrate_us);
         return 0;
     }
 
@@ -924,12 +988,24 @@ uint32_t llama_kv_cache::kvex_gather_grow(int32_t handle, uint32_t n_needed, ggm
     // the manager writes the dense chunks and strides the fill from its own copy
     // of the base / capacity: update it so the next append lands in the new pool
     kvex_kv_host_attn_set_gather_pool(handle, g->k, g->k->data, g->v, g->v->data, new_k, new_v);
+    g_grow_migrate_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_migrate).count();
+    ++g_grow_successes;
 
     fprintf(stderr, "[KVEX] %s: gather pool grew %u -> %u tokens (%8.2f MiB K + %8.2f MiB V, %u streams)\n",
             __func__, std::max(cur_k, cur_v), new_k,
             (float) (n_stream * (size_t) new_k * bpt_k) / (1024.0f * 1024.0f),
             (float) (n_stream * (size_t) new_v * bpt_v) / (1024.0f * 1024.0f),
             n_stream);
+    {
+        uint64_t grow_d2d = 0, grow_h2d = 0;
+        kvex_kv_host_attn_grow_bytes(&grow_d2d, &grow_h2d);
+        fprintf(stderr, "[KVEX] grow stats: attempts=%llu successes=%llu failures=%llu malloc=%llu us migrate=%llu us d2d=%llu B h2d=%llu B (cumulative)\n",
+                (unsigned long long) g_grow_attempts, (unsigned long long) g_grow_successes,
+                (unsigned long long) g_grow_failures, (unsigned long long) g_grow_malloc_us,
+                (unsigned long long) g_grow_migrate_us,
+                (unsigned long long) grow_d2d, (unsigned long long) grow_h2d);
+    }
 
     g->buf_k = std::move(buf_k_new);
     g->buf_v = std::move(buf_v_new);
@@ -1103,6 +1179,9 @@ void llama_kv_cache::clear(bool data) {
 #ifdef KVEX_HOST_ATTN
     // Kvex Module B: the store will be rewritten, invalidate the compressed chunks
     if (kvex_cache_id >= 0) {
+        if (kvex_isolation_debug) {
+            fprintf(stderr, "[KVEX][ISO] clear: cache=%d n_stream=%u -> global reset\n", kvex_cache_id, n_stream);
+        }
         kvex_kv_host_attn_reset(kvex_cache_id);
     }
 #endif
@@ -1185,6 +1264,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // under the compressed chunks (a pure tail truncation leaves the prefix
     // intact, the manager keeps those chunks); invalidate in that case
     if (kvex_cache_id >= 0 && p0 == 0) {
+        if (kvex_isolation_debug) {
+            fprintf(stderr, "[KVEX][ISO] seq_rm: cache=%d seq=%d p0=%d p1=%lld stream=%d -> global reset\n",
+                    kvex_cache_id, (int) seq_id, (int) p0, (long long) p1, seq_id >= 0 ? (int) seq_to_stream[seq_id] : -1);
+        }
         kvex_kv_host_attn_reset(kvex_cache_id);
     }
 #endif
@@ -2801,14 +2884,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
-#ifdef KVEX_HOST_ATTN
-    // Kvex ring: the k/v tensors hold only the recent tokens, the full cache
-    // lives in the compressed pools - the state cannot be reconstructed
-    if (kvex_ring_size > 0) {
-        throw std::runtime_error("kv_host_attn ring: cache state save is not supported");
-    }
-#endif
-
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2885,14 +2960,6 @@ const slot_info_vec_t *   sinfos_in) {
     if (other) {
         return;
     }
-
-#ifdef KVEX_HOST_ATTN
-    // Kvex ring: the k/v tensors hold only the recent tokens, the full cache
-    // lives in the compressed pools - the state cannot be restored
-    if (kvex_ring_size > 0) {
-        throw std::runtime_error("kv_host_attn ring: cache state restore is not supported");
-    }
-#endif
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
@@ -2990,11 +3057,122 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+#ifdef KVEX_HOST_ATTN
+void llama_kv_cache::kvex_write_store_rows(llama_io_write_i & io, const kv_layer & l, const cell_ranges_t & cr, bool is_k) const {
+    // the handle resolves from the K base (register_layer keys on it): a shared
+    // layer maps to its first registration, the state is identical
+    const int32_t handle = kvex_kv_host_attn_handle(l.k->data);
+    if (handle < 0) {
+        throw std::runtime_error("kv_host_attn ring: the layer is not registered with the stream manager");
+    }
+
+    size_t bpt = 0;
+    if (!kvex_kv_host_attn_state_bpt(kvex_cache_id, is_k, &bpt)) {
+        throw std::runtime_error("kv_host_attn ring: the store bytes-per-token query failed");
+    }
+
+    const uint32_t il = l.il;
+    const size_t size_row = ggml_row_size(is_k ? l.k->type : l.v->type,
+                                          is_k ? hparams.n_embd_k_gqa(il) : hparams.n_embd_v_gqa(il));
+    if (bpt != size_row) {
+        throw std::runtime_error("kv_host_attn ring: the store row size does not match the cache tensor");
+    }
+
+    int64_t n_rows = 0;
+    for (const auto & range : cr.data) {
+        n_rows += range.second - range.first;
+    }
+    if (n_rows == 0) {
+        return;
+    }
+
+    const int32_t n_kv = (int32_t) get_n_kv_stream(cr.strm);
+
+    const int32_t n_ranges = (int32_t) cr.data.size();
+    std::vector<int32_t> range_from(n_ranges), range_to(n_ranges);
+    for (int32_t i = 0; i < n_ranges; ++i) {
+        range_from[i] = (int32_t) cr.data[i].first;
+        range_to[i]   = (int32_t) cr.data[i].second;
+    }
+
+    std::vector<uint8_t> buf((size_t) n_rows * bpt);
+    if (!kvex_kv_host_attn_state_export(handle, (int32_t) cr.strm, is_k,
+                                        range_from.data(), range_to.data(), n_ranges, n_kv, buf.data())) {
+        throw std::runtime_error("kv_host_attn ring: the state export failed");
+    }
+
+    // the rows are in range order: the same layout the tensor path writes per
+    // range (write_tensor of each contiguous run)
+    size_t off = 0;
+    for (const auto & range : cr.data) {
+        const size_t buf_size = (size_t) (range.second - range.first) * bpt;
+        io.write(buf.data() + off, buf_size);
+        off += buf_size;
+    }
+}
+
+bool llama_kv_cache::kvex_read_store_rows(llama_io_read_i & io, const kv_layer & l, uint32_t strm,
+                                          const int32_t * range_from, const int32_t * range_to, int32_t n_ranges, bool is_k) {
+    const int32_t handle = kvex_kv_host_attn_handle(l.k->data);
+    if (handle < 0) {
+        LLAMA_LOG_ERROR("%s: kv_host_attn ring: the layer is not registered with the stream manager\n", __func__);
+        return false;
+    }
+
+    size_t bpt = 0;
+    if (!kvex_kv_host_attn_state_bpt(kvex_cache_id, is_k, &bpt)) {
+        LLAMA_LOG_ERROR("%s: kv_host_attn ring: the store bytes-per-token query failed\n", __func__);
+        return false;
+    }
+
+    const uint32_t il = l.il;
+    const size_t size_row = ggml_row_size(is_k ? l.k->type : l.v->type,
+                                          is_k ? hparams.n_embd_k_gqa(il) : hparams.n_embd_v_gqa(il));
+    if (bpt != size_row) {
+        LLAMA_LOG_ERROR("%s: kv_host_attn ring: the store row size does not match the cache tensor\n", __func__);
+        return false;
+    }
+
+    int64_t n_rows = 0;
+    for (int32_t i = 0; i < n_ranges; ++i) {
+        n_rows += range_to[i] - range_from[i];
+    }
+    if (n_rows == 0) {
+        return true;
+    }
+
+    const int32_t n_kv = (int32_t) get_n_kv_stream(strm);
+
+    std::vector<uint8_t> buf((size_t) n_rows * bpt);
+    size_t off = 0;
+    for (int32_t i = 0; i < n_ranges; ++i) {
+        const size_t n = (size_t) (range_to[i] - range_from[i]) * bpt;
+        io.read(buf.data() + off, n);
+        off += n;
+    }
+
+    if (!kvex_kv_host_attn_state_import(handle, (int32_t) strm, is_k,
+                                        range_from, range_to, n_ranges, n_kv, buf.data())) {
+        LLAMA_LOG_ERROR("%s: kv_host_attn ring: the state import failed\n", __func__);
+        return false;
+    }
+    return true;
+}
+#endif
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: the rows live in the store (pool/arena/chunk/ring), not in the
+    // k/v tensors. The manager requires the token-major V layout
+    if (kvex_ring_size > 0 && this->v_trans) {
+        throw std::runtime_error("kv_host_attn ring: the transposed V layout is not supported for the state save");
+    }
+#endif
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -3017,6 +3195,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         // Write row size of key
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
+
+#ifdef KVEX_HOST_ATTN
+        if (kvex_ring_size > 0) {
+            kvex_write_store_rows(io, layer, cr, true);
+            continue;
+        }
+#endif
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
@@ -3044,6 +3229,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             // Write row size of value
             const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
             io.write(&v_size_row, sizeof(v_size_row));
+
+#ifdef KVEX_HOST_ATTN
+            if (kvex_ring_size > 0) {
+                kvex_write_store_rows(io, layer, cr, false);
+                continue;
+            }
+#endif
 
             // Read each range of cells of v_size length and write out
             for (const auto & range : cr.data) {
@@ -3315,6 +3507,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: the rows live in the store (pool/arena/chunk/ring), not in the
+    // k/v tensors. The manager requires the token-major V layout
+    if (kvex_ring_size > 0 && this->v_trans) {
+        LLAMA_LOG_ERROR("%s: kv_host_attn ring: the transposed V layout is not supported for the state restore\n", __func__);
+        return false;
+    }
+#endif
+
     if (n_rot_k_ref != n_rot_k) {
         LLAMA_LOG_ERROR("%s: incompatible key rotation (%u instead of %u)\n", __func__, n_rot_k_ref, n_rot_k);
         return false;
@@ -3351,6 +3552,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
+#ifdef KVEX_HOST_ATTN
+        if (kvex_ring_size > 0) {
+            std::vector<int32_t> rf(runs.size()), rt(runs.size());
+            for (size_t i = 0; i < runs.size(); ++i) {
+                rf[i] = (int32_t) runs[i].from;
+                rt[i] = (int32_t) runs[i].to;
+            }
+            if (!kvex_read_store_rows(io, layer, strm, rf.data(), rt.data(), (int32_t) runs.size(), true)) {
+                return false;
+            }
+            continue;
+        }
+#endif
+
         for (const auto & r : runs) {
             io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
         }
@@ -3384,6 +3599,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
             }
+
+#ifdef KVEX_HOST_ATTN
+            if (kvex_ring_size > 0) {
+                std::vector<int32_t> rf(runs.size()), rt(runs.size());
+                for (size_t i = 0; i < runs.size(); ++i) {
+                    rf[i] = (int32_t) runs[i].from;
+                    rt[i] = (int32_t) runs[i].to;
+                }
+                if (!kvex_read_store_rows(io, layer, strm, rf.data(), rt.data(), (int32_t) runs.size(), false)) {
+                    return false;
+                }
+                continue;
+            }
+#endif
 
             for (const auto & r : runs) {
                 io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
@@ -3475,6 +3704,16 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     }
 
     seq_rm(seq_id, -1, -1);
+
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: the store is the source of truth and the seq_rm above reset
+    // the manager (chunks freed, metadata invalidated). the k/v tensors hold
+    // only the ring window, cell indices can be above it, the tensor-path
+    // zeroing would go out of bounds
+    if (kvex_ring_size > 0) {
+        return;
+    }
+#endif
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
     if (sinfo.empty() || sinfo.size() == 0) {

@@ -1223,8 +1223,9 @@ void common_fit_print(
 // and the MTP block is modeled with the criterion the model loader uses (the device with the most
 // free VRAM, measured before the weights are loaded). the resulting per-device layer counts are
 // written to tensor_split, which the model loader consumes as contiguous blocks (the same
-// mechanism --fit uses). the SSM state and the per-device overheads (cuda context, compute
-// buffers) are not modeled: they are small or roughly equal across the devices
+// mechanism --fit uses). the SSM state is modeled; the per-device context-init overhead (cuda
+// context, compute buffers, draft ctx buffers) is not predicted from the GGUF, so it is
+// reserved per device via --kvex-balance-reserve (MiB, 0 = off)
 
 namespace {
 
@@ -1246,17 +1247,22 @@ static std::vector<size_t> kvex_balance_solve(
         const std::vector<size_t> & slot_pool,
         int i_gpu_start, int act_gpu_layers,
         size_t f_tgt, int64_t mtp_weights, int64_t draft_pool,
-        size_t mtp, size_t extra_per_dev, size_t n_pinned) {
+        size_t mtp, size_t extra_per_dev, size_t reserve, size_t n_pinned) {
     const size_t n = d.size();
     const size_t tail = n - 1; // the split puts the tail slots (nextn layers, output) on the last device
 
     for (auto & e : d) {
-        // the F16 materialization buffer is a fixed cost of every device
-        e.extra = (int64_t) extra_per_dev;
+        // the F16 materialization buffer and the context-init reserve are fixed costs of every device
+        e.extra = (int64_t) extra_per_dev + (int64_t) reserve;
     }
     // the MTP block and the output live on the MTP device; the tail device's base includes them,
     // so when the MTP device is not the tail the bytes move through the extra accounting
     d[mtp].extra += draft_pool;
+    // the draft context adds its own compute-buffer overhead on the MTP device, roughly one more
+    // context-init reserve (the draft is a single layer with the same head config as the target)
+    if (draft_pool > 0) {
+        d[mtp].extra += (int64_t) reserve;
+    }
     if (tail != mtp) {
         d[mtp].extra += mtp_weights;
         d[tail].extra -= mtp_weights;
@@ -1309,17 +1315,22 @@ static std::vector<size_t> kvex_balance_solve_proportional(
         const std::vector<size_t> & slot_pool,
         int i_gpu_start, int act_gpu_layers,
         int64_t mtp_weights, int64_t draft_pool,
-        size_t mtp, size_t extra_per_dev, size_t n_pinned) {
+        size_t mtp, size_t extra_per_dev, size_t reserve, size_t n_pinned) {
     const size_t n = d.size();
     const size_t tail = n - 1;
 
     for (auto & e : d) {
-        // the F16 materialization buffer is a fixed cost of every device
-        e.extra = (int64_t) extra_per_dev;
+        // the F16 materialization buffer and the context-init reserve are fixed costs of every device
+        e.extra = (int64_t) extra_per_dev + (int64_t) reserve;
     }
     // the MTP block and the output live on the MTP device; the tail device's base includes them,
     // so when the MTP device is not the tail the bytes move through the extra accounting
     d[mtp].extra += draft_pool;
+    // the draft context adds its own compute-buffer overhead on the MTP device, roughly one more
+    // context-init reserve (the draft is a single layer with the same head config as the target)
+    if (draft_pool > 0) {
+        d[mtp].extra += (int64_t) reserve;
+    }
     if (tail != mtp) {
         d[mtp].extra += mtp_weights;
         d[tail].extra -= mtp_weights;
@@ -1716,7 +1727,10 @@ void common_kvex_balance_vram(common_params & params,
         const uint32_t head_count    = gguf_key_attn_u32("head_count", 0);
         const uint32_t head_count_kv = gguf_key_attn_u32("head_count_kv", 0);
         const uint32_t key_length    = gguf_key_attn_u32("key_length", 0);
-        fa_q8 = key_length == 256 && head_count_kv > 0 && head_count % head_count_kv == 0 && head_count / head_count_kv > 4;
+        // the runtime in-kernel dequant gate (fattn-common.cuh) requires q8_0 K/V;
+        // keep this prediction aligned so the F16 buffer stays budgeted otherwise
+        fa_q8 = cparams.type_k == GGML_TYPE_Q8_0 && cparams.type_v == GGML_TYPE_Q8_0 &&
+            key_length == 256 && head_count_kv > 0 && head_count % head_count_kv == 0 && head_count / head_count_kv > 4;
     }
     const size_t f16_buf = fa_q8 ? 0
         : (cparams.type_k != GGML_TYPE_F16 ? (size_t) kv_size * kv_elems * 2 : 0)
@@ -1758,10 +1772,13 @@ void common_kvex_balance_vram(common_params & params,
         pool_total += slot_pool[(size_t) il];
     }
 
+    // the context-init overhead is not predicted from the GGUF, it is reserved per device
+    const size_t reserve = params.kvex_balance_reserve * 1024 * 1024;
+
     if (pool_total > 0) {
         // dynamic regime: equalize the pool exhaust context on every device (same spill point)
         auto counts = kvex_balance_solve_proportional(d, slot, slot_pool, i_gpu_start, act_gpu_layers,
-                mtp_weights, draft_pool, mtp, f16_buf, n_pinned);
+                mtp_weights, draft_pool, mtp, f16_buf, reserve, n_pinned);
         if (counts.empty()) {
             LOG_WRN("%s: no split leaves the static footprint inside the free VRAM, keeping the default split\n", __func__);
             return;
@@ -1769,7 +1786,7 @@ void common_kvex_balance_vram(common_params & params,
     } else {
         // no dense pool: equalize the free VRAM
         const size_t f_tgt = (size_t) ((total_free - (size_t) total_static - (size_t) total_f16) / n);
-        kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp, f16_buf, n_pinned);
+        kvex_balance_solve(d, slot, slot_pool, i_gpu_start, act_gpu_layers, f_tgt, mtp_weights, draft_pool, mtp, f16_buf, reserve, n_pinned);
     }
 
     // write the per-device layer counts: the model loader normalizes them and assigns contiguous blocks
@@ -1777,9 +1794,9 @@ void common_kvex_balance_vram(common_params & params,
         params.tensor_split[i] = (float) d[i].layers;
     }
 
-    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, F16 %zu MiB per device, SSM %zu MiB per DeltaNet layer, dense pool %s, objective %s):\n",
+    LOG_INF("%s: Kvex VRAM balance (ctx %u, %s K / %s V, %u streams, KV %zu MiB per attn layer, F16 %zu MiB per device, reserve %zu MiB per device, SSM %zu MiB per DeltaNet layer, dense pool %s, objective %s):\n",
             __func__, kv_size, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v), n_stream,
-            kv_layer / 1048576, f16_buf / 1048576, ssm_layer / 1048576, pool_layer > 0 ? "on" : "off",
+            kv_layer / 1048576, f16_buf / 1048576, params.kvex_balance_reserve, ssm_layer / 1048576, pool_layer > 0 ? "on" : "off",
             pool_total > 0 ? "equalize the pool exhaust context" : "equalize the free VRAM");
     size_t off = 0;
     for (size_t i = 0; i < n; ++i) {

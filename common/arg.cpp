@@ -1743,6 +1743,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KVEX_BALANCE_VRAM"));
     add_opt(common_arg(
+        {"--kvex-balance-reserve"}, "N",
+        string_format("Kvex: per-device VRAM reserve in MiB for the context-init overhead the balancer does not model (cuda context, compute buffers, draft-ctx buffers); it is subtracted from each device before the pool-fit ratio so the split leaves room for it, 0 = off (default: %zu)", params.kvex_balance_reserve),
+        [](common_params & params, int value) {
+            params.kvex_balance_reserve = value > 0 ? (size_t) value : 0;
+        }
+    ).set_env("LLAMA_ARG_KVEX_BALANCE_RESERVE"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

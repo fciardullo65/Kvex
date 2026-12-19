@@ -459,6 +459,18 @@ private:
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
+#ifdef KVEX_HOST_ATTN
+    // Kvex ring: write the K/V rows of one layer from the store (export) into
+    // the io instead of the k/v tensors (which hold only the ring window).
+    // is_k: K or V. throws on failure (the write path reports errors by throwing)
+    void kvex_write_store_rows(llama_io_write_i & io, const kv_layer & l, const cell_ranges_t & cr, bool is_k) const;
+    // Kvex ring: read the K/V rows of one layer from the io into the store
+    // (import) instead of the k/v tensors. range_from/range_to: n_ranges
+    // ascending, non-overlapping cell ranges within [0, n_kv). is_k: K or V
+    bool kvex_read_store_rows(llama_io_read_i & io, const kv_layer & l, uint32_t strm,
+                              const int32_t * range_from, const int32_t * range_to, int32_t n_ranges, bool is_k);
+#endif
+
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
 

@@ -630,11 +630,10 @@ llama_context::llama_context(
         // no MOE_FILL op); the no_alloc fit context never transfers, the
         // engine there would only waste its VRAM banks
         if (cparams.moe_stream && !model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-            // head 184 predictive prefetch: the drafter next to the model turns
-            // the router capture on with MOE_PREDICT=1 (the engine loads the
-            // same file under the same condition; default off, section 76)
-            const char * pred_env = getenv("MOE_PREDICT");
-            if (pred_env != nullptr && (std::string(pred_env) == "1" || std::string(pred_env) == "on") &&
+            // the router capture is only needed by the neural mode (the head
+            // 184 drafter consumes the taps); lookahead and adaptive do not.
+            // MOE_PREDICT_MODE selects the mode, MOE_PREDICT=1 is the alias
+            if (llama_moe_pred_mode_from_env() == llama_moe_pred_mode::neural &&
                     !llama_moe_predictor::find_next_to(model.path, "head184.gguf").empty() &&
                     model.hparams.n_embd == llama_moe_predictor::dim_tap &&
                     model.hparams.n_layer() == llama_moe_predictor::n_layer) {

@@ -286,8 +286,36 @@ private:
     std::atomic<uint64_t> dbg_predict_done{0};
     std::atomic<uint64_t> dbg_predict_fail{0};
 
+    // the router lookahead predictor (MOE_PREDICT_MODE=lookahead, the Strata
+    // RouterLookahead). Training free: the per-layer router matrix (ffn_gate_inp)
+    // is copied to the host once; a worker applies W_{L+1} to the layer-L hidden
+    // state (the hypothesis h_L ~= h_{L+1}) and top-k's it, to predict the next
+    // layer's experts while the current layer runs. No drafter, no graph op.
+    std::atomic<bool> lookahead_on{false};
+    std::vector<std::vector<float>> la_router; // [layer] host F32 router W, n_embd * n_expert
+    std::thread       la_thread;
+    std::atomic<bool> la_running{false};
+    std::mutex        la_mu;
+    std::condition_variable la_cv;
+    std::vector<float> la_job_h;          // [n_embd] the layer-L hidden snapshot
+    int32_t           la_job_layer = -1;  // the layer whose hidden this is (predict L+1)
+    bool              la_job_valid = false;
+    std::vector<int32_t> la_top1;         // [n_layer] the latest predicted expert, -1 none
+    std::vector<float>   la_conf;         // [n_layer] the top1-top2 logit margin
+    uint64_t        la_seq = 0;           // bumped on every worker publish (la_mu)
+    uint64_t        la_last_seq = 0;      // the seq the pred_source lambda last pulled
+
+    bool mix_on = false; // the mix policy (MOE_PREDICT_MIX=1): the pred_source
+                         // emits a small high-confidence wave, not the full snapshot
+    int32_t   mix_period = 1;   // the neural wave loads every mix_period predictions
+    uint64_t  mix_emit_cnt = 0; // the neural predictions consumed (under pred_mu)
+    int32_t   mix_cap = 4;      // the wave size (MOE_PREDICT_MIX_CAP, default 4)
+    float     mix_margin = 0.0f; // the min neural margin to load (MOE_PREDICT_MIX_MARGIN, 0 = off)
+
     void build_predictor();
     void pred_worker();
+    void lookahead_worker();
+    void lookahead_tap(int32_t il, const float * h);
 
     bool no_vram = false; // the no-VRAM mode: the pool and the regions are off
     void * tier_state = nullptr; // the tier transport state (the CUDA state)

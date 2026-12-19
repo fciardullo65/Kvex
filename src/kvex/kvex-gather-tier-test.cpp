@@ -13,6 +13,8 @@
 //   grow-over:  spill, then the pool is re-set 2x larger (gather_migrate +
 //               set_gather_pool): the overlapping arena range migrates back
 //               into the pool, the rest shifts to the new bound
+//   rollback:   spill, then n_kv shrinks (comp_rewind) and grows again: the
+//               prefix below the truncation stays byte-identical
 //   no-spill:   pool = full ctx: backward compat, the arena stays null
 //
 // The test drives the manager directly (no llama graph): ring store on the
@@ -308,6 +310,14 @@ int main(int argc, char ** argv) {
             // range migrates back into the pool, the rest shifts
             std::string name = std::string("grow-over") + suffix;
             run_tier_case(name.c_str(), q8 != 0, 2, { 5 * cblk, 7 * cblk, 9 * cblk }, 0);
+        }
+        {
+            // rollback (spec): n_kv shrinks (comp_rewind drops the chunks past
+            // the truncation, the prefix stays), then grows again: the region
+            // below the truncation must stay byte-identical, the region past it
+            // is rewritten coherently (the immutability audit exception (b))
+            std::string name = std::string("rollback") + suffix;
+            run_tier_case(name.c_str(), q8 != 0, 2, { 5 * cblk, 8 * cblk, 6 * cblk, 9 * cblk }, -1);
         }
         {
             // backward compat: the pool holds the full ctx, no arena

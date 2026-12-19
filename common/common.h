@@ -625,6 +625,7 @@ struct common_params {
     bool    kvex_gather_fa      = false; // native FA over the dense raw pool (requires kvex_mat_streams, no compression)
     bool    kvex_fa_q8          = false; // in-kernel q8_0 dequant for the native FA: skips the F16 materialization buffer
     bool    kvex_balance_vram   = false; // balance the layer split so that every device exhausts the KV pools at the same context (Kvex-aware: weights + KV pools + MTP draft + mmproj)
+    size_t  kvex_balance_reserve = 0;    // per-device VRAM reserve in MiB for the unmodeled context-init overhead (cuda context + compute buffers + draft ctx); 0 = off
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

@@ -150,6 +150,16 @@ bool kvex_kv_host_attn_gather_migrate(const void * old_k, const void * old_v,
             new_k, new_v, new_pool_ctx_k, new_pool_ctx_v, n_stream, bpt_k, bpt_v);
 }
 
+void kvex_kv_host_attn_grow_bytes(uint64_t * d2d_out, uint64_t * h2d_out) {
+    const kvex::kv_stream_manager & m = manager();
+    if (d2d_out) {
+        *d2d_out = m.grow_bytes_d2d;
+    }
+    if (h2d_out) {
+        *h2d_out = m.grow_bytes_h2d;
+    }
+}
+
 bool kvex_kv_host_attn_gather_tiers(int32_t handle,
         uint32_t * n_vram_k, uint32_t * n_vram_v,
         const void ** ram_k_base, const void ** ram_v_base,
@@ -159,6 +169,22 @@ bool kvex_kv_host_attn_gather_tiers(int32_t handle,
 
 bool kvex_kv_host_attn_arena_reserve(int32_t handle, uint32_t n_tok) {
     return manager().arena_reserve(handle, n_tok);
+}
+
+bool kvex_kv_host_attn_state_export(int32_t handle, int32_t s_abs, bool is_k,
+        const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+        int32_t n_kv, void * out) {
+    return manager().state_export(handle, s_abs, is_k, range_from, range_to, n_ranges, n_kv, out);
+}
+
+bool kvex_kv_host_attn_state_import(int32_t handle, int32_t s_abs, bool is_k,
+        const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+        int32_t n_kv, const void * in) {
+    return manager().state_import(handle, s_abs, is_k, range_from, range_to, n_ranges, n_kv, in);
+}
+
+bool kvex_kv_host_attn_state_bpt(int32_t cache_id, bool is_k, size_t * bpt) {
+    return manager().state_bpt(cache_id, is_k, bpt);
 }
 
 void kvex_kv_host_attn_set_cache_obj(int32_t cache_id, void * cache_obj) {

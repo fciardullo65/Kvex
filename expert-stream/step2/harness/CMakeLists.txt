@@ -16,7 +16,7 @@ if (NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(LC_DIR "D:/AI/llama.cpp" CACHE PATH "llama.cpp source dir")
-set(LC_BUILD_DIR "${LC_DIR}/build-step0" CACHE PATH "pre-built shared llama.cpp build dir (Release)")
+set(LC_BUILD_DIR "${LC_DIR}/build" CACHE PATH "pre-built shared llama.cpp build dir (Release)")
 
 add_executable(capture_dump capture_dump.cpp)
 

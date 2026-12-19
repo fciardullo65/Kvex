@@ -20,6 +20,8 @@
 //
 // Outputs (in --capture-out, the .bin files only with --moe-predict):
 //   taps.bin        [n_rows, 5, n_embd] f32, the tap layers {0,12,24,36,47}
+//   moe_in_all.bin  [n_rows, n_layer, n_embd] f32, the router input of EVERY
+//                   layer (the head184 ground-truth recomputation needs it)
 //   stats.bin       [n_rows, 5*n_layer] f32, stat-major order q*n_layer+l
 //                   (the batch-002b stats.npy layout: 5 stats x 48 layers)
 //   token_ids.bin   [n_rows, 2] int32, [input_id, sampled_id] per row
@@ -204,6 +206,19 @@ static bool write_file_bytes(const std::string & path, const void * data, size_t
     return (bool) f;
 }
 
+// JSON string escaping (Windows paths carry backslashes)
+static std::string json_escape(const std::string & s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            o += '\\';
+        }
+        o += (isprint((unsigned char) c) ? c : ' ');
+    }
+    return o;
+}
+
 static void make_dirs(const std::string & path) {
     std::error_code ec;
     std::filesystem::create_directories(path, ec);
@@ -316,14 +331,20 @@ int main(int argc, char ** argv) {
                  n_vocab, n_ctx, n_layer, n_embd, (int) do_capture, cp.n_gen);
 
     if (do_capture) {
-        for (int q = 0; q < N_TAPS; ++q) {
-            llama_set_moe_predict_layer(ctx, TAP_LAYERS[q], true);
+        // the taps are a subset of this; the all-layer moe_in is the ground truth
+        for (int l = 0; l < n_layer; ++l) {
+            llama_set_moe_predict_layer(ctx, (uint32_t) l, true);
         }
     }
 
     // tokenize the prompt
+    // llama_tokenize returns a NEGATIVE count of the needed tokens when the
+    // buffer is too small (the API changed since this harness was written)
     int n_prompt_max = llama_tokenize(vocab, params.prompt.c_str(), (int32_t) params.prompt.size(), nullptr, 0, true, false);
     if (n_prompt_max < 0) {
+        n_prompt_max = -n_prompt_max;
+    }
+    if (n_prompt_max <= 0) {
         std::fprintf(stderr, "capture_dump: prompt tokenization failed\n");
         return 1;
     }
@@ -339,9 +360,15 @@ int main(int argc, char ** argv) {
     make_dirs(cp.capture_out);
 
     // row storage: row r is the forward that consumes token r
-    std::vector<float>   taps;   // [n_rows, N_TAPS, n_embd]
-    std::vector<float>   stats;  // [n_rows, N_STAT * n_layer], stat-major q*n_layer+l
-    std::vector<int32_t> ids;    // [n_rows, 2]: input_id, sampled_id
+    const size_t n_rows_max = (size_t) n_prompt + (size_t) cp.n_gen;
+    std::vector<float>   moe_in;  // [n_rows, n_layer, n_embd]
+    std::vector<float>   stats;   // [n_rows, N_STAT * n_layer], stat-major q*n_layer+l
+    std::vector<int32_t> ids;     // [n_rows, 2]: input_id, sampled_id
+    if (do_capture) {
+        moe_in.assign(n_rows_max * (size_t) n_layer * (size_t) n_embd, 0.0f);
+        stats.assign(n_rows_max * row_stats, 0.0f);
+        ids.assign(n_rows_max * 2, 0);
+    }
     size_t rows_done = 0;
 
     std::vector<int> node_counts; // [0] = prefill, [1..] = one per decode
@@ -353,14 +380,16 @@ int main(int argc, char ** argv) {
         if (!do_capture) {
             return;
         }
-        for (int q = 0; q < N_TAPS; ++q) {
-            float * buf = llama_get_moe_predict_inp(ctx, TAP_LAYERS[q]);
+        for (int l = 0; l < n_layer; ++l) {
+            float * buf = llama_get_moe_predict_inp(ctx, (uint32_t) l);
             if (!buf) {
-                std::fprintf(stderr, "capture_dump: tap layer %u buffer not allocated\n", TAP_LAYERS[q]);
+                std::fprintf(stderr, "capture_dump: moe_in layer %d buffer not allocated\n", l);
                 std::exit(2);
             }
-            memcpy(taps.data() + rows_done * row_taps + (size_t) q * n_embd,
-                   buf, (size_t) n_rows * n_embd * sizeof(float));
+            for (size_t r = 0; r < (size_t) n_rows; ++r) {
+                memcpy(moe_in.data() + ((rows_done + r) * (size_t) n_layer + l) * (size_t) n_embd,
+                       buf + (size_t) r * (size_t) n_embd, (size_t) n_embd * sizeof(float));
+            }
         }
         for (int l = 0; l < n_layer; ++l) {
             float * buf = llama_get_moe_predict_stats(ctx, (uint32_t) l);
@@ -473,7 +502,17 @@ int main(int argc, char ** argv) {
     };
 
     if (do_capture) {
-        write_out("taps.bin", taps.data(), taps.size() * sizeof(float));
+        // taps.bin is derived from moe_in: the head input stays the 5-tap layout
+        std::vector<float> taps_out(n_rows * row_taps);
+        for (size_t r = 0; r < n_rows; ++r) {
+            for (int q = 0; q < N_TAPS; ++q) {
+                memcpy(taps_out.data() + r * row_taps + (size_t) q * n_embd,
+                       moe_in.data() + (r * (size_t) n_layer + TAP_LAYERS[q]) * (size_t) n_embd,
+                       (size_t) n_embd * sizeof(float));
+            }
+        }
+        write_out("taps.bin", taps_out.data(), taps_out.size() * sizeof(float));
+        write_out("moe_in_all.bin", moe_in.data(), moe_in.size() * sizeof(float));
         write_out("stats.bin", stats.data(), stats.size() * sizeof(float));
         write_out("token_ids.bin", ids.data(), ids.size() * sizeof(int32_t));
     }
@@ -513,7 +552,7 @@ int main(int argc, char ** argv) {
             mf << "\"";
         }
         mf << "],\n";
-        mf << "  \"model\": \"" << params.model.get_name() << "\",\n";
+        mf << "  \"model\": \"" << json_escape(params.model.get_name()) << "\",\n";
         mf << "  \"n_vocab\": " << n_vocab << ",\n";
         mf << "  \"n_ctx\": " << n_ctx << ",\n";
         mf << "  \"n_layer\": " << n_layer << ",\n";
@@ -524,7 +563,7 @@ int main(int argc, char ** argv) {
             mf << (q ? ", " : "") << TAP_LAYERS[q];
         }
         mf << "],\n";
-        mf << "  \"prompt_file\": \"" << cp.prompt_file << "\",\n";
+        mf << "  \"prompt_file\": \"" << json_escape(cp.prompt_file) << "\",\n";
         mf << "  \"n_prompt_tokens\": " << n_prompt << ",\n";
         mf << "  \"n_gen\": " << cp.n_gen << ",\n";
         mf << "  \"n_rows\": " << n_rows << ",\n";

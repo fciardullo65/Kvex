@@ -177,6 +177,35 @@ public:
     // step. the fill-time ensure stays as a safety net. false on error
     bool arena_reserve(int32_t handle, uint32_t n_tok);
 
+    // state save/restore over the ring store (docs/KVEX_CROSS_SLOT_ISOLATION.md,
+    // 2026-12-18): the logical K/V rows of a stream live in the pool/arena/ring,
+    // not in the k/v tensors (which hold only the ring window). export gathers
+    // the rows of the cell ranges of one (layer, stream, tensor) into a host
+    // buffer in wire order (store type bytes); import scatters them back into
+    // the store and rebuilds the chunk metadata of the (layer, stream, tensor).
+    // handle: the layer handle (register_layer); s_abs: absolute stream;
+    // is_k: K or V. ranges: n_ranges ascending, non-overlapping cell ranges
+    // [from, to) within [0, n_kv); n_kv: used cell count of the stream (tail
+    // check on export, rebuild extent on import). out/in: n_rows * bpt bytes
+    // for this tensor (n_rows = sum of the range sizes, bpt from state_bpt),
+    // rows in range order. runs at a cache boundary (no compute in flight)
+    bool state_export(int32_t handle, int32_t s_abs, bool is_k,
+                      const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+                      int32_t n_kv, void * out);
+    bool state_import(int32_t handle, int32_t s_abs, bool is_k,
+                      const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+                      int32_t n_kv, const void * in);
+    // store bytes per token of the cache (K or V): the caller sizes the
+    // export/import buffers with it
+    bool state_bpt(int32_t cache_id, bool is_k, size_t * bpt);
+
+    // grow-event byte counters (immutability investigation, docs/KVEX_VRAM_
+    // IMMUTABILITY.md section 7): cumulative bytes moved by gather pool grows.
+    // d2d = old pool -> new pool (gather_migrate); h2d = arena -> new pool
+    // (set_gather_pool phase 1). cheap increments, no env gate
+    uint64_t grow_bytes_d2d = 0;
+    uint64_t grow_bytes_h2d = 0;
+
     // the llama_kv_cache object that owns this cache (registered by the cache
     // itself at init): the graph uses it to grow the materialized buffer on
     // demand. null in the tests
@@ -411,6 +440,25 @@ private:
     // cache entry (bpt, n_stream)
     void arena_free(layer_entry & l);
 
+    // state save/restore helpers (see state_export/state_import): the device of
+    // the store/pool pointers must be set by the caller, the copies are on the
+    // default stream and the host reads/writes sync it
+    // gather the logical rows of the ranges of one (layer, stream, tensor) into
+    // out (store type bytes). strict (export): a position with no source fails
+    // (lost data = a manager bug elsewhere). tolerant (import old-state
+    // materialization): the never-stored positions stay zero
+    bool state_gather(cache_entry & c, layer_entry & le, int32_t lidx, int32_t s_abs, bool is_k,
+                      const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+                      int32_t n_kv, char * out, bool tolerant);
+    // scatter the logical rows of the ranges into the store of one
+    // (layer, stream, tensor) and rebuild its chunk metadata. dense overwrites
+    // the fixed pool/arena offsets in place and refills the ring tail; comp
+    // materializes the old rows, frees the chunks and re-appends from the
+    // position-ordered rows (in: the row buffer in range order)
+    bool state_scatter(cache_entry & c, layer_entry & le, int32_t lidx, int32_t s_abs, bool is_k,
+                       const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+                       int32_t n_kv, const char * in);
+
     // the KV pool is active: the full context lives in the per-device pools
     // (VRAM first, pinned RAM on overflow). compressed mode stores the LZ4
     // chunks; raw mode (mat_streams > 0 without compression) stores the raw
@@ -426,7 +474,8 @@ private:
                               entry_vram & ev, ram_pool & pool_ram,
                               const char * dense_base, uint32_t pool_ctx, int s_abs,
                               const char * arena_base, uint32_t arena_ctx,
-                              int n_kv_new, void * stream);
+                              int n_kv_new, void * stream,
+                              int dbg_lidx = -1, char dbg_kv = '?');
     bool comp_compress_new(cache_entry & c, int dev, const char * k_s, const char * v_s,
                            int lidx, int s_abs, int n_kv_new, void * stream);
     bool load_block_comp(cache_entry & c, int dev, const device_staging & stg,

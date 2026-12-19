@@ -1466,6 +1466,40 @@ int main() {
         CHECK_EQ(e.tier.dbg_snap().fill_pred_enq, (uint64_t) 4);
     }
 
+    // --- test 28: the predicted fill is protected from the eviction while its
+    // window is open (the eviction is coldest first, so an unprotected predicted
+    // fill, the rank 0, would be the first victim); once the window expires the
+    // fill leaves the pending set and the eviction can drop it again ---
+    {
+        g_mock.reset();
+        env e(1, 8, RB, 1, 0.0, 3 * (int64_t) RB); // the cap fits 3
+        CHECK(e.tier.ok());
+        int call = 0;
+        e.tier.set_pred_source([&call](std::vector<uint32_t> & out, std::vector<float> & conf) {
+            if (call == 0) { out.push_back(0); conf.push_back(1.0f); } // the first prediction: key 0
+            else            { out.push_back(4); conf.push_back(1.0f); } // the rest: key 4, the window turns
+            ++call;
+        });
+        e.tier.tick_once(1.0); // the predicted fill loads key 0 (the pending set)
+        CHECK(e.tier.in_ram(0));
+        e.bind_ram(1, 0x22);
+        e.bind_ram(2, 0x33);
+        e.bind_ram(3, 0x44); // the pool is 4 * RB, over the cap
+        e.tier.tick_once(1.0); // the reconcile evicts: key 0 protected, key 1 the victim
+        CHECK(e.tier.in_ram(0));  // the protected predicted fill survived
+        CHECK(!e.tier.in_ram(1)); // the unprotected cold key was evicted
+        CHECK(e.tier.in_ram(2));
+        CHECK(e.tier.in_ram(3));
+        CHECK_EQ(e.tier.dbg_snap().pred_fill_drop, (uint64_t) 0);
+        // the window turns: 3 more predictions with key 4 rotate the set {0} out
+        e.tier.tick_once(1.0);
+        e.tier.tick_once(1.0);
+        e.tier.tick_once(1.0); // the set {0} is out, key 0 left pred_active_ (un-protected)
+        e.bind_ram(5, 0x55);   // the pool is over the cap again
+        e.tier.tick_once(1.0); // the eviction: key 0 is no longer protected
+        CHECK(!e.tier.in_ram(0)); // the expired fill was evicted
+    }
+
     std::printf("test_tier: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

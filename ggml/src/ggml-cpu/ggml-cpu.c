@@ -3018,7 +3018,17 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        // Grouped q8_0 V path (ops.cpp one_chunk_grouped): per-thread
+                        // acc/qq/vt scratch placed after the one_chunk + partials regions.
+                        // Budgeted only when V is q8_0; the per-thread CL padding of the
+                        // one_chunk regions is covered by the global CACHE_LINE_SIZE term.
+                        size_t grouped = 0;
+                        if (node->src[2]->type == GGML_TYPE_Q8_0) {
+                            const size_t grouped_stride = (size_t) GGML_FA_GROUP_BLOCK*(DV + DK/2) + (size_t) GGML_FA_GROUP_KV_TILE_MAX*DV;
+                            grouped = sizeof(float)*n_tasks*grouped_stride;
+                        }
+
+                        cur += MAX(prefill, decode + grouped);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

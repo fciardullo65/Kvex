@@ -2714,6 +2714,21 @@ struct common_speculative_init_result::impl {
     llama_context_ptr context;
 };
 
+// instrumentation for the MTP vram balance diagnosis: per-device free vram around the draft
+// context creation, so the draft footprint (kv cache + compute buffers) can be attributed
+static void spec_log_vram(const char * phase) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        LOG_INF("[spec-vram] %s: %s: %zu MiB free / %zu MiB total\n",
+                phase, ggml_backend_dev_name(dev), free / 1048576, total / 1048576);
+    }
+}
+
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
@@ -2723,6 +2738,8 @@ common_speculative_init_result::common_speculative_init_result(
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    spec_log_vram("before draft ctx");
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -2771,6 +2788,10 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+    }
+
+    if (pimpl->context) {
+        spec_log_vram("after draft ctx");
     }
 }
 

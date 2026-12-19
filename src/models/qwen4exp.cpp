@@ -550,10 +550,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 il);
         cur = ffn_mix.cur;
 
-        // expert-stream step 2: tap the mixed residual feeding the router (alias, no new nodes)
+        // expert-stream step 2: tap the mixed residual feeding the router
+        // staged as a graph root: the FFN op consumes the router input, and the
+        // scheduler reuses a consumed tensor's buffer before extraction reads it
         if (cparams.moe_predict && cparams.moe_predict_layer[il]) {
-            res->t_moe_inp[il] = cur;
-            cb(cur, "moe_predict_inp", il);
+            res->t_moe_inp[il] = ggml_dup(ctx0, cur);
+            cb(res->t_moe_inp[il], "moe_predict_inp", il);
+            ggml_build_forward_expand(gf, res->t_moe_inp[il]);
         }
 
         cur = build_layer_ffn(cur, il);

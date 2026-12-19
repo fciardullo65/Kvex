@@ -142,6 +142,11 @@ KVEX_API bool kvex_kv_host_attn_gather_migrate(const void * old_k, const void * 
         uint32_t new_pool_ctx_k, uint32_t new_pool_ctx_v,
         uint32_t n_stream, size_t bpt_k, size_t bpt_v);
 
+// cumulative grow-event byte counters (immutability investigation): d2d =
+// bytes moved old pool -> new pool, h2d = bytes moved arena -> new pool.
+// either output may be null
+KVEX_API void kvex_kv_host_attn_grow_bytes(uint64_t * d2d_out, uint64_t * h2d_out);
+
 // the gather-FA tier split of the layer (raw pool mode): the tokens [0, n_vram)
 // live in the VRAM pool (clamp per stream with the stream n_kv: the GPU branch
 // attends over [0, min(n_kv, n_vram))), the tokens [n_vram, n_kv) in the pinned
@@ -159,6 +164,29 @@ KVEX_API bool kvex_kv_host_attn_gather_tiers(int32_t handle,
 // arena cannot grow (and move) during the fill of the same step. false on
 // error (the layer has no gather pool or the allocation failed)
 KVEX_API bool kvex_kv_host_attn_arena_reserve(int32_t handle, uint32_t n_tok);
+
+// state save/restore over the ring store (docs/KVEX_CROSS_SLOT_ISOLATION.md,
+// 2026-12-18): the logical K/V rows of a stream live in the pool/arena/chunk/
+// ring store, not in the k/v tensors (which hold only the ring window). export
+// gathers the rows of the cell ranges of one (layer, stream, tensor) into a
+// host buffer in wire order (store type bytes); import scatters them back and
+// rebuilds the chunk metadata of the (layer, stream, tensor). handle: the layer
+// handle (register_layer); s_abs: absolute stream; is_k: K or V. ranges:
+// n_ranges ascending, non-overlapping cell ranges [from, to) within [0, n_kv);
+// n_kv: used cell count of the stream (tail check on export, rebuild extent on
+// import). out/in: n_rows * bpt bytes for this tensor (n_rows = sum of the
+// range sizes, bpt from state_bpt), rows in range order. runs at a cache
+// boundary (no compute in flight), synchronous
+KVEX_API bool kvex_kv_host_attn_state_export(int32_t handle, int32_t s_abs, bool is_k,
+        const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+        int32_t n_kv, void * out);
+KVEX_API bool kvex_kv_host_attn_state_import(int32_t handle, int32_t s_abs, bool is_k,
+        const int32_t * range_from, const int32_t * range_to, int32_t n_ranges,
+        int32_t n_kv, const void * in);
+
+// store bytes per token of the cache (K or V): the caller sizes the
+// export/import buffers with it
+KVEX_API bool kvex_kv_host_attn_state_bpt(int32_t cache_id, bool is_k, size_t * bpt);
 
 // the llama_kv_cache object that owns this cache (registered by the cache
 // itself at init): the graph uses it to grow the materialized buffer on

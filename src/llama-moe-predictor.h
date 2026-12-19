@@ -3,6 +3,17 @@
 #include <cstdint>
 #include <string>
 
+// the expert prefetch strategy selected for the tiered streaming engine
+// (MOE_PREDICT_MODE, see llama_moe_pred_mode_from_env). adaptive = no
+// prefetch (the score-driven tier only), neural = the head 184 drafter,
+// lookahead = the training-free router lookahead (Strata RouterLookahead)
+enum class llama_moe_pred_mode { off, neural, lookahead };
+
+// the mode from the environment: MOE_PREDICT_MODE=adaptive|neural|lookahead,
+// with MOE_PREDICT=1 kept as a back-compat alias for neural. Default off
+// (adaptive), the safest mode
+llama_moe_pred_mode llama_moe_pred_mode_from_env();
+
 // Head 184 route drafter (DUAL_ASYNC_STREAMING_DESIGN, the predictive
 // prefetch). One forward predicts the top experts of every big-model layer
 // for the next gamma token positions. Self contained: only the ggml and

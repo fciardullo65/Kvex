@@ -820,11 +820,23 @@ void llama_moe_tier::reconcile_ram(const std::vector<uint8_t> & in_set) {
             const double sb = rank_of(b);
             return sa < sb || (sa == sb && a < b);
         });
+        // the pending predicted fills are protected: the eviction is coldest
+        // first, so an unprotected predicted fill (the rank 0, never selected
+        // yet) is the first victim, dropped before the routed selection can
+        // use it, which defeats the predictive prefetch
+        std::unordered_set<uint32_t> protected_fills;
+        {
+            std::lock_guard<std::mutex> plk(pred_mu_);
+            protected_fills = pred_fill_pending_;
+        }
         for (uint32_t key : bound_keys) {
             if (pool <= bound) {
                 break;
             }
             if (in_set[(size_t) key] != 0) {
+                continue;
+            }
+            if (protected_fills.count(key) != 0) {
                 continue;
             }
             const int64_t bytes = (int64_t) loader_.ram_bytes(key);
@@ -1179,9 +1191,18 @@ void * llama_moe_tier::make_ram_room(size_t sz, const std::vector<uint8_t> & in_
         const double sb = rank_of(b);
         return sa < sb || (sa == sb && a < b);
     });
+    // the pending predicted fills are protected (the reconcile_ram note)
+    std::unordered_set<uint32_t> protected_fills;
+    {
+        std::lock_guard<std::mutex> plk(pred_mu_);
+        protected_fills = pred_fill_pending_;
+    }
     for (uint32_t key : keys) {
         if (in_set[(size_t) key] != 0) {
             continue; // the VRAM target: keep its RAM copy
+        }
+        if (protected_fills.count(key) != 0) {
+            continue;
         }
         if (loader_.drop(key)) {
             dbg_evict_room_.fetch_add(1, std::memory_order_relaxed);
@@ -1252,6 +1273,12 @@ bool llama_moe_tier::load_on_demand(uint32_t key) {
     ram_.for_each_bound(evict_collect_fn, &ctx);
     std::sort(victims.begin(), victims.end(),
               [](const evict_victim & a, const evict_victim & b) { return a.score < b.score; });
+    // the pending predicted fills are protected (the reconcile_ram note)
+    std::unordered_set<uint32_t> protected_fills;
+    {
+        std::lock_guard<std::mutex> plk(pred_mu_);
+        protected_fills = pred_fill_pending_;
+    }
     // the drop cap: the compute thread must not stall on a long eviction; the
     // next dispatch retries (the cold cache damage stays bounded per call)
     int drops = 0;
@@ -1260,6 +1287,9 @@ bool llama_moe_tier::load_on_demand(uint32_t key) {
         const uint32_t k = v.key;
         if (k == key || v.bytes != bytes) {
             continue; // the key being loaded; or another size class (unusable slot)
+        }
+        if (protected_fills.count(k) != 0) {
+            continue;
         }
         if (++drops > 64) {
             break;
@@ -1489,6 +1519,16 @@ void llama_moe_tier::pred_window_update(const std::vector<uint32_t> & pred, cons
     for (const auto & w : pred_win_) {
         for (const auto & kc : w.second) {
             pred_active_[kc.first] = kc.second;
+        }
+    }
+    // the un-protect: a predicted fill whose key left every live window set is
+    // no longer protected, so the eviction can drop it again; a fill still in a
+    // live window stays protected (this bounds the protection to the window)
+    for (auto it = pred_fill_pending_.begin(); it != pred_fill_pending_.end(); ) {
+        if (pred_active_.find(*it) == pred_active_.end()) {
+            it = pred_fill_pending_.erase(it);
+        } else {
+            ++it;
         }
     }
 }

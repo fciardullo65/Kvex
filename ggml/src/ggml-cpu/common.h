@@ -9,6 +9,19 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// Grouped q8_0 V path (B1): rows are processed in sub-blocks of at most
+// GGML_FA_GROUP_BLOCK rows. Within a sub-block, rows that share a KV head
+// (GQA group x speculative query positions) are iterated together over KV
+// tiles, so each V tile is dequantized once and reused across the group instead
+// of once per row. GGML_FA_GROUP_KV_TILE_MAX bounds the dequant scratch budget;
+// the runtime tile (KVEX_FA_TILE) is clamped to [1, GGML_FA_GROUP_KV_TILE_MAX].
+#define GGML_FA_GROUP_BLOCK          32
+#define GGML_FA_GROUP_KV_TILE_MAX    64
+// Default KV tile: measured best-or-tied across the production grid
+// (n_q=4, n_ram 8k-64k, 6/12 threads); tiles 4-32 are within ~5% of each
+// other, 8 is the most consistent and has the smallest dequant scratch.
+#define GGML_FA_GROUP_KV_TILE_DEF    8
+
 #ifdef __cplusplus
 
 #include <utility>

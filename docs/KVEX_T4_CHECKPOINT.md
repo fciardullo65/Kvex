@@ -2094,3 +2094,371 @@ MTP / visione+MTP, GPU clean): senza --spec-type NON deve piu' comparire la riga
 "MTP block ..." e lo split deve riequilibrarsi; con --spec-type invariato; (2) backlog
 invariato: anomalia kv_append.d2h, decisione partials f16, scaling arena CPU-FA,
 protocollo head184 (sezione 94 di CHECKPOINT.md).
+
+### Update 2026-12-15 (parte 12): OOM 3-slot riverificata + fix (a) retry-with-shrink
+
+**OOM riverificata dagli screenshot UTENTE** [MISURATO]: PID 8720, 3 slot in un
+server (slot id 0/78/126), fallimento quando il ctx supera 65536 token (capacita'
+attuale del pool). Alcuni layer sono cresciuti 65536->131072, altri sono falliti;
+il chunk fallito da 136 MiB = 131072 * 1088 B = K-only q8_0 su dev0 (4060 Ti).
+L'evento OOM NON ha ucciso il processo: l'arena RAM a 2 branch ha funzionato e i
+task sono ripresi (degradazione graceful, non crash - la precedente ipotesi
+GGML_ABORT e' CORRETTA: erano grow failure rumorosi, non abort).
+
+**VRAM al momento del fallimento** [MISURATO, screenshot]: 4060 Ti (scheda display,
+~20 processi desktop) 331 MiB liberi; 3060 1154 MiB liberi. La clamp del grow-to-fit
+legge la VRAM libera una volta (cuMemGetInfo) ed e' ottimistica sulle GPU WDDM con
+display (frammentazione + riserva desktop): radice dei grow failure rumorosi.
+
+**Verdetto --kvex-fa-q8**: il flag NON e' la causa dell'OOM; il gate runtime dei
+kernel passa per questo modello. Esiste un mismatch LATENTE tra il gate del
+bilanciere (common/fit.cpp:1719: head_dim==256 && GQA>4) e il gate runtime
+(ggml/src/ggml-cuda/fattn-common.cuh:91-134: richiede anche mask!=null,
+max_bias==0, logit_softcap==0, K->ne[1]%256==0, allineamento) -> backlog.
+
+**Fix (a) APPROVATO + IMPLEMENTATO** (uncommitted): retry-with-shrink in
+`llama_kv_cache::kvex_gather_grow` (src/llama-kv-cache.cpp, ~righe 890-922). La
+clamp fissa il target; se l'alloc fallisce, dimezza l'headroom sopra la capacita'
+attuale (floor = pool_ctx_k / pool_ctx_v), chunk-aligned (cblk), max 4 tentativi
+(bounded: il backend CUDA logga GGML_LOG_ERROR per ogni cudaMalloc fallito,
+ggml-cuda.cu:1056); al successo aggiorna new_k/new_v alla size vincente e procede
+alla migration esistente; logga l'esito finale una sola volta. Invariante
+"never shrinks" preservato (mai sotto pool_ctx_k). Zero toccate al solver.
+
+**Fix (b) DEFERRED**: prima l'ambiente (spostare il cavo display sulla 3060 =
+4060 Ti pura compute; minimizzare l'uso GPU di Windows: HW acceleration off nelle
+app, effetti visivi off, impostazioni per-app), poi misurare, poi decidere se
+serve una riserva di headroom per il gather nel bilanciere. Nessuna euristica del
+solver per ora.
+
+**Build/test** [MISURATO]: llama.dll + llama-server rebuild (--parallel 1);
+llama.dll NUOVO hash E180612A912AB88E. Harness step4_dump rebuildato (prima run:
+llama-common.dll DIFF perche' la build di llama-server ha rigenerato llama-common
+dopo l'harness; seconda run dopo il build principale completo: OK). Check finale
+ALL_MATCH=True su 7 pair (llama, ggml, ggml-cuda, llama-kvex, ggml-base, ggml-cpu,
+llama-common). Gate CPU verdi: test_tier 333/0, kvex-lse-cpu-test 2/2. I gate che
+toccano la GPU (kvex-gather-tier-test, kvex-host-attn-test, kvex-lse-test) sono
+lasciati all'UTENTE (vincolo: GPU condivise col server Qwen).
+
+**Working tree**: solo src/llama-kv-cache.cpp modificato (+29/-2), uncommitted.
+
+**Prossimi passi**: (1) test GPU UTENTE con il fix (a) - procedura pulita: strata
+OFF, entrambe le GPU ~0 VRAM, run a 3 slot - per verificare che il retry ripulisca
+i grow failure transitori; (2) UTENTE applica i cambiamenti ambientali (display
+alla 3060 / minimizzazione GPU Windows) e rimisura; poi decisione sul fix (b);
+(3) backlog invariato: mismatch latente gate fa-q8, anomalia kv_append.d2h,
+decisione partials f16, scaling arena CPU-FA, protocollo head184, bundle su
+secondo disco.
+
+---
+
+## Parte 13 - Ispezione kernel CPU FA q8_0 + microbenchmark (2026-12-17)
+
+Obiettivo: trovare il collo di bottiglia reale dell'attention CPU sull'arena RAM
+(ramo CPU della 2-branch, `cur_r` in llama-graph.cpp:3453-3488) prima di
+ottimizzare. Solo ispezione + misura: NESSUNA modifica al repo in questa fase.
+
+**Struttura reale dei loop** [verificato nel codice]:
+- Path attivo per q8_0: `ggml_compute_forward_flash_attn_ext_f16_one_chunk`
+  (ggml/src/ggml-cpu/ops.cpp:8834). QUERY-MAJOR: il loop esterno scorre le righe
+  di query `ir` (= stream x head x posizione query, riga 8924), per ogni riga
+  riscansiona TUTTE le `nek1` chiavi dell'arena (riga 8964).
+- Per ogni (riga, chiave): mask + `kq_vec_dot` q8_0 (fuso AVX2+FMA, nessun
+  buffer di dequant per K: arch/x86/quants.c:1372) + `expf` scalare +
+  `v_to_float` + `ggml_vec_mad_f32`.
+- Path `tiled` (ops.cpp:9082, riordino KV-major con tile 64x64): DISABILITATO
+  per q8_0 (gate `kv_is_f32_or_f16`, ops.cpp:9566-9570) e comunque richiede
+  `neq1 >= 64` (GGML_FA_TILE_Q=64, ggml-cpu/common.h:9) - inaccessibile con
+  MTP (n_q <= 4). Path `split_kv` (ops.cpp:9509): richiede KV f16/f32 e
+  neq1==1 - inaccessibile con MTP.
+- Divisione del lavoro (ops.cpp:9543-9592): SOLO sulle righe di query
+  (`nr = neq1*neq2*neq3`), 4 chunk per thread, `ggml_threadpool_chunk_add`
+  dinamico. Mai sulle chiavi, mai per KV head.
+
+**Ridondanze confermate**:
+1. V dequantizzata PER (riga, chiave): `v_to_float` = `dequantize_row_q8_0`
+   (ggml.c:750 -> ggml-quants.c:556, loop SCALARE, nessuna versione SIMD x86)
+   in un buffer scratch V32 da 1 KB, poi mad. Lo STESSO blocco V viene
+   dequantizzato GQA x n_q volte: 6 head query x 4 posizioni = 24 volte per
+   blocco V (config UTENTE: 24 query head, 4 KV head, DK=DV=256).
+2. Round-trip scratch: 1 KB scritto + 1 KB riletto per (riga, chiave).
+3. K: nessuna dequant ridondante (dot fuso i8), MA l'arena completa viene
+   rilettura per ogni riga: 24x traffico memoria sullo stesso KV head.
+4. `expf` scalare per chiave (non vettorializzato).
+
+**Microbenchmark** [MISURATO, CPU-only]: `D:\Temp\opencode\kvex_fa_bench.cpp`
+(fuori dal repo), replica esatta del nodo 2-branch: q F32 [256, n_q, 24, 1],
+k/v q8_0 [256, n_ram, 4, 1], mask F16 zero, LSE F32, prec F32, n_kv_max=0,
+`ggml_backend_cpu_init` + `ggml_backend_graph_compute`. i5-12400F (6C/12T):
+
+```
+q8_0  n_q=1 n_ram=  8192 th=12    3.297 ms   0.0168 us/(riga*chiave)
+q8_0  n_q=1 n_ram= 32768 th=12   13.612 ms   0.0173
+q8_0  n_q=1 n_ram= 65536 th=12   30.253 ms   0.0192
+q8_0  n_q=4 n_ram=  8192 th=12   13.404 ms   0.0170
+q8_0  n_q=4 n_ram= 32768 th=12   54.500 ms   0.0173
+q8_0  n_q=4 n_ram= 65536 th=12  101.972 ms   0.0162
+q8_0  n_q=1 n_ram=131072 th=12   51.096 ms   0.0162
+f16   n_q=1 n_ram=  8192 th=12    2.018 ms   0.0103
+f16   n_q=4 n_ram=  8192 th=12    6.456 ms   0.0082
+f16   n_q=4 n_ram= 32768 th=12   31.832 ms   0.0101
+q8_0  n_q=4 n_ram= 32768 th= 1  327.445 ms   0.1041
+q8_0  n_q=4 n_ram= 32768 th= 2  169.258 ms   0.0538
+q8_0  n_q=4 n_ram= 32768 th= 4  100.473 ms   0.0319
+q8_0  n_q=4 n_ram= 32768 th= 6   77.499 ms   0.0246
+q8_0  n_q=4 n_ram= 32768 th=12   51.775 ms   0.0165
+```
+
+**Lettura dei numeri**:
+- 1 thread: ~0.10 us/(riga*chiave) ~ 420 cicli @ 4 GHz. La dequant V scalare
+  stimata 250-350 cicli => 60-75% del costo per (riga, chiave). Conferma
+  indipendente: q8_0 e' 1.7-2.1x piu' lento di f16 a parita' di forma (la
+  dequant f16 e' vettorializzata e ~8x piu' economica).
+- Scaling 1->12 thread: 6.3x (SMT + banda memoria). A n_ram=32768 ogni call
+  legge ~1.7 GB (96 righe x 17.8 MB di arena riletti) => ~33 GB/s a 52 ms:
+  vicino alla banda di piattaforma; a n_ram grandi il kernel e' anche
+  memory-bound e la ridondanza 24x pesa ancora di piu.
+- Corrispondenza con i 75 ms dell'UTENTE: n_q=4 (MTP attivo) + n_ram ~45k
+  a 12 thread = ~75 ms per layer. Il ramo CPU e' il costo per-layer dominante
+  (ramo GPU ~0.04-2 ms); i 750 us dell'anchor sono solo il fill, non l'attention.
+
+**Opzioni di ottimizzazione** (da confermare con UTENTE prima del codice):
+- A) chirurgica: dequant V fusa AVX2 + mad diretta (niente scratch V32, niente
+  `dequantize_row_q8_0` scalare) dentro one_chunk, solo per q8_0. Nessun cambio
+  strutturale, fallback portabile invariato. Atteso 1.5-2x.
+- B) strutturale: kernel a gruppi GQA+n_q (il riordino proposto: per KV head,
+  per blocco KV, dequant 1 volta, poi 24 righe di query) + split-KV sull'arena
+  con il meccanismo partials gia' esistente (ggml_flash_attn_ext_reduce_partials,
+  ops.cpp:9539). Atteso 2.5-3.5x + 24x meno traffico memoria. Cambia grande:
+  richiede conferma design.
+- Scartata: dequant dell'arena a f16 allo spill (raddoppia il footprint RAM,
+  obiettivo contrario; e f16 resta solo 1.7x piu' veloce).
+
+**Stato**: in attesa di decisione UTENTE su A/B. Benchmark rieseguibile con
+`kvex_fa_bench.exe` (lib dal build Release) per confronto prima/dopo.
+
+---
+
+## Parte 14 - Fix A IMPLEMENTATO: dequant V q8_0 fusa AVX2 (2026-12-17)
+
+Decisione UTENTE: procedere con A (chirurgica) poi B (strutturale); A e' il passo
+incrementale verso B. Vincoli confermati: architettura KVEX invariata, footprint
+q8_0 invariato, nessuna assunzione di speedup - tutto misurato.
+
+**Modifica** (ggml/src/ggml-cpu/ops.cpp, UNCOMMITTED):
+1. Nuova helper statica `fattn_vec_mad_q8_0_f32(n, y, x, vs)`: dequant q8_0 nei
+   registri + accumulo pesato diretto in VKQ32, niente scratch V32. Path AVX2
+   (4x cvtepi8_epi32 + cvtepi32_ps + mul d + fmadd vs per blocco da 32) + fallback
+   scalare portabile. Ordine di arrotondamento identico a dequantize_row_q8_0 +
+   ggml_vec_mad_f32 (t = qs*d, poi fma(t, vs, acc)) -> bit-identico su AVX2.
+   L'helper resta in ops.cpp ed e' riutilizzabile dal kernel raggruppato B.
+2. Gate in one_chunk: `v_mad_q8_0 = (v->type == Q8_0 && DV % 32 == 0)` sotto
+   `#if defined(__AVX2__)`; altrimenti il path originale v_to_float+mad invariato.
+3. Include "ggml-quants.h" (pattern come amx/mmq.cpp) per block_q8_0/QK8_0.
+   Niente altri cambios: wdata layout, path f16/f32, split-KV, tiled, maschere,
+   LSE, partials - tutto intatto. Il ramo V16 non e' toccato.
+
+**Correttezza** [MISURATO]: harness `D:\Temp\opencode\kvex_fa_corr.cpp` (5 config:
+n_q 1/2/4, n_ram 512..32768, maschera causale -inf + maschera finita con bias,
+out + LSE dumpati): **BITWISE IDENTICAL** prima/dopo su tutti i config (0 valori
+diversi, abs/ulp = 0). Gate CPU: test_tier **341/0**; kvex-lse-cpu-test **2/2**
+(Test A = path one_chunk, Test B = reduce_partials).
+
+**Benchmark prima/dopo** [MISURATO, matrice richiesta 6 n_ram x 3 n_q x 3 thread
+= 54 config, file `D:\Temp\opencode\bench_before.txt` / `bench_after.txt`]:
+- Speedup **2.2x - 3.1x** su tutta la matrice; ~2.7-3.0x a n_ram 2k-16k, ~2.5x a
+  65536 (il muro di banda MEMORIA limita il gain ai grandi n_ram).
+- 12 thread, n_q=4: 512: 0.788->0.295 ms; 8192: 13.16->4.44; 32768: 52.38->19.48;
+  65536: 103.70->41.42.
+- 12 thread, n_q=1: 32768: 13.54->5.28 ms.
+- 1 thread, n_q=4: 32768: 321.26->122.10 ms.
+- costo per (riga,chiave) 1 thread: 0.098-0.107 -> 0.035-0.042 us (~150 cicli).
+  Costi residui stimati: K dot fuso ~50-70 cicli, V dequant+mad fuso ~45, expf
+  scalare ~25-35, mask/bookkeeping ~20-25.
+- Scenario UTENTE (n_q=4, n_ram ~45k, 12 thread): ~75 ms -> ~27 ms per layer.
+- Scaling thread invariato (~6.3x a 12 thread): il collo restano banda + SMT.
+
+**Build/hash** [MISURATO]: ricompilato solo ggml-cpu.dll (ggml-base no-op,
+timestamp invariato); llama.dll NON ricompilata. Harness step4 ricompilato
+(POST_BUILD copy DLL): SHA256 ggml-cpu.dll engine == harness =
+9C2A3C221B1BE7BE5827615C56AC29044B12A058F958DFB8AB7008A82D7B3AAD (MATCH).
+
+**Pendente UTENTE** (GPU condivise, l'agente NON avvia inferenza GPU):
+1. End-to-end decode: run canonico (run_20_6.ps1) con la nuova ggml-cpu.dll,
+   confrontare tok/s prima/dopo (il ramo CPU era ~75 ms/layer, ora ~27 ms:
+  (token time dovrebbe scendere proporzionalmente se il ramo CPU domina).
+2. Reconcile waiting: non c'e' ancora instrumentation del ramo CPU/merge nel
+   server; se serve misurarla separatamente e' necessario un anchor dedicato
+   (da discutere - cambio di codice da approvare).
+3. Test GPU del fix (a) retry-with-shrink (parte 12) ancora in sospeso.
+
+**Working tree**: src/llama-kv-cache.cpp (+29/-2, fix a), ggml/src/ggml-cpu/ops.cpp
+(fix A), docs/KVEX_T4_CHECKPOINT.md - tutti uncommitted.
+
+**Prossimo passo**: design B (kernel raggruppato GQA + n_q) da presentare e fare
+confermare. Stima onesta POST-A: B elimina la dequant V ripetuta 24x (ora ~30% del
+residuo) e il traffico memoria 24x (conta ai grandi n_ram): atteso ~1.3-1.5x su A a
+n_ram medio-basso, ~1.5-2x a n_ram alto. NON garantito: da misurare. Complessita'
+media-alta (nuovo kernel o estensione del tiled, split-KV con partials, scheduling).
+
+---
+
+## Parte 15 - Fix B1 IMPLEMENTATO: kernel raggruppato GQA + speculative query (2026-12-17)
+
+B1 = primo passo strutturale di B: le righe che condividono una testata KV
+(gruppo GQA x posizioni speculative) sono processate insieme su tile di KV, in
+modo che ogni tile V venga dequantizzato UNA volta e riutilizzato su tutte le
+righe del gruppo, invece di una dequant per riga (come fa A). Approccio
+incrementale B1 -> B2 (split-KV) -> B3 (scheduling adattivo), con benchmark e
+checkpoint per stages.
+
+**Modifiche** (ggml/src/ggml-cpu/, UNCOMMITTED; build principale NON toccata):
+1. `ops.cpp`:
+   - helper `fattn_dequant_q8_0_f32(n, y, x)`: dequant q8_0 -> FP32 AVX2 per il
+     tile V condiviso (4x cvtepi8_epi32 + cvtepi32_ps + mul d per blocco da 32),
+     fallback scalare portabile. Stesso arrotondamento di `dequantize_row_q8_0`
+     (y = qs*d, rounding singolo) -> identico ai valori del path A/originale.
+   - nuovo kernel statico `ggml_compute_forward_flash_attn_ext_f16_one_chunk_grouped`
+     (SEPARATO da one_chunk, che resta bit-identico ad A): sub-block di
+     `GGML_FA_GROUP_BLOCK=32` righe -> loop sui gruppi KV -> tile KV con dequant V
+     condivisa -> per riga score/softmax/`ggml_vec_mad_f32` contro il tile ->
+     finalization (sinks, LSE, dst write) copia verbatim da one_chunk. Ordine di
+     operazione per riga identico a one_chunk (chiavi ascendenti, stessa sequenza
+     softmax) -> bit-identico. Supporta sinks, LSE, max_bias (ALiBi per riga),
+     logit_softcap. Niente partials (il path split e' f16/f32 only).
+   - reader env statici (lambda-init, una volta per processo): `KVEX_FA_GROUPED`
+     (default on; "0" = fallback A), `KVEX_FA_TILE` (clamp [1, 64], default 8).
+   - gate dispatcher (ramo non-split): `use_grouped = KVEX_FA_GROUPED && !use_ref &&
+     v->type==Q8_0 && k->type==v->type && DV%QK8_0==0 && neq3==1 && rk2==rv2`.
+     Chunking group-aware: un chunk per thread (massima V-reuse) invece dei 4x chunk
+     di A. Path F32/f16, split-KV, tiled, maschere, LSE, partials: invariati
+     (use_grouped=false -> ramo else = chunking + one_chunk originali).
+   - vincolo `k->type==v->type` (NOTA: aggiunto in revisione): lo scratch Qq per
+     riga e' dimensionato `DK/2` float = 2 B/elem (headroom per Q quantizzato).
+     Suffice per K q8_0 (~1.06 B/elem) e f16 (2 B/elem), MA NON per K f32
+     (from_float scriverebbe DK*4 byte -> overflow). one_chunk dimensiona Q_q con
+     `DK + CL_F32` float (molta piu' headroom). Il gate richiede K e V dello
+     stesso tipo (q8_0 nel scenario KVEX) per escludere l'overflow; K!=V ricade
+     sul path A (corretto, non ottimizzato). Caso K=f32/V=q8_0 non standard ma
+     l'overflow latente e' un rischio correctness/security: fix con una riga.
+2. `ggml-cpu.c`: budget wdata raggruppato nel caso FLASH_ATTN_EXT, SOLO quando
+   `node->src[2]->type == Q8_0`: scratch per thread = acc (G_BLOCK x DV) + qq
+   (G_BLOCK x DK/2) + vt (KV_TILE_MAX x DV), posizionato dopo le regioni one_chunk
+   + partials. Per V F32 il budget e' 0 (invariato).
+3. `common.h`: costanti `GGML_FA_GROUP_BLOCK=32`, `GGML_FA_GROUP_KV_TILE_MAX=64`,
+   `GGML_FA_GROUP_KV_TILE_DEF=8` (vedi sweep sotto). Include `<cstdlib>`/`<cstring>`
+   in ops.cpp per getenv/atoi/strcmp.
+
+**Build** [MISURATO]: cmake separato `D:\Temp\opencode\build-b` (VS2022, Release,
+GGML_CUDA=OFF, BUILD_SHARED_LIBS=ON, GGML_NATIVE=ON), target ggml/ggml-base/ggml-cpu
+con `--parallel 1`. Il build PRINCIPALE (`build/bin/Release`) NON e' stato
+ricompilato: SHA256 ggml-cpu.dll principale ancora
+9C2A3C221B1BE7BE5827615C56AC29044B12A058F958DFB8AB7008A82D7B3AAD (VERIFICATO
+invariato - i test GPU dell'utente non sono toccati). Tool corr/bench/lse ricompilati
+a mano con cl contro le libreria di build-b.
+
+**Correttezza** [MISURATO]: harness `kvex_fa_corr.cpp` esteso a 10 config
+(n_q 1/2/4, n_ram 512..32768, 1/6/12 thread, maschera causale -inf, maschera finita
+con bias, righe FULLY-MASKED -> LSE=-inf, ALiBi max_bias>0). Tre dump: A-main
+(DLL principale), A-nuovo-DLL (build-b, KVEX_FA_GROUPED=0), B1 (build-b, default).
+Esiti: A-main == A-nuovo-DLL **BITWISE IDENTICAL** (il nuovo DLL non ha toccato
+A); A == B1 **BITWISE IDENTICAL** su tutti i 10 config (0 valori diversi,
+abs/rel/ulp = 0). Gate: test_tier **341/0** (ricompilato dai sorgenti corrente);
+kvex-lse-cpu-test **2/2** (path F32 one_chunk + reduce_partials invariati).
+
+**Benchmark** [MISURATO, matrice 54 config = 6 n_ram x 3 n_q x 3 thread, file
+`bench_b1_a0.txt` (A) / `bench_b1_final.txt` (B1 default)]:
+- **Punto di produzione (n_q=4, 12 thread)**: n_ram=32768 21.72->16.74 ms (**1.30x**);
+  n_ram=65536 42.81->32.67 ms (**1.31x**).
+- n_q=4, 1 thread: 1.19x-1.45x (65536: 253.29->174.61). n_q=4, 6 thread: 0.92x-1.38x.
+- n_q=4, 12 thread su tutta la gamma: 1.12x-1.31x.
+- n_q=2: 1.0x-1.35x (vantaggio a 1/12 thread, ~neutro a 6 thread sui piccoli n_ram).
+- n_q=1: 1 thread 1.16x-1.26x; 6/12 thread ~neutro con lieve regressione su qualche
+  config (peggiore 0.89x a 512/6, 0.96x a 32768/12) - reuse basso (vedi sotto).
+- Cumulativo su A: A gia' era 2.2x-3.1x sull'originale, quindi B1 porta il totale a
+  ~2.9x-4.0x sull'originale al punto di produzione. NON e' uno speedup garantito:
+  misurato su questa macchina (i5-12400F, RAM spill), da riverificare end-to-end.
+
+**Sweep KV_TILE** [MISURATO, n_q=4, n_ram 2k-64k, 6/12 thread, un processo per tile]:
+- tile in {4,8,16,32} entro ~5% l'uno dall'altro (rumore di run: t8 ha un outlier
+  10% su 65536/12, t16 stabile 0.2-2%).
+- tile=8 migliore o pareggiato ovunque: chiaramente migliore a 8192 (6.4/4.2 ms),
+  ~2-5% migliore di t16 ai size di produzione (32768/12: 16.6 vs 17.5).
+- Default portato a **8** (piu' consistente + scratch dequant piu' piccolo).
+
+**Fattore di reuse** (analytico, = min(dr, G), dr = nr/nth righe per thread,
+G = rk2*n_q righe per gruppo):
+- n_q=4: 1 thread reuse=24 (capped da G); 6 thread reuse=16; 12 thread reuse=8.
+- n_q=1: 12 thread reuse=2; 6 thread reuse=4.
+Il reuse e' CAPPIATO da dr (righe per thread), non da G: e' il limite di B1 che B2
+(split-KV + partials) rimuove, permettendo la reuse piena del gruppo fra thread.
+
+**Analisi traffico memoria: logico vs DRAM** [ONESTA]:
+- B1 legge V (e K) UNA volta per testata KV per thread invece di dr volte: riduzione
+  del traffico logico/DRAM fino al fattore di reuse (8x al punto di produzione, 24x a
+  1 thread) - MAI claiming di una riduzione DRAM di 24x.
+- Lo speedup MISURATO e' pero' solo 1.2-1.45x, perche' DOPO A il kernel e'
+  COMPUTE-BOUND (expf scalare + KQ vec_dot + softmax dominano), non DRAM-bound:
+  ridurre il traffico V/K non si traduce linealmente in speedup.
+- A bassi numero di thread la testata KV (n_ram*(DK+DV)*0.5 ~ 8-16 MB) e' in parte
+  cachata in L3 (18 MB), quindi gia' in A le relettture fra righe sono in buona parte
+  L3-hit e il savings di B1 e' minore. Ad alti thread la share L3 per thread cala ma
+  la banda/SMT limita lo scaling.
+- Working set per thread (regione grouped): acc 32 KB (G_BLOCK x DV x 4) + qq 16 KB
+  (G_BLOCK x DK/2 x 4) + vt 8 KB (tile=8 x DV x 4) = 56 KB allocati; footprint per
+  iterazione (riga, chiave) ~10 KB (riga acc 1 KB + tile vt 8 KB + K[ic] 128 B +
+  Qq[r] 1 KB). L1d = 48 KB/core: acc da solo sfora L1 (va in L2), vt+K ci stanno.
+
+**Limiti di B1** (da risolvere in B2/B3):
+- Reuse capped da dr: a n_q=1 / 12 thread reuse=2 -> B1 ~neutro o lievemente
+  regressivo. Il gate attuale (q8_0 + decode + rk2==rv2) non distingue questo caso.
+- Nessun split-KV: un thread processa l'intero range di chiavi del suo chunk; la
+  reuse fra thread del gruppo non esiste. B2 (split-KV + `ggml_flash_attn_ext_reduce_partials`)
+  dara' la reuse piena del gruppo, ma CAMBIA l'ordine di addizione -> non piu'
+  bit-identico, va validato con tolerance (gate 1e-2 LSE / 3e-3 out).
+- Scheduling ancora statico (un chunk per thread). B3: scheduling adattivo.
+
+**Runtime-selectable**: `KVEX_FA_GROUPED=0` riporta al path A (regressione/perf di
+riferimento). `KVEX_FA_TILE=<n>` regola il tile (default 8). Entrambi letti una volta
+per processo.
+
+**Working tree**: ggml/src/ggml-cpu/ops.cpp (fix A + B1), ggml/src/ggml-cpu/ggml-cpu.c
+(budget grouped), ggml/src/ggml-cpu/common.h (costanti B1), docs/KVEX_T4_CHECKPOINT.md,
+src/llama-kv-cache.cpp (fix a) - tutti uncommitted.
+
+**Prossimo passo**: B2 (split-KV + reduce_partials per reuse piena del gruppo fra
+thread) da presentare e fare confermare; poi B3 (scheduling adattivo). Ognuno con il
+proprio benchmark + checkpoint. In parallelo resta Pendente UTENTE (parte 14): test
+end-to-end GPU di A (+B1) sul run canonico, e test GPU del fix (a) retry-with-shrink.
+
+---
+
+## Parte 16: indagine immutabilita' chunk VRAM dopo spill RAM (IN CORSO)
+
+Nuovo task USER (2026-12-16): indagine focalizzata su "i chunk VRAM vengono
+riscritti dopo lo spill RAM?" - solo ispezione/strumentazione/misura/report,
+nessun cambio di policy di allocazione, nessun fix correttivo prima della root
+cause dimostrata. Osservazioni baseline USER: ctx 65593->67001 con ram_chunks
+12->480; incremento RAM per 128 token 48->44->40; identita' osservata
+vram_chunks + ram_chunks == ctx - 25.
+
+Stato: parti 1-3 completate (semantica contatori anchor, invarianti di spill,
+audit completo dei write path VRAM). Conclusione strutturale: i chunk VRAM
+completi sono immutabili dopo lo spill, TRanne (a) migrate del grow (D2D
+on-device, una volta per evento), (b) re-append post-rollback MTP oltre il
+boundary, (c) tail fill < 1 chunk per step (by design). La grow-after-spill e'
+gestita da set_gather_pool (H2D arena->pool + memmove): l'invariante arena =
+[bound, n_kv) regge. Aperti: O1 identita' ctx-25 non riproducibile dalla
+formula con cblk=128/n_attn=16 (serve la decomposizione raw), O2 incremento
+RAM decrescente (ipotesi: eventi grow), O3 tier[] stale dopo grow-over-spill
+(distorce l'anchor, innocuo per la correttezza), O4 immutabilita' valida solo
+sotto il boundary con MTP.
+
+Detaili completi + plan strumentazione (KVEX_ANCHOR_DETAIL / KVEX_WRITE_LOG)
++ plan test: **docs/KVEX_VRAM_IMMUTABILITY.md** (checkpoint persistente
+dell'indagine). Le domande A-H del report: lista esatta da richedere all'USER
+(non archiviata); risposte strutturali gia' nelle sezioni 1-3 di quel doc.
+
+Nessuna modifica di codice per questa indagine (solo doc). Working tree
+invariato rispetto alla parte 15 (fix A/B1, fix a, balance reserve, MTP
+instrumentation: tutti uncommitted, non toccati).

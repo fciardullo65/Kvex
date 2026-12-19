@@ -8,10 +8,31 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <thread>
 #include <vector>
+
+llama_moe_pred_mode llama_moe_pred_mode_from_env() {
+    if (const char * m = std::getenv("MOE_PREDICT_MODE")) {
+        const std::string s(m);
+        if (s == "neural") {
+            return llama_moe_pred_mode::neural;
+        }
+        if (s == "lookahead") {
+            return llama_moe_pred_mode::lookahead;
+        }
+        return llama_moe_pred_mode::off; // adaptive (and any unknown value)
+    }
+    if (const char * p = std::getenv("MOE_PREDICT")) {
+        const std::string s(p);
+        if (s == "1" || s == "on") {
+            return llama_moe_pred_mode::neural; // back-compat alias
+        }
+    }
+    return llama_moe_pred_mode::off;
+}
 
 // head 184 config, must match export_head184.py (step1)
 namespace {

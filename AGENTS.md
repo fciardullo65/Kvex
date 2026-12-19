@@ -24,6 +24,22 @@ llama.dll rebuild ALSO rebuild the harness (the POST_BUILD hash-check, both SHA2
 match); the tier tests (`expert-stream/tier`, 246 checks) are the CPU-only safety net
 and must stay green.
 
+## Session start: cross-slot contamination bug (this fork)
+
+The multi-slot KV contamination bug is REAL and REPRODUCIBLE. Do NOT doubt its
+existence, and do NOT treat a clean sentinel-proxy run as evidence against it.
+Frozen evidence: `try_2slots_no_mtp.log` in the repo root (USER-created, -lv 5,
+2 slots, no MTP; gitignored so local-only - SHA256 and backup copy recorded in
+CHECKPOINT section 111). Reproduction condition (USER, binding): --parallel >= 2
+- with --parallel 1 it NEVER happens; it also happens with just two parallel
+game-generation requests from the user's UI (OpenCode-style client), the
+contamination appearing in the FINAL phase of the response. The sentinel-proxy
+harness (D:\Temp\opencode\cross_slot_repro.ps1 + bisect_matrix.ps1) never
+reproduced the bug (workload too weak: 208-token prompts, generations truncated
+before the final phase): flag bisection is only valid on a workload that
+reproduces. Investigation state: docs/KVEX_CROSS_SLOT_ISOLATION.md + CHECKPOINT
+section 111.
+
 ---
 
 ## Guidelines for Contributors

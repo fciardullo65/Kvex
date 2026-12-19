@@ -3408,8 +3408,22 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 while (k_base->view_src) {
                     k_base = k_base->view_src;
                 }
-                const int64_t s0 = (int64_t) ((const char *) k->data - (const char *) k_base->data) / k_base->nb[3];
+                // the view's nb[3] is the per-stream stride get_k used for the offset (the store
+                // base keeps the streams in another dim, so k_base->nb[3] would give s0 = 0)
+                const int64_t s0 = (int64_t) ((const char *) k->data - (const char *) k_base->data) / k->nb[3];
                 const size_t stream_off = (size_t) s0 * (size_t) k_g->nb[3];
+
+                static const bool kvex_gather_debug = [] { const char * e = std::getenv("KVEX_GATHER_DEBUG"); return e && e[0] == '1'; }();
+                if (kvex_gather_debug) {
+                    // n_kv_view is the single-branch clamp; log it for both branches
+                    const int64_t n_kv_view_dbg = std::min(n_kv, std::min(k_g->ne[2], v_g->ne[2]));
+                    fprintf(stderr, "[KVEX][GATHER] il=%d reserve=%d n_stream=%lld s0=%lld k_off=%lld k_base_nb3=%lld stream_off=%llu pool_cap=%lld v_cap=%lld n_kv=%lld n_kv_view=%lld mask=[%lld,%lld,%lld,%lld]\n",
+                            il, (int) reserve, (long long) n_stream, (long long) s0,
+                            (long long) ((const char *) k->data - (const char *) k_base->data),
+                            (long long) k_base->nb[3], (unsigned long long) stream_off,
+                            (long long) k_g->ne[2], (long long) v_g->ne[2], (long long) n_kv, (long long) n_kv_view_dbg,
+                            (long long) kq_mask->ne[0], (long long) kq_mask->ne[1], (long long) kq_mask->ne[2], (long long) kq_mask->ne[3]);
+                }
 
                 // the dump keys rows by the valid (unpadded) KV count: the mask
                 // n_kv is padded to a multiple of 256 (llama_kv_cache::get_n_kv),

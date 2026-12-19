@@ -107,6 +107,16 @@ if (KVEX_BUILD_TIER_TEST)
     target_link_libraries(kvex-gather-tier-test PRIVATE llama-kvex CUDA::cudart_static)
 endif()
 
+# state save/restore gate test: export/import of the logical K/V rows over the
+# ring store (docs/KVEX_CROSS_SLOT_ISOLATION.md). same pattern as the tests
+# above (plain CXX + cudart_static).
+option(KVEX_BUILD_STATE_TEST "Build the Kvex state save/restore test" OFF)
+if (KVEX_BUILD_STATE_TEST)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(kvex-state-test kvex-state-test.cpp)
+    target_link_libraries(kvex-state-test PRIVATE llama-kvex CUDA::cudart_static)
+endif()
+
 # LSE gate test: Inc 2 (T3) gate: ggml_flash_attn_ext LSE output (src[5]) on
 # the CUDA backend vs a host reference, plus a two-branch Part 5 merge dry run.
 # plain ggml ops only, no llama-kvex needed.

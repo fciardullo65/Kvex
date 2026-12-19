@@ -174,3 +174,6 @@ moe-score-dump.txt
 /vc140.pdb
 expert-stream/crashdump/build/
 expert-stream/predictor/build/
+
+# large research data (kept on disk, not in git)
+*.npz

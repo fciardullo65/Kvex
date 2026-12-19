@@ -9114,3 +9114,60 @@ If the 27B repro STILL shows contamination, the fix is incomplete for the
 and re-derive s0. Expected clean: the fix divides by the view's own nb[3]
 (the per-stream stride get_k used for the offset), which is dimension-
 independent and holds for any ring/pool layout.
+
+### 112.13 DELIVERY: push to origin + filter-repo gpgsig-cascade lesson (agent, 2026-12-19)
+
+GOAL: deliver the cross-slot fix + expert-stream work to the user's public
+fork (origin = fciardullo65/Kvex). NO upstream push, NO PR.
+
+BLOCKER 1 - .npz too large: three research files under
+expert-stream/research/sim/ (precompute.npz ~370MB, pred184.npz ~368MB,
+pred184_sep5.npz ~399MB) were added by an earlier expert-stream commit.
+GitHub hard-rejects any blob > 100MB (GH01); first push died with HTTP 408.
+User decision: remove the .npz from history, KEEP them on disk.
+
+BLOCKER 2 - filter-repo gpgsig cascade (CRITICAL LESSON): removing the .npz
+with git-filter-repo (2.47.0) rewrote the ENTIRE history, not just the .npz.
+Root cause: filter-repo strips GPG signatures when it rewrites commits. The
+llama.cpp root commit 26c084662 ("Initial release", Georgi Gerganov) IS
+GPG-signed; stripping its sig changes its hash, which cascades new hashes
+through all 12077 commits. Verified TWICE (with --refs AND full rewrite).
+Full-run side effects: pruned the original objects (3000bb663 gone), removed
+the origin remote + origin/main ref, expired reflogs, and DELETED the .npz
+from disk. DO NOT use filter-repo on this repo for path removal.
+
+RECOVERY (what actually worked):
+1. Backed up the 3 .npz to D:\Temp\opencode\npz_backup\ BEFORE the rewrite.
+2. Tagged the rewritten tip safety/rewritten-23ac768b5 (23ac768b5); kept
+   backup/pre-npz-rewrite.
+3. Re-added origin; `git fetch origin main` brought the real signed base
+   c9ec23977 back.
+4. Verified the rewritten base 71808e3c0 tree == real base c9ec23977 tree
+   (f1a7770fe...), so the 52 expert-stream commits replay cleanly.
+5. Did the rebase in a CLEAN TEMP WORKTREE (D:\Temp\opencode\kvex-wt):
+   `git rebase --onto c9ec23977 71808e3c0` replayed all 52 commits. The main
+   worktree could NOT do it: intermediate commits still TRACK the 180 build
+   artifact files (step0/harness, step1, step2/harness build/), which sit on
+   disk untracked/ignored, so checkout refused to overwrite them. The clean
+   worktree has none of those files -> no conflict.
+6. Verified the rebased tip: merge-base = c9ec23977, tree identical to
+   23ac768b5 (content preserved), 52 commits, root 26c084662 WITH gpgsig,
+   no .npz, no blob > 100MB (push range 56.6MB, largest = redis prompt 12.5MB).
+7. `git reset --hard` the feature/expert-list branch to the rebased tip;
+   removed the temp worktree + rebase-tmp branch.
+8. Restored the 3 .npz to expert-stream/research/sim/ (untracked) and added
+   `*.npz` to .gitignore (commit 0f7c2a589).
+9. PUSHED: `git push -u origin feature/expert-list` -> SUCCESS. Remote branch
+   = 0f7c2a589. origin/main (c9ec23977) and feature/modulo-b-skeleton
+   untouched. No upstream push, no PR.
+
+LATENT SIDE EFFECTS (local branches left diverged by the filter-repo full
+run; NOT touched, need a user decision):
+- local main = 71808e3c0 (rewritten) instead of origin/main c9ec23977.
+- master, feature/expert-stream, feature/modulo-b-skeleton were rewritten
+  (diverged from their origin counterparts).
+- safety tag safety/rewritten-23ac768b5 + branch backup/pre-npz-rewrite +
+  D:\Temp\opencode\npz_backup\ kept until the user confirms cleanup.
+
+STATUS: cross-slot fix + expert-stream work DELIVERED to origin. 27B faithful
+repro still pending (USER run, GPU0, procedure in 112.12).
